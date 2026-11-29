@@ -719,12 +719,14 @@ class ClockworkProcessor extends AudioWorkletProcessor {
 
     async handleMessage(event) {
         const { data } = event;
-        if (this.retired) return;
+        // Reply even when already retired: in SAB mode process() usually sees the stop word before this message
+        // arrives, and without a reply shutdown() waits the full RETIRE_ACK_TIMEOUT_MS.
         if (data.type === 'retire') {
             this.retire();
             this.port.postMessage({ type: 'retired' });
             return;
         }
+        if (this.retired) return;
 
         try {
             if (data.type === 'listening') {

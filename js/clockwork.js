@@ -166,6 +166,7 @@ export class Clockwork {
   #audioContext;
   #workletNode;
   #workletStop = null;   // SAB mode: the word the worklet reads before every block, set when it is let go
+  #shuttingDown = null;   // the shutdown() under way, returned to a second caller
   #node = null;
   #osc;
   #wasmMemory;
@@ -2003,7 +2004,16 @@ export class Clockwork {
   // LIFECYCLE API
   // ============================================================================
 
-  async shutdown() {
+  // If a shutdown is already under way, return its promise: the engine shuts down once, and a second caller can wait
+  // for it (pagehide starts a shutdown without waiting on it).
+  shutdown() {
+    this.#shuttingDown ??= this.#shutdown().finally(() => { this.#shuttingDown = null; });
+    return this.#shuttingDown;
+  }
+
+  // Everything up to #releaseEngine's first await runs synchronously, which matters on pagehide: after the handler
+  // returns, nothing after an await runs.
+  async #shutdown() {
     if (!this.#initialized && !this.#initializing) return;
     clearTimeout(this.#wantsTimer);
     this.#wantsTold = "";

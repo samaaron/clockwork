@@ -395,6 +395,24 @@ test("a boot that fails leaves the engine in 'error' until it is asked again", a
 // the event it comes with is sent
 const setVisibility = `(v) => { Object.defineProperty(document, "visibilityState", { value: v, configurable: true }); Object.defineProperty(document, "hidden", { value: v === "hidden", configurable: true }); document.dispatchEvent(new Event("visibilitychange")); }`;
 
+test("shutdown() called while a shutdown is under way waits for that one, and the engine shuts down once", async ({ page, clockworkConfig }) => {
+  await boot(page);
+  const r = await page.evaluate(async (config) => {
+    const cw = new window.Clockwork(config);
+    await cw.init();
+    const ctx = cw.audioContext;
+    let shutdowns = 0;
+    cw.on("shutdown", () => shutdowns++);
+    const first = cw.shutdown();
+    await cw.shutdown();
+    const context = ctx.state;
+    await first;
+    return { context, shutdowns };
+  }, clockworkConfig);
+  expect(r.context, "the context when the second shutdown() returned").toBe("closed");
+  expect(r.shutdowns, "'shutdown' events").toBe(1);
+});
+
 test("a page going away takes the engine with it: shut down, its own context closed", async ({ page, clockworkConfig }) => {
   // pagehide is the last word a page gets — the tab closed, the page left for another, or put in the back/forward
   // cache. An engine still running after it is what iOS keeps playing with no page at all, a worker still scheduling.
@@ -404,7 +422,9 @@ test("a page going away takes the engine with it: shut down, its own context clo
     await cw.init();
     const ctx = cw.audioContext;
     window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
-    await new Promise((r) => setTimeout(r, 300));
+    // Wait for the shutdown pagehide started, not for a fixed time: shutdown() called meanwhile returns that one.
+    // A fixed 300 ms left 50 ms for close() after the worklet's 250 ms retire timeout, and failed in CI (29 Nov 2026).
+    await cw.shutdown();
     return { state: cw.getEngineState(), context: ctx.state };
   }, clockworkConfig);
   expect(r.state).toBe("stopped");
@@ -551,6 +571,9 @@ test("pagehide stops the worklet before shutdown() awaits anything", async ({ pa
   // worklet and the wasm memory alive (~100 MB per reload of Sonic Pi's plugin page, 29 Nov 2026). The test blocks
   // the main thread after dispatching pagehide, as an unloaded page runs nothing, and checks that engineProcessCount
   // stops rising. SAB only: that is where engineProcessCount is read live.
+  // No fixed waits: the worklet is shown rendering by its count rising by 10 while the main thread is blocked, and
+  // after pagehide the count may rise by at most 1 (a process() call already past its stop-word check when the word
+  // was set). Without the fix the count rises by about 375 a second; the 1 s window only bounds the run.
   test.skip(clockworkMode !== "sab", "the engine's block count is read live in SAB mode");
   await boot(page);
   const r = await page.evaluate(async (config) => {
@@ -558,19 +581,19 @@ test("pagehide stops the worklet before shutdown() awaits anything", async ({ pa
     const cw = new window.Clockwork({ ...config, audioContext: ctx });
     await cw.init();
     const count = () => cw.getMetrics().engineProcessCount;
-    const busy = (ms) => { const end = performance.now() + ms; while (performance.now() < end); };
+    // block the main thread until done() or the time is up
+    const busyUntil = (done, ms) => { const end = performance.now() + ms; while (!done() && performance.now() < end); };
     const a = count();
-    busy(300);
-    const running = count() - a;   // the worklet keeps rendering while the main thread is blocked
+    busyUntil(() => count() - a >= 10, 10000);
+    const running = count() - a;
     window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: false }));
-    busy(50);   // let the block in progress finish
     const b = count();
-    busy(500);
+    busyUntil(() => count() - b > 1, 1000);
     const after = count() - b;
-    await new Promise((res) => setTimeout(res, 600));   // let shutdown() finish
+    await cw.shutdown();   // let the shutdown pagehide started finish
     await ctx.close();
     return { running, after };
   }, clockworkConfig);
-  expect(r.running, "engineProcessCount rose while the main thread was blocked").toBeGreaterThan(50);
-  expect(r.after, "blocks rendered after pagehide").toBe(0);
+  expect(r.running, "engineProcessCount rose while the main thread was blocked").toBeGreaterThanOrEqual(10);
+  expect(r.after, "blocks rendered after pagehide").toBeLessThanOrEqual(1);
 });
