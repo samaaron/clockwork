@@ -54,18 +54,17 @@ TEST_CASE("embed: boot opens the device, ticks itself, answers through its clien
     REQUIRE(c != nullptr);
     CHECK(clockwork_embed_block_size(h) > 0);
 
-    // A machine with no audio driver — a CI runner, typically — boots the
-    // engine but never receives a callback, so nothing that depends on the
-    // device ticking can hold. Ask what actually opened rather than inferring
-    // it from a timeout: an empty device name with no callback frames is the
-    // honest answer for "none". Same stance clockwork-client's boot test takes
-    // for a build with no device layer (rust/clockwork-client/tests/boot.rs).
+    // The fake system (OnFakeDevices) always has a device, so the engine must
+    // have opened one. (Until 29 Nov 2026 a case found none, warned and
+    // skipped the checks below: a stance from when these ran on the machine's
+    // own device, which a CI runner may lack, and since 16 Oct 2026, on the
+    // fake system, a way for a broken device path to pass.)
     ClockworkEmbedDevice opened {};
     opened.struct_bytes = sizeof opened;
-    const bool haveDevice = clockwork_embed_device(h, &opened) == CLOCKWORK_OK
-                            && opened.device[0] != '\0' && opened.buffer_frames > 0;
-    if (!haveDevice)
-        WARN("no audio device opened; the ticking and answering checks are skipped");
+    REQUIRE(clockwork_embed_device(h, &opened) == CLOCKWORK_OK);
+    INFO("the engine booted on the fake system but opened no device");
+    REQUIRE(opened.device[0] != '\0');
+    REQUIRE(opened.buffer_frames > 0);
 
     // It ticks: the process count climbs with no render from us. Polled
     // rather than slept on a fixed window, because the first blocks of a
@@ -76,7 +75,7 @@ TEST_CASE("embed: boot opens the device, ticks itself, answers through its clien
     // default hands out, which a fixed 200 ms sleep loses to. The bound is
     // one only a device that never ticks reaches.
     const auto boundFromNow = [] { return std::chrono::steady_clock::now() + std::chrono::seconds(30); };
-    if (haveDevice) {
+    {
         uint32_t m1[4] = {}, m2[4] = {};
         REQUIRE(clockwork_client_metrics(c, m1, 4) >= 1);
         for (const auto until = boundFromNow(); std::chrono::steady_clock::now() < until;) {
@@ -89,7 +88,7 @@ TEST_CASE("embed: boot opens the device, ticks itself, answers through its clien
     CHECK(clockwork_embed_render(h, nullptr, 0, nullptr, 0, 64) == 0);   // a device host renders itself
 
     // And it answers.
-    if (haveDevice) {
+    {
         const auto ping = osc_test::message("/dummy/ping");
         REQUIRE(clockwork_client_send(c, ping.ptr(), ping.size(), 0x5a5a) == CLOCKWORK_OK);
         bool pong = false;
@@ -140,17 +139,11 @@ TEST_CASE("embed: boot reports the device it opened, and opens the driver it is 
     REQUIRE(h != nullptr);
     const ClockworkEmbedDevice dflt = deviceOf(h);
 
-    // A machine with no audio device at all — a CI runner, typically — boots
-    // and reports that nothing opened. Every claim below is about WHICH device
-    // was chosen and whether a name resolves to it, so on such a host there is
-    // no question to answer: say so and stop, rather than assert against a
-    // device that is not there. The same stance rust/clockwork-client's boot
-    // test takes for a build with no device layer.
-    if (dflt.device[0] == 0 || dflt.buffer_frames == 0) {
-        WARN("no audio device opened here; the driver read-back is not tested");
-        clockwork_embed_close(h);
-        return;
-    }
+    // The fake system always has a device (until 29 Nov 2026 a case that found
+    // none warned and returned, a stance from before it ran on the fake system).
+    INFO("the engine booted on the fake system but opened no device");
+    REQUIRE(dflt.device[0] != 0);
+    REQUIRE(dflt.buffer_frames > 0);
 
     CHECK(dflt.driver[0] != 0);
     CHECK(dflt.device[0] != 0);
@@ -312,18 +305,18 @@ TEST_CASE("embed: a client send reaches the engine's ingress", "[embed][engine][
     // Slot 1 is messages_processed, slot 0 the process count — the same two the
     // Rust test reads (shared_memory.h's metric order).
 
-    // A runner with no audio boots a handle whose callback never fires, and
-    // everything below needs one: the ingress drain runs ON the audio thread,
-    // so with no ticks there is no drain and "the engine never saw the ping"
-    // would be true of any machine rather than a finding about this one. Wait
-    // for the callback to start and skip if it does not.
+    // Everything below needs the device ticking: the ingress drain runs on the
+    // audio thread. The fake system's device ticks on a thread of its own, so
+    // wait for it to start, up to a bound only a device that never ticks
+    // reaches. (Until 29 Nov 2026 this gave up after 2 s, warned and skipped
+    // the case, a stance from before it ran on the fake system.)
     uint32_t ticksBefore = metric(0);
-    for (int i = 0; i < 100 && metric(0) == ticksBefore; ++i)
+    for (const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+         metric(0) == ticksBefore && std::chrono::steady_clock::now() < until;)
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    if (metric(0) == ticksBefore) {
-        WARN("no audio device is ticking here; the ingress path is not tested");
-        clockwork_embed_close(h);
-        return;
+    {
+        INFO("the fake system's device never ticked");
+        REQUIRE(metric(0) != ticksBefore);
     }
     ticksBefore = metric(0);
     const uint32_t procBefore = metric(1);
