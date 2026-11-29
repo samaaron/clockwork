@@ -42,11 +42,13 @@ test("every target writes a CycloneDX document", () => {
 });
 
 const names = (t) => new Set(docs[t].components.map((c) => c.name.split(" ")[0]));
+// All components of a document, nested ones included (Smoothie contains the JUCE modules).
+const all = (cs) => cs.flatMap((c) => [c, ...all(c.components ?? [])]);
 
 test("every component has a version and a licence, and one entry per name and version", () => {
   for (const t of TARGETS) {
     const seen = new Set();
-    for (const c of docs[t].components) {
+    for (const c of all(docs[t].components)) {
       assert.ok(c.version, `${t}: ${c.name} has no version`);
       assert.ok(c.licenses?.length, `${t}: ${c.name} has no licence`);
       const key = `${c.name}@${c.version}`;
@@ -75,6 +77,21 @@ test("the vendored code a default build compiles in, and only that", () => {
   }
   const web = names("web");
   for (const notWeb of ["Smoothie", "midir", "CLAP", "VST"]) assert.ok(!web.has(notWeb), `web lists ${notWeb}`);
+});
+
+test("Smoothie is our own component, with JUCE 7.0.12 nested inside it", () => {
+  for (const t of TARGETS.filter((t) => t !== "web")) {
+    const s = docs[t].components.find((c) => c.name === "Smoothie");
+    assert.ok(s, `${t}: Smoothie`);
+    assert.equal(s.author, "Sam Aaron");
+    assert.equal(s.licenses[0].expression, "ISC");
+    assert.equal(s.version, "test", "own code gets the document's version");
+    const juce = s.components?.find((c) => c.name === "JUCE");
+    assert.ok(juce, `${t}: JUCE nested in Smoothie`);
+    assert.equal(juce.version, "7.0.12");
+    assert.equal(juce.author, "Raw Material Software");
+    assert.ok(!docs[t].components.some((c) => c.name.startsWith("JUCE")), `${t}: JUCE is nested in Smoothie, not top-level`);
+  }
 });
 
 test("the crates follow the platform", () => {
@@ -112,11 +129,15 @@ const list = JSON.parse(readFileSync(join(root, "docs", "components.cdx.json"), 
 const recorded = (url, tag) => list.components.find((c) => c.version === tag && c.externalReferences?.some((r) => r.url === url))
   ?.properties.find((p) => p.name === "clockwork:upstream_commit")?.value;
 
-test("every component of every document can be looked up, vendored code by its upstream commit", () => {
+test("lookup() handles every component: vendored code by its upstream commit, own code as 'own'", () => {
   for (const t of TARGETS) {
-    for (const c of docs[t].components) {
+    for (const c of all(docs[t].components)) {
       const how = lookup(c);
       assert.ok(how, `${t}: ${c.name} ${c.version} cannot be looked up`);
+      if (how.kind === "own") {
+        assert.equal(c.author, "Sam Aaron", `${t}: lookup() returned 'own' for ${c.name}, so its author must be Sam Aaron`);
+        continue;
+      }
       if (!c.purl?.startsWith("pkg:cargo/") && !c.purl?.startsWith("pkg:npm/")) {
         assert.equal(how.kind, "commit", `${t}: ${c.name} is vendored and must be looked up by commit`);
         assert.match(how.key, /^[0-9a-f]{40}$/);
@@ -127,14 +148,31 @@ test("every component of every document can be looked up, vendored code by its u
   assert.equal(lookup({ name: "x", version: "1" }), null);
 });
 
+test("LinkAudioInputRenderer is our own component, with Link's example file as its pedigree ancestor", () => {
+  execFileSync("node", [script, "target", "macos-arm64", out, "test", "--option", "CLOCKWORK_LINK=ON", "--option", "CLOCKWORK_LINK_AUDIO=ON", "--variant", "link-audio"],
+               { encoding: "utf8", cwd: root });
+  const doc = JSON.parse(readFileSync(join(out, "clockwork-macos-arm64-link-audio.cdx.json"), "utf8"));
+  const r = doc.components.find((c) => c["bom-ref"] === "link-audio-renderer");
+  assert.ok(r, "listed when CLOCKWORK_LINK_AUDIO=ON");
+  assert.equal(r.name, "LinkAudioInputRenderer");
+  assert.equal(r.author, "Sam Aaron");
+  assert.equal(r.version, "test", "own code gets the document's version");
+  assert.equal(r.licenses[0].expression, "GPL-2.0-or-later", "derived from GPL code, so GPL-2.0-or-later");
+  const [a] = r.pedigree.ancestors;
+  assert.equal(a.author, "Ableton AG");
+  assert.equal(a.version, "Link-4.1.1");
+  assert.deepEqual(lookup(r), { kind: "commit", key: "5ba907ae027a8c2ec8824463e37296dcefc5e9be", fork: true });
+});
+
 test("a clean scan: every component queried, forks said to be forks, no open advisory", async () => {
   const queried = [];
   const { lines, problems } = await scan(files, { ...quiet, osv: async (qs) => { queried.push(...qs); return qs.map(() => []); }, tag: recorded });
   assert.deepEqual(problems, []);
-  const distinct = new Set(TARGETS.flatMap((t) => docs[t].components.map((c) => `${c.name}@${c.version}`)));
-  assert.equal(queried.length, distinct.size, "one query per distinct component");
-  assert.ok(queried.some((q) => q.commit === "4f43011b96eb0636104cb3e433894cda98243626"), "JUCE's fork point is queried");
-  assert.ok(lines.some((l) => l.startsWith("Smoothie") && l.includes("fork of 4f43011")), "Smoothie is reported as a fork of JUCE");
+  const distinct = new Set(TARGETS.flatMap((t) => all(docs[t].components).filter((c) => lookup(c).kind !== "own").map((c) => `${c.name}@${c.version}`)));
+  assert.equal(queried.length, distinct.size, "one OSV query per distinct component, none for own code");
+  assert.ok(queried.some((q) => q.commit === "4f43011b96eb0636104cb3e433894cda98243626"), "JUCE is queried by commit 4f43011");
+  assert.ok(lines.some((l) => l.startsWith("JUCE 7.0.12") && l.includes("fork of 4f43011")), "the report shows JUCE as a fork of 4f43011");
+  assert.ok(lines.some((l) => l.startsWith("Smoothie") && l.includes("own code, not looked up")), "the report shows Smoothie as own code, not looked up");
   assert.ok(lines.some((l) => l.startsWith("CLAP") && l.includes("commit 195b42a")), "an unmodified copy is reported by its commit");
   assert.match(lines.at(-1), /0 advisories, 0 accepted by docs\/vex.cdx.json, 0 open/);
 });
@@ -266,6 +304,36 @@ test("code vendored inside a fork needs an entry of its own", () => {
   const r = checkProject(fixtureProject((l) => { l.components.splice(1, 1); return l; }));
   assert.ok(!r.ok);
   assert.match(r.text, /fork\/vendor\/lib: vendored, but not in docs\/components.cdx.json/);
+});
+
+// Edits the fixture list: makes `fork` own code (clockwork:own, no version, no upstream properties) and nests `lib`
+// inside it, as Smoothie nests JUCE; then calls `edit`.
+const asOwn = (edit = () => {}) => (l) => {
+  const [fork, lib] = l.components.splice(0, 2);
+  const upstream = ["upstream_commit", "commit_file", "commit_pattern", "modified", "version_file", "version_pattern"].map((n) => `clockwork:${n}`);
+  fork.properties = [...fork.properties.filter((x) => !upstream.includes(x.name)), { name: "clockwork:own", value: "yes" }];
+  delete fork.version;
+  fork.components = [lib];
+  l.components.unshift(fork);
+  edit(l);
+  return l;
+};
+
+test("check rejects own code with a version in the list, and checks nested entries, which scan must be able to look up", () => {
+  const ok = checkProject(fixtureProject(asOwn()));
+  assert.ok(ok.ok, ok.text);
+  assert.match(ok.text, /fixture: 2 components/, "the nested lib is counted");
+
+  const versioned = checkProject(fixtureProject(asOwn((l) => { l.components[0].version = "1.0"; })));
+  assert.ok(!versioned.ok);
+  assert.match(versioned.text, /fork: own code must have no version in the list \(target sets it to the document's version\)/);
+
+  const unsourced = checkProject(fixtureProject(asOwn((l) => {
+    const inside = l.components[0].components[0];
+    inside.properties = inside.properties.filter((x) => x.name !== "clockwork:upstream_commit" && x.name !== "clockwork:version_from");
+  })));
+  assert.ok(!unsourced.ok);
+  assert.match(unsourced.text, /lib: no clockwork:upstream_commit or clockwork:advisory_search, so scan could not look it up/);
 });
 
 // Code we forked and maintain as our own is listed as an ancestor in the

@@ -28,6 +28,22 @@
  *       check checks its path, version and upstream commit like any entry,
  *       target puts it in each document's metadata, and scan skips it.
  *
+ *       Vendored code is listed in one of three ways, depending on how much of
+ *       it is still upstream's code (measured for each entry on 29 Nov 2026):
+ *       - An upstream library with a few of our changes (oscpack, midir,
+ *         symphonia-bundle-flac, Ableton Link): the entry keeps upstream's
+ *         name, author and version, sets clockwork:modified to yes, and
+ *         describes our changes in pedigree.notes or pedigree.patches. scan
+ *         looks it up by its upstream commit.
+ *       - Our own code with its own licence (Smoothie): set clockwork:own to
+ *         yes, and give our name and author but no version; target sets the
+ *         version to the document's. scan does not look it up. Third-party code
+ *         inside it goes in its `components` (Smoothie's JUCE modules), and
+ *         scan looks those up like any other entry.
+ *       - Our own code adapted from a third-party file (LinkAudioInputRenderer):
+ *         as above, plus the original file in pedigree.ancestors. scan looks it
+ *         up by that ancestor's upstream commit.
+ *
  *   node scripts/sbom.mjs target <name>|all [outdir] [version]
  *       Writes CycloneDX 1.6 JSON for one CI target (linux-x64, linux-arm64,
  *       linux-x86, macos-arm64, macos-x64, windows-x64, web) or all of them,
@@ -102,6 +118,12 @@ const TARGETS = {
 };
 
 const prop = (c, name) => c.properties?.find((p) => p.name === `clockwork:${name}`)?.value;
+// Returns a component followed by every component nested in it (CycloneDX `components`), e.g. Smoothie and its JUCE
+// modules.
+const withInner = (c) => [c, ...(c.components ?? []).flatMap(withInner)];
+// True for an entry with clockwork:own = yes: our own code (Smoothie, LinkAudioInputRenderer). Such an entry has no
+// version in the list; targetDocument() sets it to the document's version.
+const isOwn = (c) => prop(c, "own") === "yes";
 
 // A project: the tree whose docs/components.cdx.json is read. clockwork by
 // default; `--root <dir>` names another tree, which states in its list's
@@ -188,23 +210,32 @@ function check(proj = project()) {
   const { components } = proj.list;
   const options = cmakeOptions(proj);
   const problems = [];
-  const paths = components.map((c) => prop(c, "path")).filter(Boolean);
+  // All entries, nested ones included. A nested entry is compiled wherever its parent is, so only top-level entries
+  // have targets and options.
+  const listed = components.flatMap(withInner);
+  const inner = new Set(components.flatMap((c) => (c.components ?? []).flatMap(withInner)));
+  const paths = listed.map((c) => prop(c, "path")).filter(Boolean);
   // Ancestors: code we forked and maintain as our own. Their path, version and
   // upstream commit are checked like any entry's, but they have no targets and
   // scan skips them.
   const ancestors = proj.list.metadata?.component?.pedigree?.ancestors ?? [];
+  // Ancestors of our own files (a component's pedigree.ancestors). They are upstream files, not in this tree, so
+  // they have no path; check only their version and upstream commit.
+  const adaptedFrom = listed.flatMap((c) => c.pedigree?.ancestors ?? []);
 
-  for (const c of [...components, ...ancestors]) {
+  for (const c of [...listed, ...ancestors, ...adaptedFrom]) {
     const p = prop(c, "path");
     if (p && !existsSync(join(proj.root, p))) problems.push(`${c.name}: ${p} does not exist`);
-    if (!p && !prop(c, "fetch")) problems.push(`${c.name}: neither clockwork:path nor clockwork:fetch`);
+    if (!p && !prop(c, "fetch") && !adaptedFrom.includes(c)) problems.push(`${c.name}: neither clockwork:path nor clockwork:fetch`);
     // A vendored entry's version is what its source says, read every time;
     // code with no release versions is versioned by its upstream commit
     // (clockwork:version_from = upstream_commit).
     const vfile = prop(c, "version_file");
     const vpat = prop(c, "version_pattern");
     const commit = prop(c, "upstream_commit");
-    if (prop(c, "version_from") === "upstream_commit") {
+    if (isOwn(c)) {
+      if (c.version) problems.push(`${c.name}: own code must have no version in the list (target sets it to the document's version)`);
+    } else if (prop(c, "version_from") === "upstream_commit") {
       if (!commit || c.version !== commit.slice(0, 7)) problems.push(`${c.name}: versioned by its upstream commit, but ${c.version} is not the first seven characters of it`);
     } else if (p && !prop(c, "fetch") && !(vfile && vpat)) {
       problems.push(`${c.name}: vendored, but no clockwork:version_file and clockwork:version_pattern to read its version from`);
@@ -224,16 +255,18 @@ function check(proj = project()) {
       else if (!commit || !commit.startsWith(recorded)) problems.push(`${c.name}: ${cfile} records upstream commit ${recorded}, the list records ${commit ?? "none"}`);
     }
     if (commit && !/^[0-9a-f]{40}$/.test(commit)) problems.push(`${c.name}: clockwork:upstream_commit is not a full commit id`);
-    if (ancestors.includes(c)) continue;
+    if (ancestors.includes(c) || adaptedFrom.includes(c)) continue;
     // Which builds compile it in: targets, and the options that include or exclude it.
-    const targets = prop(c, "targets");
-    if (!targets) problems.push(`${c.name}: no clockwork:targets (native, web, windows, or none)`);
-    else for (const t of targets.split(",")) {
-      if (!["native", "web", "windows", "none"].includes(t.trim())) problems.push(`${c.name}: unknown target "${t}" in clockwork:targets`);
-    }
-    for (const key of ["option", "unless"]) {
-      const o = prop(c, key);
-      if (o && !options.has(o)) problems.push(`${c.name}: clockwork:${key} names ${o}, which CMakeLists.txt does not define`);
+    if (!inner.has(c)) {
+      const targets = prop(c, "targets");
+      if (!targets) problems.push(`${c.name}: no clockwork:targets (native, web, windows, or none)`);
+      else for (const t of targets.split(",")) {
+        if (!["native", "web", "windows", "none"].includes(t.trim())) problems.push(`${c.name}: unknown target "${t}" in clockwork:targets`);
+      }
+      for (const key of ["option", "unless"]) {
+        const o = prop(c, key);
+        if (o && !options.has(o)) problems.push(`${c.name}: clockwork:${key} names ${o}, which CMakeLists.txt does not define`);
+      }
     }
     // How `scan` will look it up.
     if (!lookup(c)) problems.push(`${c.name}: no clockwork:upstream_commit or clockwork:advisory_search, so scan could not look it up`);
@@ -248,7 +281,7 @@ function check(proj = project()) {
       // directory holding a vendor directory (a fork that carries other
       // projects' code) does not cover what is vendored inside it.
       const covered = paths.some((q) => q === p || q.startsWith(`${p}/`) || q === dir)
-        || components.some((c) => c.pedigree?.patches?.some((x) => x.diff?.url === p));
+        || listed.some((c) => c.pedigree?.patches?.some((x) => x.diff?.url === p));
       if (!covered) problems.push(`${p}: vendored, but not in docs/components.cdx.json`);
     }
   }
@@ -267,7 +300,7 @@ function check(proj = project()) {
     for (const p of problems) console.error(`sbom: ${p}`);
     process.exit(1);
   }
-  console.log(`sbom: ${proj.name}: ${components.length} components${ancestors.length ? `, ${ancestors.length} ancestor(s)` : ""}, every vendored path and fetch accounted for`);
+  console.log(`sbom: ${proj.name}: ${listed.length} components${ancestors.length ? `, ${ancestors.length} ancestor(s)` : ""}, every vendored path and fetch accounted for`);
 }
 
 // ---------------------------------------------------------------------------
@@ -400,6 +433,11 @@ function pinnedComponent(pinProj, commit, doc, file) {
   };
 }
 
+function shortCommit(root) {
+  try { return execFileSync("git", ["-C", root, "rev-parse", "--short=7", "HEAD"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim(); }
+  catch { return "unversioned"; }
+}
+
 function targetDocument(proj, name, version, options, members, pinned = [], overrides = []) {
   const target = TARGETS[name];
   if (!target) throw new Error(`unknown target ${name}; one of ${Object.keys(TARGETS).join(", ")}`);
@@ -411,7 +449,9 @@ function targetDocument(proj, name, version, options, members, pinned = [], over
     }
   }
   const npm = target.kind === "web" ? npmComponents(proj) : [];
-  const vendored = vendoredComponents(proj.list, target, options);
+  // Give our own code the document's version, or the tree's short commit when no version is given.
+  const ownVersion = version ?? proj.list.metadata.component.version ?? shortCommit(proj.root);
+  const vendored = vendoredComponents(proj.list, target, options).map((c) => (isOwn(c) ? { ...c, version: ownVersion } : c));
   vendored.push(...pinned);
 
   // One entry per name@version. The hand-listed entry wins: a cargo path
@@ -521,8 +561,14 @@ export function lookup(c) {
   if (/^pkg:(cargo|npm)\//.test(c.purl ?? "")) return { kind: "purl", key: c.purl };
   const commit = prop(c, "upstream_commit");
   if (commit) return { kind: "commit", key: commit, fork: prop(c, "modified") === "yes" };
+  // Our file adapted from an upstream file: look it up by the ancestor's upstream commit.
+  const from = (c.pedigree?.ancestors ?? []).map((a) => prop(a, "upstream_commit")).find(Boolean);
+  if (from) return { kind: "commit", key: from, fork: true };
   const search = prop(c, "advisory_search");
   if (search) return { kind: "search", key: search };
+  // Our own code with no upstream: no advisory database lists it, so scan skips it. Tests, fuzzing and CodeQL cover
+  // it, as they cover the rest of clockwork.
+  if (isOwn(c)) return { kind: "own" };
   return null;
 }
 
@@ -577,7 +623,7 @@ export async function scan(files, { osv = osvQuery, nvd = nvdSearch, tag = tagCo
   const components = new Map();
   for (const file of files) {
     const doc = JSON.parse(readFileSync(file, "utf8"));
-    for (const c of doc.components) {
+    for (const c of doc.components.flatMap(withInner)) {
       const key = `${c.name}@${c.version}`;
       if (!components.has(key)) components.set(key, { c, docs: [] });
       components.get(key).docs.push(relative(root, file));
@@ -611,6 +657,7 @@ export async function scan(files, { osv = osvQuery, nvd = nvdSearch, tag = tagCo
   let open = 0, accepted = 0;
   const width = Math.max(...entries.map((e) => `${e.c.name} ${e.c.version}`.length)) + 2;
   for (const e of entries) {
+    if (e.how?.kind === "own") { lines.push(`${e.c.name} ${e.c.version}`.padEnd(width) + "own code, not looked up"); continue; }
     if (!e.ids) continue;
     const ref = e.c["bom-ref"];
     const verdicts = e.ids.map((id) => {
@@ -631,9 +678,9 @@ export async function scan(files, { osv = osvQuery, nvd = nvdSearch, tag = tagCo
       problems.push(`docs/vex.cdx.json: ${s.id} for ${s.affects.map((a) => a.ref).join(", ")} matches no advisory the scan found; stale`);
     }
   }
-  const kinds = { purl: 0, commit: 0, search: 0 };
+  const kinds = { purl: 0, commit: 0, search: 0, own: 0 };
   for (const e of entries) if (e.how) kinds[e.how.kind]++;
-  lines.push(`sbom: ${files.length} document(s), ${entries.length} distinct components, ${kinds.purl} looked up by purl, ${kinds.commit} by upstream commit, ${kinds.search} by NVD search: ${open + accepted} advisories, ${accepted} accepted by docs/vex.cdx.json, ${open} open`);
+  lines.push(`sbom: ${files.length} document(s), ${entries.length} distinct components, ${kinds.purl} looked up by purl, ${kinds.commit} by upstream commit, ${kinds.search} by NVD search${kinds.own ? `, ${kinds.own} own code not looked up` : ""}: ${open + accepted} advisories, ${accepted} accepted by docs/vex.cdx.json, ${open} open`);
   if (open) problems.push(`${open} open advisories`);
   return { lines, problems };
 }

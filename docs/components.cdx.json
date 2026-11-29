@@ -137,10 +137,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "juce",
-      "name": "Smoothie (JUCE 7.0.12: juce_core, juce_events, juce_audio_basics, juce_audio_devices)",
-      "version": "7.0.12",
-      "author": "Raw Material Software",
+      "bom-ref": "smoothie",
+      "name": "Smoothie",
+      "author": "Sam Aaron",
+      "description": "Clockwork's native audio-device layer: the worklet interface, the device session and a PipeWire driver (smoothie/worklet, about 2,500 lines we wrote). Built on the JUCE 7.0.12 modules nested below.",
       "licenses": [
         {
           "expression": "ISC"
@@ -149,32 +149,17 @@
       "externalReferences": [
         {
           "type": "vcs",
-          "url": "https://github.com/juce-framework/JUCE"
+          "url": "https://github.com/samaaron/clockwork"
         }
       ],
-      "pedigree": {
-        "notes": "Smoothie: a maintained fork of JUCE 7's four ISC-licensed modules, the native audio-device layer, with the unused classes removed and the device interface moved to std::string. Looked up by the upstream commit, so JUCE advisories still match. See smoothie/README.md."
-      },
       "properties": [
         {
           "name": "clockwork:path",
           "value": "smoothie"
         },
         {
-          "name": "clockwork:modified",
+          "name": "clockwork:own",
           "value": "yes"
-        },
-        {
-          "name": "clockwork:upstream_commit",
-          "value": "4f43011b96eb0636104cb3e433894cda98243626"
-        },
-        {
-          "name": "clockwork:version_file",
-          "value": "smoothie/modules/juce_core/system/juce_StandardHeader.h"
-        },
-        {
-          "name": "clockwork:version_pattern",
-          "value": "JUCE_MAJOR_VERSION\\s+(\\d+)[\\s\\S]*?JUCE_MINOR_VERSION\\s+(\\d+)[\\s\\S]*?JUCE_BUILDNUMBER\\s+(\\d+)"
         },
         {
           "name": "clockwork:targets",
@@ -183,6 +168,52 @@
         {
           "name": "clockwork:option",
           "value": "CLOCKWORK_DEVICE"
+        }
+      ],
+      "components": [
+        {
+          "type": "library",
+          "bom-ref": "juce",
+          "name": "JUCE",
+          "version": "7.0.12",
+          "author": "Raw Material Software",
+          "description": "The modules juce_core, juce_events, juce_audio_basics and juce_audio_devices.",
+          "licenses": [
+            {
+              "expression": "ISC"
+            }
+          ],
+          "externalReferences": [
+            {
+              "type": "vcs",
+              "url": "https://github.com/juce-framework/JUCE"
+            }
+          ],
+          "pedigree": {
+            "notes": "We removed about three-quarters of the four modules' files (the Android glue, AudioDeviceManager, the audio sources, Inter-App Audio and unused classes) and changed about 2,400 lines in the rest, including moving the device interface to std::string and ChannelMask. 91-99% of the remaining lines are unchanged from JUCE 7.0.12 (measured 29 Nov 2026), so a JUCE advisory against a file we kept applies as published. See smoothie/README.md."
+          },
+          "properties": [
+            {
+              "name": "clockwork:path",
+              "value": "smoothie/modules"
+            },
+            {
+              "name": "clockwork:modified",
+              "value": "yes"
+            },
+            {
+              "name": "clockwork:upstream_commit",
+              "value": "4f43011b96eb0636104cb3e433894cda98243626"
+            },
+            {
+              "name": "clockwork:version_file",
+              "value": "smoothie/modules/juce_core/system/juce_StandardHeader.h"
+            },
+            {
+              "name": "clockwork:version_pattern",
+              "value": "JUCE_MAJOR_VERSION\\s+(\\d+)[\\s\\S]*?JUCE_MINOR_VERSION\\s+(\\d+)[\\s\\S]*?JUCE_BUILDNUMBER\\s+(\\d+)"
+            }
+          ]
         }
       ]
     },
@@ -464,22 +495,49 @@
     {
       "type": "library",
       "bom-ref": "link-audio-renderer",
-      "name": "Ableton Link LinkAudioRenderer (receive half)",
-      "version": "Link-4.1.1",
-      "author": "Ableton AG",
+      "name": "LinkAudioInputRenderer",
+      "author": "Sam Aaron",
+      "description": "Receives and plays audio published by Link peers. Adapted from the receive half of Ableton Link's LinkAudioRenderer example; 863 of its 998 lines are ours (measured 29 Nov 2026), and the file's header lists the changes.",
       "licenses": [
         {
           "expression": "GPL-2.0-or-later"
         }
       ],
-      "externalReferences": [
-        {
-          "type": "vcs",
-          "url": "https://github.com/Ableton/link.git"
-        }
-      ],
       "pedigree": {
-        "notes": "Adapted from upstream's examples/linkaudio/LinkAudioRenderer.hpp; the changes are listed in the file's header."
+        "ancestors": [
+          {
+            "type": "library",
+            "bom-ref": "link-audio-renderer-example",
+            "name": "LinkAudioRenderer (Ableton Link, examples/linkaudio/LinkAudioRenderer.hpp)",
+            "version": "Link-4.1.1",
+            "author": "Ableton AG",
+            "licenses": [
+              {
+                "expression": "GPL-2.0-or-later"
+              }
+            ],
+            "externalReferences": [
+              {
+                "type": "vcs",
+                "url": "https://github.com/Ableton/link.git"
+              }
+            ],
+            "properties": [
+              {
+                "name": "clockwork:upstream_commit",
+                "value": "5ba907ae027a8c2ec8824463e37296dcefc5e9be"
+              },
+              {
+                "name": "clockwork:version_file",
+                "value": "external/fetch-link.cmake"
+              },
+              {
+                "name": "clockwork:version_pattern",
+                "value": "FetchContent_Declare\\(AbletonLink[\\s\\S]*?GIT_TAG\\s+(\\S+)"
+              }
+            ]
+          }
+        ]
       },
       "properties": [
         {
@@ -487,20 +545,8 @@
           "value": "src/native/vendor/LinkAudioInputRenderer.hpp"
         },
         {
-          "name": "clockwork:modified",
+          "name": "clockwork:own",
           "value": "yes"
-        },
-        {
-          "name": "clockwork:upstream_commit",
-          "value": "5ba907ae027a8c2ec8824463e37296dcefc5e9be"
-        },
-        {
-          "name": "clockwork:version_file",
-          "value": "external/fetch-link.cmake"
-        },
-        {
-          "name": "clockwork:version_pattern",
-          "value": "FetchContent_Declare\\(AbletonLink[\\s\\S]*?GIT_TAG\\s+(\\S+)"
         },
         {
           "name": "clockwork:targets",
