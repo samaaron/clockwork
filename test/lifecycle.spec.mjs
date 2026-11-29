@@ -336,6 +336,28 @@ test("shutdown() settles what is waiting on the engine at once, rather than seco
   expect(r.settled, "a sync() pending at shutdown() was left to time out").toBe(true);
 });
 
+test("purge() called just before shutdown() resolves without throwing", async ({ page, clockworkConfig }) => {
+  // shutdown() sets #workletNode to null at once. purge() used to read #workletNode.port again when the ack or its
+  // timeout arrived, threw a TypeError and never resolved.
+  await boot(page);
+  const r = await page.evaluate(async ([config, withinSrc]) => {
+    const within = eval(withinSrc);
+    const cw = new window.Clockwork(config);
+    await cw.init();
+    const errors = [];
+    const onError = (e) => errors.push(String(e.error?.message ?? e.message ?? e));
+    window.addEventListener("error", onError);
+    const purged = cw.purge();
+    await cw.shutdown();
+    const out = await within(purged, 3000);
+    window.removeEventListener("error", onError);
+    return { ...out, errors };
+  }, [clockworkConfig, within]);
+  expect(r.settled, "purge() never resolved").toBe(true);
+  expect(r.error ?? null).toBe(null);
+  expect(r.errors, "uncaught errors").toEqual([]);
+});
+
 test("the engine's state is native's, and every change of it is said", async ({ page, clockworkConfig }) => {
   // One answer to "what is the engine doing?", in the words ClockworkEngine uses (src/engine_state.h), in place of a
   // host keeping its own flags from half a dozen events. Suspending the audio is the context's business, not a state.
@@ -521,4 +543,34 @@ test("after a shutdown on the context the host supplied, the engine's audio thre
   }, clockworkConfig);
   expect(r.running, "the engine rendered before the shutdown").toBeGreaterThan(50);
   expect(r.after, "blocks rendered in the second after the shutdown").toBe(0);
+});
+
+test("pagehide stops the worklet before shutdown() awaits anything", async ({ page, clockworkConfig, clockworkMode }) => {
+  // After pagehide the page runs no more tasks, so shutdown() code after its first await never runs. If the worklet
+  // is not stopped before that await it keeps rendering, and WebKit keeps the suspended OfflineAudioContext, its
+  // worklet and the wasm memory alive (~100 MB per reload of Sonic Pi's plugin page, 29 Nov 2026). The test blocks
+  // the main thread after dispatching pagehide, as an unloaded page runs nothing, and checks that engineProcessCount
+  // stops rising. SAB only: that is where engineProcessCount is read live.
+  test.skip(clockworkMode !== "sab", "the engine's block count is read live in SAB mode");
+  await boot(page);
+  const r = await page.evaluate(async (config) => {
+    const ctx = new AudioContext();
+    const cw = new window.Clockwork({ ...config, audioContext: ctx });
+    await cw.init();
+    const count = () => cw.getMetrics().engineProcessCount;
+    const busy = (ms) => { const end = performance.now() + ms; while (performance.now() < end); };
+    const a = count();
+    busy(300);
+    const running = count() - a;   // the worklet keeps rendering while the main thread is blocked
+    window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: false }));
+    busy(50);   // let the block in progress finish
+    const b = count();
+    busy(500);
+    const after = count() - b;
+    await new Promise((res) => setTimeout(res, 600));   // let shutdown() finish
+    await ctx.close();
+    return { running, after };
+  }, clockworkConfig);
+  expect(r.running, "engineProcessCount rose while the main thread was blocked").toBeGreaterThan(50);
+  expect(r.after, "blocks rendered after pagehide").toBe(0);
 });

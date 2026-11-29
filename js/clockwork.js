@@ -1114,6 +1114,9 @@ export class Clockwork {
     if (closed) this.#closedGeneration = Math.max(this.#closedGeneration, closed.generation ?? 0);
   }
 
+  // Teardown shared by shutdown(), reload and a failed boot: reject pending syncs, release the engine, clear the
+  // instance fields. shutdown() also removes the page listeners, sets the state to 'stopped' and drops the wasm
+  // memory; a reload keeps the memory and boots again.
   async #partialShutdown() {
     this.#abandonSyncs("the engine shut down");
 
@@ -1629,13 +1632,15 @@ export class Clockwork {
   async purge() {
     this.#ensureInitialized("purge");
 
+    // Keep the port: a shutdown() started meanwhile sets #workletNode to null before the ack or the timeout arrives.
+    const port = this.#workletNode.port;
     await new Promise(resolve => {
       let settled = false;
       const finish = () => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        this.#workletNode.port.removeEventListener('message', handler);
+        port.removeEventListener('message', handler);
         resolve();
       };
       const handler = (event) => {
@@ -1652,8 +1657,8 @@ export class Clockwork {
         this.#warn('purge() timed out waiting for clearSchedAck: the audio worklet may be gone');
         finish();
       }, PURGE_ACK_TIMEOUT_MS);
-      this.#workletNode.port.addEventListener('message', handler);
-      this.#workletNode.port.postMessage({ type: 'clearSched', ack: true });
+      port.addEventListener('message', handler);
+      port.postMessage({ type: 'clearSched', ack: true });
     });
   }
 
@@ -2013,14 +2018,9 @@ export class Clockwork {
     this.#eventEmitter.emit("shutdown");
     this.#audioHealthMonitor?.reset();
     this.#audioHealthMonitor = null;
-    this.#abandonSyncs("the engine shut down");
 
-    await this.#releaseEngine();
+    await this.#partialShutdown();
 
-    this.#oscChannel = null;
-    this.#initialized = false;
-    this.#tapViews = null;
-    this.#initPromise = null;
     this.#wasmMemory = null;
     this.bootStats = { initStartTime: null, initDuration: null };
   }
@@ -2141,9 +2141,14 @@ export class Clockwork {
 
   // The context let go of: its listener taken off (a reload would otherwise leave one on every context the engine has
   // ever had), and closed only if the engine made it — a host's context stays open, for the host.
-  // What shutdown() and a reload both let go, in this order: the transport and the front it fed, the worklet, then
-  // the context. One path, so neither can miss a step the other takes.
+  // Used by both shutdown() and reload. Order: tell the worklet to stop, dispose the transport and the front, wait
+  // for the worklet's 'retired' answer, then release the context.
+  // The worklet must be told before the first await. On pagehide the page runs no more tasks once the handler
+  // returns, so anything after an await never runs. When the stop word came after awaiting the OSC readers, the
+  // worklet kept rendering after a reload, and WebKit kept the suspended OfflineAudioContext, its worklet and the
+  // wasm memory alive: ~100 MB per reload of Sonic Pi's plugin page, out of memory after 39 reloads (29 Nov 2026).
   async #releaseEngine() {
+    const stopped = this.#retireWorklet();   // sets the stop word and posts 'retire' before its first await
     if (this.#osc) {
       await this.#osc.dispose();
       this.#osc = null;
@@ -2154,7 +2159,7 @@ export class Clockwork {
     // The front's devices close with the transport that fed them.
     this.#front?.dispose();
     this.#front = null;
-    await this.#retireWorklet();
+    await stopped;
     await this.#releaseAudioContext();
   }
 
@@ -2575,6 +2580,7 @@ export class Clockwork {
   }
 
   #waitForWorkletInit() {
+    const port = this.#workletNode.port;   // kept: a shutdown() during init sets #workletNode to null
     return new Promise((resolve, reject) => {
       const timeout = setTimeout(() => {
         reject(new Error("AudioWorklet initialization timeout"));
@@ -2583,14 +2589,14 @@ export class Clockwork {
       const messageHandler = async (event) => {
         if (event.data.type === "error") {
           clearTimeout(timeout);
-          this.#workletNode.port.removeEventListener("message", messageHandler);
+          port.removeEventListener("message", messageHandler);
           { const e = new Error(event.data.error || "AudioWorklet error"); if (event.data.stack) e.stack = event.data.stack; reject(e); }
           return;
         }
 
         if (event.data.type === "initialized") {
           clearTimeout(timeout);
-          this.#workletNode.port.removeEventListener("message", messageHandler);
+          port.removeEventListener("message", messageHandler);
 
           if (event.data.success) {
            try {
@@ -2612,7 +2618,7 @@ export class Clockwork {
             this.#clock = new ClockworkClock({
               mode: this.#config.mode,
               audioContext: this.#audioContext,
-              workletPort: this.#workletNode.port,
+              workletPort: port,
             });
             this.#clock.initSharedViews(sharedBuffer, arenaBase, bufferConstants);
             // The engine's time is read where the engine publishes it (its sample clock), never computed here
@@ -2642,8 +2648,8 @@ export class Clockwork {
         }
       };
 
-      this.#workletNode.port.addEventListener("message", messageHandler);
-      this.#workletNode.port.start();
+      port.addEventListener("message", messageHandler);
+      port.start();
     });
   }
 
