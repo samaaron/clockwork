@@ -82,6 +82,21 @@ TEST_CASE("EngineState: fixture engine is Running", "[EngineState]") {
     REQUIRE(fix.waitForReply("/dummy/pong", r));
 }
 
+// Config::manualAudioPump is documented to imply headless, but init() only
+// checked headless before opening a device. SuperSonic's --render-on-request
+// sets manualAudioPump without headless, so it opened the machine's default
+// output. RealDeviceGuard.h fails any case that tries to open a real device,
+// with the case's name, before the device is opened.
+TEST_CASE("EngineState: init() with manualAudioPump set and headless off opens no audio device",
+          "[EngineState]") {
+    auto cfg = EngineFixture::defaultConfig();
+    cfg.manualAudioPump = true;
+    cfg.headless = false;
+    EngineFixture fix(cfg);
+    CHECK(fix.engine().engineState() == EngineState::Running);
+    CHECK(fix.engine().currentDevice().name.empty());
+}
+
 TEST_CASE("EngineState: switchDevice in headless doesn't change state", "[EngineState]") {
     EngineFixture fix;
     CHECK(fix.engine().engineState() == EngineState::Running);

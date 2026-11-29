@@ -425,9 +425,14 @@ void ClockworkEngine::init(const Config& cfg) {
     if (!cfg.appName.empty())
         publishedAppName() = cfg.appName;
 
-    mHeadless = cfg.headless;
+    // Config::manualAudioPump implies headless: with it set, the caller renders
+    // every block, so don't open a device. Opening one changes the machine's
+    // output settings under every other app using it.
+    const bool headless = cfg.headless || cfg.manualAudioPump;
+    mHeadless = headless;
     mClockworkClock.setFreewheelClock(cfg.freewheelClock, cfg.freewheelOriginNtp);
     mCurrentConfig = cfg;
+    mCurrentConfig.headless = headless;
     // mBootInputChannels may be kAutoChannelCount (-1) here — resolved to a
     // concrete count when enableInputChannels() is eventually called.
     mBootInputChannels = cfg.numInputChannels;
@@ -455,7 +460,7 @@ void ClockworkEngine::init(const Config& cfg) {
         mPreferredInputDevice = cfg.inputDevice;
 
     // The device lane opens boot's device, as it opens every other.
-    if (!cfg.headless) runOnDeviceLane([this, &cfg] { initAudioDevice(cfg); });
+    if (!headless) runOnDeviceLane([this, &cfg] { initAudioDevice(cfg); });
     initEngine(cfg);
 }
 
