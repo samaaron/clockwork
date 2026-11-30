@@ -10,7 +10,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -306,6 +306,13 @@ test("code vendored inside a fork needs an entry of its own", () => {
   assert.match(r.text, /fork\/vendor\/lib: vendored, but not in docs\/components.cdx.json/);
 });
 
+test("check treats a README next to vendored code as the project's own file", () => {
+  const dir = fixtureProject();
+  writeFileSync(join(dir, "fork", "vendor", "README.md"), "what is vendored here, and why\n");
+  const r = checkProject(dir);
+  assert.ok(r.ok, r.text);
+});
+
 // Edits the fixture list: makes `fork` own code (clockwork:own, no version, no upstream properties) and nests `lib`
 // inside it, as Smoothie nests JUCE; then calls `edit`.
 const asOwn = (edit = () => {}) => (l) => {
@@ -478,4 +485,210 @@ test("a target built with other options gets a document of its own, listing only
   assert.throws(() => execFileSync("node", [script, "target", "linux-x64", out, "test", "--option", "CLOCKWORK_NOPE=OFF", "--variant", "x"],
                                    { encoding: "utf8", cwd: root, stdio: "pipe" }),
                 /CLOCKWORK_NOPE/);
+});
+
+// clockwork configured with -DCLOCKWORK_RUST=OFF, as clockwork-sys configures it for a Rust program that links the
+// crates itself (Sonic Pi's plugin). Those crates are in the program's lockfile and document, so clockwork's lists none.
+test("with CLOCKWORK_RUST off, clockwork's document lists no crates except the forks", () => {
+  execFileSync("node", [script, "target", "macos-arm64", out, "test", "--option", "CLOCKWORK_RUST=OFF", "--variant", "embedded"],
+               { encoding: "utf8", cwd: root });
+  const d = JSON.parse(readFileSync(join(out, "clockwork-macos-arm64-embedded.cdx.json"), "utf8"));
+  // the forks keep their entries, with crates.io purls so scan can look them up; the cargo walk adds no crates
+  const walked = d.components.filter((c) => c.purl?.startsWith("pkg:cargo/") && !prop(c, "path"));
+  assert.deepEqual(walked.map((c) => c.name), [], "a crate of the umbrella in the embedded build's document");
+  assert.ok(d.components.some((c) => c.name === "oscpack"));
+  assert.ok(!d.metadata.properties.some((p) => p.name === "clockwork:cargo-features"));
+});
+
+test("`target all` writes clockwork's CI targets, not windows-arm64, which a product must ask for", () => {
+  assert.ok(existsSync(join(out, "clockwork-windows-x64.cdx.json")));
+  assert.ok(!existsSync(join(out, "clockwork-windows-arm64.cdx.json")));
+});
+
+// Makes a product shaped like Sonic Pi's plugin: a Rust program with its own Cargo manifest and lockfile, whose path
+// dependencies are its own crate, a vendored fork (macOS only) and a crate from the engine it pins; a page whose npm
+// packages ship on native targets; and its own list of targets. Returns its root.
+function productProject({ deps = "", list = (l) => l } = {}) {
+  const top = mkdtempSync(join(tmpdir(), "clockwork-sbom-product-"));
+  process.on("exit", () => rmSync(top, { recursive: true, force: true }));
+  const crate = (dir, name, version, extra = "") => {
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(join(dir, "Cargo.toml"), `[package]\nname = "${name}"\nversion = "${version}"\nedition = "2021"\n${extra}`);
+    writeFileSync(join(dir, "src", "lib.rs"), "");
+  };
+  const prod = join(top, "product");
+  const engine = join(prod, "engine");
+  bareProject(engine, "engine", "");
+  crate(join(engine, "crate"), "engine-crate", "0.1.0");
+  commitAll(engine);
+  crate(join(prod, "helper"), "helper", "0.1.0");
+  crate(join(prod, "external", "fork"), "fork", "0.6.5");
+  crate(join(top, "stray"), "stray", "0.1.0");
+  crate(prod, "product", "1.0.0",
+    `\n[dependencies]\nhelper = { path = "helper" }\nengine-crate = { path = "engine/crate" }\n${deps}\n` +
+    `[target.'cfg(target_os = "macos")'.dependencies]\nfork = { path = "external/fork" }\n`);
+  execFileSync("cargo", ["generate-lockfile", "--offline", "--manifest-path", join(prod, "Cargo.toml")], { stdio: "pipe" });
+  mkdirSync(join(prod, "page"));
+  writeFileSync(join(prod, "page", "package.json"), JSON.stringify({ name: "page", dependencies: { leftpad: "^1.3.0" } }));
+  writeFileSync(join(prod, "page", "package-lock.json"), JSON.stringify({ lockfileVersion: 3, packages: { "": { name: "page" }, "node_modules/leftpad": { version: "1.3.0", license: "MIT" } } }));
+  const p = (n, value) => ({ name: `clockwork:${n}`, value });
+  mkdirSync(join(prod, "docs"));
+  writeFileSync(join(prod, "docs", "components.cdx.json"), JSON.stringify(list({
+    bomFormat: "CycloneDX", specVersion: "1.6", version: 1,
+    metadata: {
+      component: { type: "application", "bom-ref": "product", name: "product" },
+      properties: [p("vendor-dirs", "external"), p("pins", "engine"), p("cargo-manifest", "Cargo.toml"), p("npm", "page"),
+                   p("targets", "macos-arm64,windows-arm64")],
+    },
+    components: [
+      { type: "library", "bom-ref": "fork", name: "fork", version: "0.6.5", licenses: [{ expression: "MIT" }], properties: [
+        p("path", "external/fork"), p("targets", "cargo"), p("version_file", "external/fork/Cargo.toml"),
+        p("version_pattern", '^version = "([^"]+)"'), p("upstream_commit", fork), p("modified", "yes")] },
+    ],
+  }), null, 2));
+  return prod;
+}
+
+test("a product's crates come from its lockfile, and each path dependency is its own, its pin's or a listed fork", () => {
+  const prod = productProject();
+  const c = checkProject(prod);
+  assert.ok(c.ok, c.text);
+  const outdir = join(prod, "sbom");
+  execFileSync("node", [script, "--root", prod, "target", "all", outdir, "1.0.0"], { encoding: "utf8" });
+  const read = (n) => JSON.parse(readFileSync(join(outdir, n), "utf8"));
+  // only the product's targets are written, for it and for its pins
+  assert.deepEqual(readdirSync(outdir).sort(),
+    ["engine-macos-arm64.cdx.json", "engine-windows-arm64.cdx.json", "product-macos-arm64.cdx.json", "product-windows-arm64.cdx.json"]);
+  const mac = read("product-macos-arm64.cdx.json");
+  const win = read("product-windows-arm64.cdx.json");
+  // helper is the product's own crate and engine-crate is the engine's: neither becomes a component
+  assert.deepEqual(mac.components.map((x) => x.name), ["engine", "fork", "leftpad"]);
+  assert.deepEqual(win.components.map((x) => x.name), ["engine", "leftpad"], "the fork is a macOS dependency");
+  const f = mac.components.find((x) => x.name === "fork");
+  assert.equal(f.purl, undefined, "the fork is the list's entry, not a crates.io package");
+  assert.equal(prop(f, "modified"), "yes");
+  assert.equal(mac.metadata.properties.find((x) => x.name === "clockwork:cargo-manifest").value, "Cargo.toml");
+});
+
+test("a path dependency no list accounts for fails the run", () => {
+  const prod = productProject({ deps: 'stray = { path = "../stray" }' });
+  let err = "";
+  try {
+    execFileSync("node", [script, "--root", prod, "target", "macos-arm64", join(prod, "sbom"), "1.0.0"], { encoding: "utf8", stdio: "pipe" });
+  } catch (e) {
+    err = e.stderr.toString();
+  }
+  assert.match(err, /stray 0\.1\.0: a path dependency .*stray.* that no list accounts for/);
+});
+
+test("check fails when a clockwork:submodule entry's commit differs from the checked-out commit", () => {
+  const dir = fixtureProject();
+  const lib = join(dir, "fork", "vendor", "lib");
+  writeFileSync(join(lib, "lib.c"), "");
+  const head = commitAll(lib);
+  const file = join(dir, "docs", "components.cdx.json");
+  const edit = (commit) => {
+    const l = JSON.parse(readFileSync(file, "utf8"));
+    const c = l.components.find((x) => x.name === "lib");
+    c.version = commit.slice(0, 7);
+    c.properties.find((x) => x.name === "clockwork:upstream_commit").value = commit;
+    if (!c.properties.some((x) => x.name === "clockwork:submodule")) c.properties.push({ name: "clockwork:submodule", value: "yes" });
+    writeFileSync(file, JSON.stringify(l, null, 2));
+  };
+  edit(head);
+  const good = checkProject(dir);
+  assert.ok(good.ok, good.text);
+  edit("1234567" + "0".repeat(33));
+  const bad = checkProject(dir);
+  assert.ok(!bad.ok);
+  assert.match(bad.text, new RegExp(`lib: fork/vendor/lib is checked out at ${head.slice(0, 7)}, the list records 1234567`));
+});
+
+// Makes a fake CMake build directory: CMakeCache.txt holds the options it was configured with, and
+// compile_commands.json (plus any --compiled file) the files it compiled.
+function cmakeBuild(source, cache, commands) {
+  const dir = mkdtempSync(join(tmpdir(), "clockwork-sbom-build-"));
+  process.on("exit", () => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(join(dir, "CMakeCache.txt"), [`CMAKE_HOME_DIRECTORY:INTERNAL=${source}`, ...cache].join("\n") + "\n");
+  writeFileSync(join(dir, "compile_commands.json"), JSON.stringify(commands(dir)));
+  return dir;
+}
+const sbomRun = (args) => {
+  try {
+    return { ok: true, text: execFileSync("node", [script, ...args], { encoding: "utf8", stdio: "pipe" }) };
+  } catch (e) {
+    return { ok: false, text: e.stdout.toString() + e.stderr.toString() };
+  }
+};
+
+test("--build reads the options from CMakeCache.txt and fails on compiled files no list accounts for", () => {
+  const top = mkdtempSync(join(tmpdir(), "clockwork-sbom-built-"));
+  process.on("exit", () => rmSync(top, { recursive: true, force: true }));
+  mkdirSync(join(top, "extra"));
+  const p = (n, value) => ({ name: `clockwork:${n}`, value });
+  const dir = fixtureProject((l) => {
+    l.metadata.properties.push(p("own-dirs", "../extra"));
+    // a library the build fetches into one of the product's directories
+    l.components.push({ type: "library", "bom-ref": "gen", name: "gen", version: "2.0", licenses: [{ expression: "MIT" }], properties: [
+      p("fetch", "gen"), p("build-path", "out/gen, out/gen-x64"), p("targets", "native"), p("upstream_commit", lib)] });
+    // a vendor directory that is a single component (like SuperSonic's sc3-plugins)
+    l.metadata.properties.find((x) => x.name === "clockwork:vendor-dirs").value = "fork/vendor,third";
+    l.components.push({ type: "library", "bom-ref": "third", name: "third", version: "1234567", licenses: [{ expression: "MIT" }], properties: [
+      p("path", "third"), p("targets", "native"), p("version_from", "upstream_commit"), p("upstream_commit", lib)] });
+    return l;
+  }, join(top, "fixture"));
+  mkdirSync(join(dir, "third"));
+  writeFileSync(join(dir, "third", "t.c"), "");
+  const cw = (...parts) => join(root, ...parts);
+  const good = (b) => [
+    // an include directory that is itself a vendor directory: allowed, since check requires an entry for everything in it
+    { directory: b, file: cw("src", "vendor", "oscpack", "osc", "OscTypes.cpp"),
+      arguments: ["c++", `-I${cw("src")}`, `-I${cw("src", "vendor")}`, "-isystem", "/usr/include", "-c", cw("src", "vendor", "oscpack", "osc", "OscTypes.cpp")] },
+    { directory: dir, file: "third/t.c", arguments: ["cc", "-c", "third/t.c"] },
+    { directory: dir, file: "fork/a.c", command: "cc -I../extra -c fork/a.c" },
+    { directory: dir, file: join(top, "extra", "b.c"), arguments: ["cc", "-c", join(top, "extra", "b.c")] },
+    { directory: dir, file: join(dir, "out", "gen", "g.c"), arguments: ["cc", "-c", join(dir, "out", "gen", "g.c")] },
+    // a build-path can list one build per architecture
+    { directory: dir, file: join(dir, "out", "gen-x64", "g.c"), arguments: ["cc", "-c", join(dir, "out", "gen-x64", "g.c")] },
+    { directory: b, file: join(b, "generated", "config.cpp"), arguments: ["c++", "-c", join(b, "generated", "config.cpp")] },
+  ];
+  const cache = ["CLOCKWORK_PLUGINS:BOOL=OFF", "PRJ_THING:BOOL=ON"];
+  const own = join(top, "own.json");
+  writeFileSync(own, JSON.stringify([{ directory: dir, file: cw("src", "embed", "clockwork_embed.cpp"), arguments: ["c++", "-c", cw("src", "embed", "clockwork_embed.cpp")] }]));
+
+  const b1 = cmakeBuild(dir, cache, good);
+  const outdir = join(top, "sbom");
+  const r = sbomRun(["--root", dir, "target", "macos-arm64", outdir, "v1", "--build", b1, "--compiled", own]);
+  assert.ok(r.ok, r.text);
+  assert.match(r.text, /8 compiled files/);
+  const cwDoc = JSON.parse(readFileSync(join(outdir, "clockwork-macos-arm64.cdx.json"), "utf8"));
+  const n = new Set(cwDoc.components.map((c) => c.name.split(" ")[0]));
+  for (const off of ["CLAP", "VST"]) assert.ok(!n.has(off), `the build's document lists ${off}, which its cache turned off`);
+  assert.match(cwDoc.metadata.properties.find((x) => x.name === "clockwork:build-options").value, /CMakeCache\.txt.*CLOCKWORK_PLUGINS=OFF/);
+
+  // failures: vendored code with no entry, a file outside every project, and a compiled component the options exclude
+  const b2 = cmakeBuild(dir, cache, (b) => [
+    ...good(b),
+    { directory: dir, file: "fork/vendor/other/y.c", arguments: ["cc", "-c", "fork/vendor/other/y.c"] },
+    { directory: dir, file: "/nowhere/z.c", arguments: ["cc", "-c", "/nowhere/z.c"] },
+    { directory: b, file: join(b, "_deps", "vst3_pluginterfaces-src", "base", "x.cpp"),
+      arguments: ["c++", `-I${join(dir, "fork", "vendor", "other")}`, "-c", join(b, "_deps", "vst3_pluginterfaces-src", "base", "x.cpp")] },
+  ]);
+  const outdir2 = join(top, "sbom2");
+  const bad = sbomRun(["--root", dir, "target", "macos-arm64", outdir2, "v1", "--build", b2, "--compiled", own]);
+  assert.ok(!bad.ok);
+  assert.match(bad.text, /fork\/vendor\/other\/y\.c: vendored code \(under fork\/vendor\) that no entry of fixture's list covers/);
+  assert.match(bad.text, /\/nowhere\/z\.c: compiled, but in no project, component or own directory/);
+  assert.match(bad.text, /x\.cpp: VST 3 pluginterfaces's, which clockwork's document for macos-arm64 does not list/);
+  assert.match(bad.text, /fork\/vendor\/other: an include directory of vendored code/);
+  assert.ok(!existsSync(outdir2), "documents written for a build that does not match them");
+
+  // fails on a build configured from a project outside the chain
+  const elsewhere = cmakeBuild(top, cache, good);
+  assert.match(sbomRun(["--root", dir, "target", "macos-arm64", join(top, "sbom3"), "v1", "--build", elsewhere]).text,
+               /configured from .*, which is not fixture or a project it pins/);
+  // --build takes one target, not all, and doesn't accept --option
+  assert.match(sbomRun(["--root", dir, "target", "all", outdir, "v1", "--build", b1]).text, /--build names one target's build/);
+  assert.match(sbomRun(["--root", dir, "target", "macos-arm64", outdir, "v1", "--build", b1, "--option", "CLOCKWORK_LINK=OFF", "--variant", "x"]).text,
+               /--build takes the options from the build/);
 });

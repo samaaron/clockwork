@@ -21,7 +21,8 @@
  *       says (clockwork:version_file and clockwork:version_pattern name where
  *       to read it), when an entry names no targets, or when it names a CMake
  *       option that does not exist. An unlisted vendored library makes the
- *       SBOM incomplete.
+ *       SBOM incomplete. Also fails when an entry marked clockwork:submodule
+ *       is not checked out at the commit the entry records.
  *
  *       Code we forked and now maintain as our own goes in the list as an
  *       ancestor (metadata.component.pedigree.ancestors), not as a component.
@@ -63,6 +64,20 @@
  *       as a submodule regenerates the document for its pin and references it
  *       from its own SBOM rather than copying its contents.
  *
+ *   node scripts/sbom.mjs target <name> [outdir] [version] --build <dir> [--compiled <file>]...
+ *       Writes the documents for one existing build. <dir> is the CMake build
+ *       directory (for a product, the build of the project it pins). Options
+ *       are read from <dir>/CMakeCache.txt instead of using the defaults.
+ *       Every file in <dir>/compile_commands.json, and every include directory
+ *       it uses, must belong to a project's own code, to a component listed in
+ *       the document for this target, or to files the configure generated.
+ *       `--compiled` adds another compilation database, for code the product
+ *       compiles outside CMake (such as a Rust build script's cc builds). The
+ *       run fails, writing nothing, on vendored code with no entry, on a
+ *       component the options should have left out but the build compiled,
+ *       and on a file outside every project. Include directories outside every
+ *       project (the toolchain's and the system's) are allowed and counted.
+ *
  *   node scripts/sbom.mjs scan <document>...
  *       Looks every component of the documents up in the advisory databases
  *       and fails on any advisory not accepted by docs/vex.cdx.json. Crates
@@ -84,13 +99,21 @@
  * pins are reached the same way through them. Its scan applies the VEX
  * statements of every project in the chain.
  *
- * Needs node and cargo (for `cargo metadata`, clockwork's tree only); no
- * other tool.
+ * A product that is a Rust program and links clockwork's crates itself (Sonic
+ * Pi's plugin uses clockwork-sys with CLOCKWORK_RUST off) sets
+ * clockwork:cargo-manifest. Its crates then come from its own lockfile and go
+ * in its document, and clockwork's document lists no crates. Each path
+ * dependency must be one of: a fork in the product's list with
+ * clockwork:targets "cargo" (added to each document whose resolve reaches
+ * it), code inside a pinned project (that project's document lists it), or
+ * the product's own code. Any other path dependency fails the run.
+ *
+ * Needs node and cargo (for `cargo metadata`); no other tools.
  */
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
-import { basename, dirname, join, relative, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -98,8 +121,8 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 // Where clockwork's hand-carried code lives. Each entry directly under one of
 // these must be covered by a component's `clockwork:path`.
 const VENDOR_DIRS = ["src/vendor", "src/native/vendor", "external"];
-// clockwork's own files that sit beside vendored code.
-const OWN = [/\.cmake$/, /^CLOCKWORK.*\.md$/i, /^\./];
+// A project's own files that sit next to vendored code: CMake glue, notes on what it vendors, READMEs.
+const OWN = [/\.cmake$/, /^CLOCKWORK.*\.md$/i, /^README(\.md)?$/i, /^\./];
 // Not descended into when looking for CMakeLists.txt.
 const SKIP = new Set([".git", "node_modules", "target", "build", "dist"]);
 
@@ -112,10 +135,14 @@ const TARGETS = {
   "macos-arm64": { kind: "native", triple: "aarch64-apple-darwin" },
   "macos-x64":   { kind: "native", triple: "x86_64-apple-darwin" },
   "windows-x64": { kind: "native", triple: "x86_64-pc-windows-msvc", windows: true },
+  // Not built by clockwork's CI. A product that ships it (Sonic Pi's plugin) adds it to its clockwork:targets.
+  "windows-arm64": { kind: "native", triple: "aarch64-pc-windows-msvc", windows: true, ci: false },
   // The engine's Rust umbrella compiled into the wasm module, plus the MIDI
   // and gamepad subsystems built as wasm-bindgen modules (build-web-subsystems.sh).
   "web":         { kind: "web", triple: "wasm32-unknown-emscripten", subsystems: "wasm32-unknown-unknown" },
 };
+// The targets `target all` writes when a project's list doesn't set clockwork:targets.
+const CI_TARGETS = Object.keys(TARGETS).filter((t) => TARGETS[t].ci !== false);
 
 const prop = (c, name) => c.properties?.find((p) => p.name === `clockwork:${name}`)?.value;
 // Returns a component followed by every component nested in it (CycloneDX `components`), e.g. Smoothie and its JUCE
@@ -135,22 +162,83 @@ const isOwn = (c) => prop(c, "own") === "yes";
 //                            own (clockwork, or a product built on it); they
 //                            describe themselves, so their trees are skipped
 //                            here too
+//   clockwork:targets        the targets it ships; `target all` writes these
+//                            for it and its pins (clockwork's CI targets if
+//                            unset)
+//   clockwork:cargo-manifest for a product that is a Rust program: its
+//                            Cargo.toml, whose lockfile gives the crates in
+//                            its binary
+//   clockwork:npm            directories whose package.json and
+//                            package-lock.json list the npm packages it
+//                            ships, on every target (unset: the root's, on
+//                            the web target only)
+//   clockwork:own-dirs       directories outside its root that hold its own
+//                            code, for the --build check
 export function project(root = ROOT) {
   const list = JSON.parse(readFileSync(join(root, "docs", "components.cdx.json"), "utf8"));
   const setting = (name) => prop(list.metadata ?? {}, name);
   const csv = (v) => (v === undefined ? null : v.split(",").map((s) => s.trim()).filter(Boolean));
   const pins = csv(setting("pins")) ?? [];
+  const name = list.metadata?.component?.name ?? "clockwork";
+  const targets = csv(setting("targets")) ?? CI_TARGETS;
+  for (const t of targets) {
+    if (!TARGETS[t]) throw new Error(`${name}: clockwork:targets names ${t}; one of ${Object.keys(TARGETS).join(", ")}`);
+  }
   return {
     root,
     list,
-    name: list.metadata?.component?.name ?? "clockwork",
+    name,
     vendorDirs: csv(setting("vendor-dirs")) ?? VENDOR_DIRS,
     optionPrefix: setting("option-prefix") ?? "CLOCKWORK_",
     skipDirs: new Set([...(csv(setting("skip-dirs")) ?? []), ...pins]),
     pins,
-    // The Rust workspace a build links crates from: clockwork's.
+    targets,
+    // true when clockwork's own Rust umbrella exists, which a default build links
     cargo: existsSync(join(root, "rust", "clockwork-native", "Cargo.toml")),
+    cargoManifest: setting("cargo-manifest") ?? null,
+    npmDirs: csv(setting("npm")),
+    ownDirs: csv(setting("own-dirs")) ?? [],
   };
+}
+
+// Every project a project pins, directly or through its pins, once each.
+function pinnedProjects(proj, out = new Map()) {
+  for (const path of proj.pins) {
+    const pin = project(join(proj.root, path));
+    const key = realpathSync(pin.root);
+    if (out.has(key)) continue;
+    out.set(key, pin);
+    pinnedProjects(pin, out);
+  }
+  return [...out.values()];
+}
+
+// True when path p is dir or inside it. Both must be canonical (see canonical()).
+const within = (p, dir) => p === dir || p.startsWith(dir.endsWith(sep) ? dir : dir + sep);
+
+// Resolves symlinks (macOS's /tmp is /private/tmp) and, on Windows, the on-disk case of each name. If the path doesn't
+// exist (a build output since removed), the existing part is resolved and the rest appended unchanged.
+function canonical(p) {
+  let head = resolve(p);
+  const tail = [];
+  while (!existsSync(head)) {
+    const up = dirname(head);
+    if (up === head) break;
+    tail.unshift(basename(head));
+    head = up;
+  }
+  return join(realpathSync.native(head), ...tail);
+}
+
+// The commit `dir` is checked out at if it is the top of a git checkout (a submodule), otherwise null.
+function checkedOut(dir) {
+  const git = (...args) => execFileSync("git", ["-C", dir, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+  try {
+    if (canonical(git("rev-parse", "--show-toplevel")) !== canonical(dir)) return null;
+    return git("rev-parse", "HEAD");
+  } catch {
+    return null;
+  }
 }
 
 function cmakeFiles(proj, dir = proj.root, out = []) {
@@ -226,7 +314,11 @@ function check(proj = project()) {
   for (const c of [...listed, ...ancestors, ...adaptedFrom]) {
     const p = prop(c, "path");
     if (p && !existsSync(join(proj.root, p))) problems.push(`${c.name}: ${p} does not exist`);
-    if (!p && !prop(c, "fetch") && !adaptedFrom.includes(c)) problems.push(`${c.name}: neither clockwork:path nor clockwork:fetch`);
+    // clockwork:build-path: where a build puts code it fetches or builds (a clone made by a build script, or one build
+    // per architecture; comma-separated). These directories don't exist in a clean checkout.
+    if (!p && !prop(c, "fetch") && !prop(c, "build-path") && !adaptedFrom.includes(c)) {
+      problems.push(`${c.name}: neither clockwork:path nor clockwork:fetch`);
+    }
     // A vendored entry's version is what its source says, read every time;
     // code with no release versions is versioned by its upstream commit
     // (clockwork:version_from = upstream_commit).
@@ -255,13 +347,27 @@ function check(proj = project()) {
       else if (!commit || !commit.startsWith(recorded)) problems.push(`${c.name}: ${cfile} records upstream commit ${recorded}, the list records ${commit ?? "none"}`);
     }
     if (commit && !/^[0-9a-f]{40}$/.test(commit)) problems.push(`${c.name}: clockwork:upstream_commit is not a full commit id`);
+    // clockwork:submodule: the entry's commit must match the checked-out commit, so bumping the submodule needs a
+    // matching change to the list.
+    if (prop(c, "submodule") === "yes") {
+      const at = p ? checkedOut(join(proj.root, p)) : null;
+      if (!at) problems.push(`${c.name}: clockwork:submodule, but ${p ?? "it has no path, so it"} is not a git checkout of its own`);
+      else if (at !== commit) problems.push(`${c.name}: ${p} is checked out at ${at.slice(0, 7)}, the list records ${commit ? commit.slice(0, 7) : "none"}`);
+    }
     if (ancestors.includes(c) || adaptedFrom.includes(c)) continue;
     // Which builds compile it in: targets, and the options that include or exclude it.
     if (!inner.has(c)) {
       const targets = prop(c, "targets");
-      if (!targets) problems.push(`${c.name}: no clockwork:targets (native, web, windows, or none)`);
+      if (!targets) problems.push(`${c.name}: no clockwork:targets (native, web, windows, cargo, or none)`);
       else for (const t of targets.split(",")) {
-        if (!["native", "web", "windows", "none"].includes(t.trim())) problems.push(`${c.name}: unknown target "${t}" in clockwork:targets`);
+        if (!["native", "web", "windows", "cargo", "none"].includes(t.trim())) problems.push(`${c.name}: unknown target "${t}" in clockwork:targets`);
+      }
+      // "cargo": a crate the product's Cargo manifest reaches through a path dependency. It goes only in the documents
+      // whose resolve reaches it.
+      if (targets?.split(",").some((t) => t.trim() === "cargo")) {
+        if (targets.trim() !== "cargo") problems.push(`${c.name}: clockwork:targets "cargo" goes alone: cargo's resolve decides where it is`);
+        if (!proj.cargoManifest) problems.push(`${c.name}: clockwork:targets "cargo", but the list names no clockwork:cargo-manifest to resolve it`);
+        if (!p || !existsSync(join(proj.root, p, "Cargo.toml"))) problems.push(`${c.name}: clockwork:targets "cargo", but ${p ?? "it has no path, and"} holds no Cargo.toml`);
       }
       for (const key of ["option", "unless"]) {
         const o = prop(c, key);
@@ -285,6 +391,15 @@ function check(proj = project()) {
       if (!covered) problems.push(`${p}: vendored, but not in docs/components.cdx.json`);
     }
   }
+
+  // Files and directories named in the settings must exist.
+  if (proj.cargoManifest && !existsSync(join(proj.root, proj.cargoManifest))) problems.push(`clockwork:cargo-manifest: ${proj.cargoManifest} does not exist`);
+  for (const d of proj.npmDirs ?? []) {
+    for (const f of ["package.json", "package-lock.json"]) {
+      if (!existsSync(join(proj.root, d, f))) problems.push(`clockwork:npm: ${join(d, f)} does not exist`);
+    }
+  }
+  for (const d of proj.ownDirs) if (!existsSync(join(proj.root, d))) problems.push(`clockwork:own-dirs: ${d} does not exist`);
 
   for (const f of fetches(proj)) {
     const c = components.find((x) => prop(x, "fetch") === f.name);
@@ -325,12 +440,11 @@ function cargoLicence(pkg) {
   return undefined;
 }
 
-// The third-party crates a build of `manifest` compiles for `triple`: the
-// resolve graph walked from its root over normal and build dependencies (not
-// dev), as cargo resolves it for that platform. Workspace members are
-// clockwork's own and are not components of it.
-function cargoComponents(proj, manifest, triple, features, members) {
-  const args = ["metadata", "--format-version", "1", "--locked", "--manifest-path", join(proj.root, manifest), "--filter-platform", triple];
+// The packages a build of `manifest` compiles for `triple`: cargo's resolve graph walked from the root over normal and
+// build dependencies (not dev), for that platform. Returns cargo's package records, each with its source (none for a
+// path dependency) and manifest path.
+function cargoPackages(manifest, triple, features) {
+  const args = ["metadata", "--format-version", "1", "--locked", "--manifest-path", manifest, "--filter-platform", triple];
   if (features) args.push("--no-default-features", "--features", features.join(","));
   const meta = JSON.parse(execFileSync("cargo", args, { encoding: "utf8", maxBuffer: 64 << 20 }));
   const byId = new Map(meta.packages.map((p) => [p.id, p]));
@@ -345,30 +459,58 @@ function cargoComponents(proj, manifest, triple, features, members) {
       if (d.dep_kinds.some((k) => k.kind === null || k.kind === "build")) queue.push(d.pkg);
     }
   }
-  const out = [];
-  for (const id of seen) {
-    const p = byId.get(id);
-    if (members.has(p.name)) continue;
-    const licence = cargoLicence(p);
-    out.push({
-      type: "library",
-      "bom-ref": `pkg:cargo/${p.name}@${p.version}`,
-      name: p.name,
-      version: p.version,
-      purl: `pkg:cargo/${p.name}@${p.version}`,
-      ...(licence ? { licenses: [{ expression: licence }] } : {}),
-      ...(p.repository ? { externalReferences: [{ type: "vcs", url: p.repository }] } : {}),
-    });
-  }
-  return out;
+  return [...seen].map((id) => byId.get(id));
 }
 
-// The packages the web client ships: package.json's `dependencies`, resolved
-// through package-lock.json, transitively; never devDependencies.
-function npmComponents(proj) {
-  if (!existsSync(join(proj.root, "package.json"))) return [];
-  const pkg = JSON.parse(readFileSync(join(proj.root, "package.json"), "utf8"));
-  const lock = JSON.parse(readFileSync(join(proj.root, "package-lock.json"), "utf8"));
+function crateComponent(p) {
+  const licence = cargoLicence(p);
+  return {
+    type: "library",
+    "bom-ref": `pkg:cargo/${p.name}@${p.version}`,
+    name: p.name,
+    version: p.version,
+    purl: `pkg:cargo/${p.name}@${p.version}`,
+    ...(licence ? { licenses: [{ expression: licence }] } : {}),
+    ...(p.repository ? { externalReferences: [{ type: "vcs", url: p.repository }] } : {}),
+  };
+}
+
+// The third-party crates of clockwork's Rust umbrella. Workspace members are clockwork's own code, not components.
+function cargoComponents(proj, manifest, triple, features, members) {
+  return cargoPackages(join(proj.root, manifest), triple, features).filter((p) => !members.has(p.name)).map(crateComponent);
+}
+
+// A product's crates: what its own lockfile resolves for `triple`, with the features its manifest enables. Each
+// crates.io package becomes a component, and each path dependency is checked as the header describes. Also returns
+// the list entries of the forks it reaches.
+function productCrates(proj, triple, pinRoots) {
+  const root = canonical(proj.root);
+  const forks = new Map(proj.list.components.filter((c) => prop(c, "targets") === "cargo")
+    .map((c) => [canonical(join(proj.root, prop(c, "path"))), c]));
+  const vendor = proj.vendorDirs.map((d) => canonical(join(proj.root, d)));
+  const crates = [];
+  const entries = [];
+  for (const p of cargoPackages(join(proj.root, proj.cargoManifest), triple, null)) {
+    if (p.source) {
+      if (!/^(registry|sparse)\+.*crates\.io/.test(p.source)) throw new Error(`${p.name} ${p.version}: from ${p.source}, which has no crates.io purl`);
+      crates.push(crateComponent(p));
+      continue;
+    }
+    const dir = canonical(dirname(p.manifest_path));
+    if (forks.has(dir)) entries.push(forks.get(dir));
+    else if (pinRoots.some((r) => within(dir, r))) continue;
+    else if (within(dir, root) && !vendor.some((v) => within(dir, v))) continue;
+    else throw new Error(`${p.name} ${p.version}: a path dependency (${dir}) that no list accounts for`);
+  }
+  return { crates, entries };
+}
+
+// The npm packages a package directory ships: package.json's `dependencies`, resolved transitively through
+// package-lock.json. devDependencies are never included.
+function npmComponents(dir) {
+  if (!existsSync(join(dir, "package.json"))) return [];
+  const pkg = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
+  const lock = JSON.parse(readFileSync(join(dir, "package-lock.json"), "utf8"));
   const out = [];
   const seen = new Set();
   const queue = Object.keys(pkg.dependencies ?? {});
@@ -438,20 +580,24 @@ function shortCommit(root) {
   catch { return "unversioned"; }
 }
 
-function targetDocument(proj, name, version, options, members, pinned = [], overrides = []) {
+function targetDocument(proj, name, version, options, members, pinned, optionsNote, pinRoots) {
   const target = TARGETS[name];
-  if (!target) throw new Error(`unknown target ${name}; one of ${Object.keys(TARGETS).join(", ")}`);
-  const features = proj.cargo ? cargoFeatures(options, target.windows) : [];
-  let crates = proj.cargo ? cargoComponents(proj, "rust/clockwork-native/Cargo.toml", target.triple, features, members) : [];
+  // CLOCKWORK_RUST off: no umbrella. The Rust program links the crates itself, and its own document lists them.
+  const umbrella = proj.cargo && options.get("CLOCKWORK_RUST") !== false;
+  const features = umbrella ? cargoFeatures(options, target.windows) : [];
+  let crates = umbrella ? cargoComponents(proj, "rust/clockwork-native/Cargo.toml", target.triple, features, members) : [];
   if (proj.cargo && target.subsystems) {
     for (const crate of ["clockwork-midi", "clockwork-gamepad"]) {
       crates = crates.concat(cargoComponents(proj, `rust/${crate}/Cargo.toml`, target.subsystems, null, members));
     }
   }
-  const npm = target.kind === "web" ? npmComponents(proj) : [];
+  const product = proj.cargoManifest ? productCrates(proj, target.triple, pinRoots) : { crates: [], entries: [] };
+  crates = crates.concat(product.crates);
+  const npm = (proj.npmDirs ?? (target.kind === "web" ? ["."] : [])).flatMap((d) => npmComponents(join(proj.root, d)));
   // Give our own code the document's version, or the tree's short commit when no version is given.
   const ownVersion = version ?? proj.list.metadata.component.version ?? shortCommit(proj.root);
-  const vendored = vendoredComponents(proj.list, target, options).map((c) => (isOwn(c) ? { ...c, version: ownVersion } : c));
+  const vendored = [...vendoredComponents(proj.list, target, options), ...product.entries]
+    .map((c) => (isOwn(c) ? { ...c, version: ownVersion } : c));
   vendored.push(...pinned);
 
   // One entry per name@version. The hand-listed entry wins: a cargo path
@@ -474,34 +620,59 @@ function targetDocument(proj, name, version, options, members, pinned = [], over
       properties: [
         { name: "clockwork:target", value: name },
         { name: "clockwork:triple", value: target.triple },
-        ...(proj.cargo ? [{ name: "clockwork:cargo-features", value: features.join(",") }] : []),
-        { name: "clockwork:build-options",
-          value: overrides.length
-            ? "CMakeLists.txt defaults, " + overrides.map(([k, v]) => k + "=" + (v ? "ON" : "OFF")).join(", ")
-            : "CMakeLists.txt defaults" },
+        ...(umbrella ? [{ name: "clockwork:cargo-features", value: features.join(",") }] : []),
+        ...(proj.cargoManifest ? [{ name: "clockwork:cargo-manifest", value: proj.cargoManifest }] : []),
+        { name: "clockwork:build-options", value: optionsNote },
       ],
     },
     components,
   };
 }
 
-// Writes <outdir>/<project>-<target>.cdx.json for each target, and first the
-// documents of every project it pins, recursively. Each document lists the
-// project's direct pins as components referring to theirs. A project reached
-// twice at one commit (a product pinning clockwork and a product that pins
-// clockwork too) is written once; reached at two commits, the run stops,
-// since both would be written to the same file. Returns each target's
-// document and the file it was written to.
 // A build with other options (`--option NAME=ON|OFF`) is a different product
 // and gets its own document, named by `--variant`: clockwork-linux-x64-deb for
 // Debian's package, which turns the plugin hosts off. One configure builds a
 // project and its pins, so an override applies to every project in the chain
 // that defines the option (SuperSonic's -DCLOCKWORK_PLUGINS=OFF is
-// clockwork's option); one that none of them defines is a mistake.
+// clockwork's option); one that none of them defines is a mistake. With
+// `--build`, every option is read from the build's CMakeCache.txt instead.
 function withOverrides(options, overrides) {
   const out = new Map(options);
   for (const [k, v] of overrides) if (out.has(k)) out.set(k, v);
   return out;
+}
+
+// CMake's true constants: ON, YES, TRUE, Y and a non-zero number.
+const cmakeTrue = (v) => /^(on|yes|true|y|0*[1-9]\d*)$/i.test(v.trim());
+
+// The options a build was configured with: each option the project defines, with its value from the build's
+// CMakeCache.txt, or its default if the cache has no entry (a configure caches every option() it reaches).
+function fromCache(options, cache) {
+  const out = new Map(options);
+  for (const k of options.keys()) if (cache.has(k)) out.set(k, cmakeTrue(cache.get(k)));
+  return out;
+}
+
+// Parses a CMakeCache.txt's NAME[:TYPE]=VALUE lines into a map by name.
+function readCache(file) {
+  const cache = new Map();
+  for (const line of readFileSync(file, "utf8").split(/\r?\n/)) {
+    const m = /^([A-Za-z0-9_.+-]+)(?::[A-Z]+)?=(.*)$/.exec(line);
+    if (m) cache.set(m[1], m[2]);
+  }
+  return cache;
+}
+
+// A summary of the build's options for the document. It contains no paths: documents are published, and a path would
+// identify the machine that made it.
+function optionsNote(defaults, options, build) {
+  if (build.cache) {
+    const changed = [...options].filter(([k, v]) => defaults.get(k) !== v).map(([k, v]) => `${k}=${v ? "ON" : "OFF"}`);
+    return `the build's CMakeCache.txt: ${changed.length ? changed.join(", ") : "every option at its default"}`;
+  }
+  return build.overrides.length
+    ? "CMakeLists.txt defaults, " + build.overrides.map(([k, v]) => k + "=" + (v ? "ON" : "OFF")).join(", ")
+    : "CMakeLists.txt defaults";
 }
 
 // Every CMake option the project and its pins define.
@@ -511,17 +682,16 @@ function definedOptions(proj, out = new Set()) {
   return out;
 }
 
-// `pinned` is true for a project reached through a pin.
-function target(proj, which, outdir, version, overrides = [], variant = "", done = new Map(), pinned = false) {
-  if (!pinned) {
-    const known = definedOptions(proj);
-    for (const [k] of overrides) {
-      if (!known.has(k)) throw new Error(`--option ${k} names an option neither ${proj.name} nor its pins define`);
-    }
-  }
-  const options = withOverrides(cmakeOptions(proj), overrides);
+// Builds the documents of each target in `names` for a project, after those of every project it pins, recursively.
+// Each document lists the project's direct pins as components that refer to the pins' documents. A project reached
+// twice at the same commit (two pins that both pin clockwork) is built once; reached at two different commits, the
+// run fails, because both would write the same file. Returns each target's document and file name, and adds each to
+// `writes`.
+function target(proj, names, outdir, version, build, done = new Map(), writes = []) {
+  const defaults = cmakeOptions(proj);
+  const options = build.cache ? fromCache(defaults, build.cache) : withOverrides(defaults, build.overrides);
   const members = workspaceMembers(proj);
-  const names = which === "all" ? Object.keys(TARGETS) : [which];
+  const pinRoots = pinnedProjects(proj).map((p) => canonical(p.root));
   const pins = proj.pins.map((path) => {
     const root = join(proj.root, path);
     const commit = execFileSync("git", ["-C", root, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
@@ -530,23 +700,177 @@ function target(proj, which, outdir, version, overrides = [], variant = "", done
     if (seen && seen.commit !== commit) {
       throw new Error(`${pin.name} is pinned at ${seen.commit.slice(0, 7)} and at ${commit.slice(0, 7)} (${path})`);
     }
-    const docs = seen ? seen.docs : target(pin, which, outdir, commit.slice(0, 7), overrides, variant, done, true);
+    const docs = seen ? seen.docs : target(pin, names, outdir, commit.slice(0, 7), build, done, writes);
     done.set(pin.name, { commit, docs });
     return { pin, commit, docs };
   });
-  mkdirSync(outdir, { recursive: true });
   const written = {};
   for (const name of names) {
     const pinned = pins.map(({ pin, commit, docs }) => pinnedComponent(pin, commit, docs[name].doc, docs[name].file));
-    const doc = targetDocument(proj, name, version, options, members, pinned, overrides);
-    const out = join(outdir, `${proj.name}-${name}${variant ? `-${variant}` : ""}.cdx.json`);
-    writeFileSync(out, JSON.stringify(doc, null, 2) + "\n");
-    written[name] = { doc, file: out };
-    const kinds = { cargo: 0, npm: 0, vendored: 0 };
-    for (const c of doc.components) kinds[c.purl?.startsWith("pkg:cargo/") ? "cargo" : c.purl?.startsWith("pkg:npm/") ? "npm" : "vendored"]++;
-    console.log(`sbom: ${relative(proj.root, out)}: ${doc.components.length} components (${kinds.cargo} crates, ${kinds.npm} npm, ${kinds.vendored} vendored)`);
+    const doc = targetDocument(proj, name, version, options, members, pinned, optionsNote(defaults, options, build), pinRoots);
+    const file = join(outdir, `${proj.name}-${name}${build.variant ? `-${build.variant}` : ""}.cdx.json`);
+    written[name] = { doc, file };
+    writes.push({ proj, name, doc, file });
   }
   return written;
+}
+
+// Writes <outdir>/<project>-<target>.cdx.json for `which` (one target, or "all": the targets the project ships), plus
+// the documents of its pins. With --build, writes nothing unless checkBuild() passes.
+function writeTargets(proj, which, outdir, version, build) {
+  const names = which === "all" ? proj.targets : [which];
+  for (const n of names) if (!TARGETS[n]) throw new Error(`unknown target ${n}; one of ${Object.keys(TARGETS).join(", ")}`);
+  const known = definedOptions(proj);
+  for (const [k] of build.overrides) {
+    if (!known.has(k)) throw new Error(`--option ${k} names an option neither ${proj.name} nor its pins define`);
+  }
+  if (build.dir) {
+    // the build must have been configured from a project in this chain, or its options and files don't apply here
+    const from = build.cache.get("CMAKE_HOME_DIRECTORY");
+    if (!from || ![proj, ...pinnedProjects(proj)].some((p) => canonical(p.root) === canonical(from))) {
+      throw new Error(`the build at ${build.dir} was configured from ${from ?? "a source its CMakeCache.txt does not name"}, which is not ${proj.name} or a project it pins`);
+    }
+  }
+  const writes = [];
+  target(proj, names, outdir, version, build, new Map(), writes);
+  if (build.dir) {
+    const { lines, problems } = checkBuild(writes.filter((w) => w.name === names[0]), names[0], build);
+    for (const l of lines) console.log(l);
+    if (problems.length) {
+      for (const p of problems) console.error(`sbom: ${p}`);
+      throw new Error(`${problems.length} thing${problems.length === 1 ? "" : "s"} the build compiled that the documents do not account for; nothing written`);
+    }
+  }
+  mkdirSync(outdir, { recursive: true });
+  for (const { proj: p, doc, file } of writes) {
+    writeFileSync(file, JSON.stringify(doc, null, 2) + "\n");
+    const kinds = { cargo: 0, npm: 0, vendored: 0 };
+    for (const c of doc.components) kinds[c.purl?.startsWith("pkg:cargo/") ? "cargo" : c.purl?.startsWith("pkg:npm/") ? "npm" : "vendored"]++;
+    console.log(`sbom: ${relative(p.root, file)}: ${doc.components.length} components (${kinds.cargo} crates, ${kinds.npm} npm, ${kinds.vendored} vendored)`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Checking a build (--build)
+// ---------------------------------------------------------------------------
+
+// Splits a command line into words: POSIX quoting, or on Windows the C runtime's rules, where a backslash is literal
+// unless it comes before a quote.
+function splitCommand(line) {
+  const windows = process.platform === "win32";
+  const words = [];
+  let word = "";
+  let started = false;
+  let quote = null;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === "\\" && (windows ? line[i + 1] === '"' : quote !== "'")) { word += line[++i] ?? ""; started = true; continue; }
+    if (quote) { if (ch === quote) quote = null; else word += ch; continue; }
+    if (ch === '"' || (!windows && ch === "'")) { quote = ch; started = true; continue; }
+    if (/\s/.test(ch)) { if (started) words.push(word); word = ""; started = false; continue; }
+    word += ch;
+    started = true;
+  }
+  if (started) words.push(word);
+  return words;
+}
+
+// The files a compilation database (compile_commands.json) compiles, each with its include directories, as absolute
+// paths.
+function compiled(db) {
+  const out = [];
+  for (const e of JSON.parse(readFileSync(db, "utf8"))) {
+    const dir = e.directory ?? dirname(db);
+    const args = e.arguments ?? splitCommand(e.command ?? "");
+    // MSVC's spellings (/I, /external:I) only for cl and clang-cl: for other compilers a word starting /I is a path.
+    const msvc = /(^|[\\/])(cl|clang-cl)(\.exe)?$/i.test(args[0] ?? "");
+    const flag = msvc ? /^(?:[-/]I|[-/]external:I|[-/]imsvc|-isystem)(.*)$/ : /^(?:-I|-isystem|-iquote|-idirafter)(.*)$/;
+    const includes = [];
+    for (let i = 1; i < args.length; i++) {
+      const m = flag.exec(args[i]);
+      if (!m) continue;
+      const v = m[1] !== "" ? m[1] : args[++i];
+      if (v) includes.push(resolve(dir, v));
+    }
+    out.push({ file: resolve(dir, e.file), includes });
+  }
+  return out;
+}
+
+// Checks every file the build compiled, and every include directory it used, against the chain's lists. Each path
+// is matched to the innermost of: a component's path or build-path (or the FetchContent directory of a fetched
+// library), a project's vendor directory (vendored code with no entry), its build output directories, its own
+// directories or root (its own code), or the build directory (files the configure generated). A file in a component
+// the document for this target doesn't list means the options should have left it out but the build compiled it.
+function checkBuild(writes, name, build) {
+  const buildDir = canonical(build.dir);
+  const owners = [];
+  const add = (dir, owner) => owners.push({ dir: canonical(dir), ...owner });
+  for (const { proj, doc } of writes) {
+    const listed = new Set(doc.components.flatMap(withInner).map((c) => c["bom-ref"]));
+    add(proj.root, { kind: "own", proj });
+    for (const d of proj.ownDirs) add(join(proj.root, d), { kind: "own", proj });
+    for (const d of proj.vendorDirs) add(join(proj.root, d), { kind: "vendor", proj, at: d });
+    for (const d of SKIP) if (d !== ".git") add(join(proj.root, d), { kind: "output", proj, at: d });
+    for (const c of proj.list.components.flatMap(withInner)) {
+      const owner = { kind: "component", proj, c, listed: listed.has(c["bom-ref"]) };
+      // build-path can list several directories (one build per architecture), comma-separated
+      if (prop(c, "path")) add(join(proj.root, prop(c, "path")), owner);
+      for (const d of (prop(c, "build-path") ?? "").split(",").map((s) => s.trim()).filter(Boolean)) add(join(proj.root, d), owner);
+      if (prop(c, "fetch")) add(join(buildDir, "_deps", `${prop(c, "fetch").toLowerCase()}-src`), owner);
+    }
+  }
+  add(buildDir, { kind: "generated" });
+  // Innermost first. For the same directory a component wins over a vendor directory (SuperSonic's list has
+  // sc3-plugins as one component covering a whole vendor directory).
+  const rank = { component: 0, generated: 1, vendor: 2, output: 3, own: 4 };
+  owners.sort((a, b) => b.dir.length - a.dir.length || rank[a.kind] - rank[b.kind]);
+  const ownerOf = (p) => owners.find((o) => within(p, o.dir));
+  // A path as shown in errors: relative to its project's root, or to the build directory.
+  const show = (p, o) => (within(p, buildDir) ? relative(buildDir, p) : o?.proj ? relative(canonical(o.proj.root), p) : p);
+
+  const problems = [];
+  const files = new Set();
+  const includes = new Set();
+  const dbs = [join(build.dir, "compile_commands.json"), ...build.compiled];
+  let entries = 0;
+  for (const db of dbs) {
+    if (!existsSync(db)) { problems.push(`${db}: no such compilation database (CMake writes one with -DCMAKE_EXPORT_COMPILE_COMMANDS=ON)`); continue; }
+    for (const e of compiled(db)) {
+      entries++;
+      files.add(canonical(e.file));
+      for (const i of e.includes) includes.add(canonical(i));
+    }
+  }
+  if (!files.size) problems.push("the compilation databases name no file, so nothing was checked");
+
+  const tally = new Map();
+  for (const f of files) {
+    const o = ownerOf(f);
+    const label = !o ? "in no project" : o.kind === "own" ? `${o.proj.name}'s own code` : o.kind === "component" ? o.c.name
+      : o.kind === "generated" ? "generated by the configure" : "unaccounted for";
+    tally.set(label, (tally.get(label) ?? 0) + 1);
+    if (!o) problems.push(`${f}: compiled, but in no project, component or own directory`);
+    else if (o.kind === "vendor") problems.push(`${show(f, o)}: vendored code (under ${o.at}) that no entry of ${o.proj.name}'s list covers`);
+    else if (o.kind === "output") problems.push(`${show(f, o)}: in ${o.proj.name}'s ${o.at}/, a build's output that no entry of its list covers`);
+    else if (o.kind === "component" && !o.listed) problems.push(`${show(f, o)}: ${o.c.name}'s, which ${o.proj.name}'s document for ${name} does not list`);
+  }
+  let system = 0;
+  for (const d of includes) {
+    const o = ownerOf(d);
+    if (!o) system++;
+    // An include directory that is a vendor directory itself (-I src/vendor, for <oscpack/...>) is allowed: check()
+    // already requires an entry for everything in it, and the files compiled from it are checked above. A header-only
+    // library reached this way and left out of the document by the options is not caught; only the compiler's record
+    // of which headers it read could show that.
+    else if (o.kind === "vendor" && d === o.dir) continue;
+    else if (o.kind === "vendor") problems.push(`${show(d, o)}: an include directory of vendored code (under ${o.at}) that no entry of ${o.proj.name}'s list covers`);
+    else if (o.kind === "output") problems.push(`${show(d, o)}: an include directory in ${o.proj.name}'s ${o.at}/ that no entry of its list covers`);
+    else if (o.kind === "component" && !o.listed) problems.push(`${show(d, o)}: an include directory of ${o.c.name}, which ${o.proj.name}'s document for ${name} does not list`);
+  }
+  const lines = [`sbom: ${name}: ${files.size} compiled files and ${includes.size} include directories (${system} the toolchain's or the system's), from ${entries} entries in ${dbs.length} compilation database(s):`];
+  for (const [label, n] of [...tally].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))) lines.push(`sbom:   ${String(n).padStart(5)}  ${label}`);
+  return { lines, problems };
 }
 
 // ---------------------------------------------------------------------------
@@ -706,17 +1030,40 @@ async function main() {
     if (!/^[a-z0-9-]+$/.test(variant)) throw new Error("--variant takes a label of lower-case letters, digits and dashes");
     argv.splice(vi, 2);
   }
+  // --build <dir> and --compiled <file> (repeatable): write the documents of one build, checked against what it compiled.
+  const take = (flag) => {
+    const i = argv.indexOf(flag);
+    if (i < 0) return null;
+    const v = argv[i + 1];
+    if (!v) throw new Error(`${flag} takes a path`);
+    argv.splice(i, 2);
+    return resolve(v);
+  };
+  const dir = take("--build");
+  const compiledDbs = [];
+  for (let f = take("--compiled"); f; f = take("--compiled")) compiledDbs.push(f);
+  if (dir && overrides.length) throw new Error("--build takes the options from the build's CMakeCache.txt; --option is for a document of options without a build");
+  if (compiledDbs.length && !dir) throw new Error("--compiled goes with --build");
   if (overrides.length && !variant) throw new Error("--option needs --variant: a build with other options is a different document");
+  let cache = null;
+  if (dir) {
+    if (!existsSync(join(dir, "CMakeCache.txt"))) throw new Error(`${dir}: no CMakeCache.txt, so not a directory CMake configured`);
+    cache = readCache(join(dir, "CMakeCache.txt"));
+  }
+  const build = { overrides, variant, dir, cache, compiled: compiledDbs };
   const [cmd, ...args] = argv;
   if (cmd === "check") check(proj);
-  else if (cmd === "target" && args.length >= 1) target(proj, args[0], args[1] ? resolve(args[1]) : join(proj.root, "build", "sbom"), args[2], overrides, variant);
-  else if (cmd === "scan" && args.length >= 1) {
+  else if (cmd === "target" && args.length >= 1) {
+    if (dir && args[0] === "all") throw new Error("--build names one target's build: give that target, not all");
+    writeTargets(proj, args[0], args[1] ? resolve(args[1]) : join(proj.root, "build", "sbom"), args[2], build);
+  } else if (cmd === "scan" && args.length >= 1) {
     const { lines, problems } = await scan(args.map((a) => resolve(a)), { vex: readVex(proj), root: proj.root });
     for (const l of lines) console.log(l);
     for (const p of problems) console.error(`sbom: ${p}`);
     process.exit(problems.length ? 1 : 0);
   } else {
-    console.error("usage: sbom.mjs [--root <dir>] check | target <name>|all [outdir] [version] [--option NAME=ON|OFF]... [--variant <label>] | scan <document>...");
+    console.error("usage: sbom.mjs [--root <dir>] check | target <name>|all [outdir] [version] [--option NAME=ON|OFF]... [--variant <label>]"
+      + " | target <name> [outdir] [version] --build <dir> [--compiled <file>]... | scan <document>...");
     process.exit(2);
   }
 }
