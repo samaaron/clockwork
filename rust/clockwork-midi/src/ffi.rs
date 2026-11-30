@@ -725,8 +725,9 @@ mod tests {
         // every core at once, at any time.
         let ports = clockwork_osc::clockwork_sys!("midi/ports");
         let (one, two) = {
-            // SAFETY: a live handle.
-            let _quiet = unsafe { &*a }.midi.listeners.lock().unwrap();
+            // SAFETY: a live handle. as_ref, not &*a: it gives None for a null pointer (clockwork_midi_create
+            // returns null if it panics), so a null is refused here instead of dereferenced.
+            let _quiet = unsafe { a.as_ref() }.expect("a live handle").midi.listeners.lock().unwrap();
             (heard(1, ports), heard(2, ports))
         };
         assert!(one >= 1 && one == two, "a change in the ports reaches every core: {one}, {two}");
