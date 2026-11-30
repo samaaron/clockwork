@@ -96,8 +96,7 @@ pub fn ensure_running(core: CoreRef) {
 
 fn run() {
     loop {
-        let now = time::now();
-        let next = live().iter().filter_map(|t| t.pump_service(now)).min();
+        let sleep = pass(|now| live().iter().filter_map(|t| t.pump_service(now)).min(), &time::now);
 
         if open_count() == 0 {
             // Under the lock, so an `open` cannot decide we are still running
@@ -112,11 +111,21 @@ fn run() {
         }
 
         // Sleep until a send queues a message, the last sink closes, or the
-        // earliest held message is due. Measured from the clock after the
-        // pump, which may have spent a while delivering.
-        let deadline = sleep_for(next, time::now()).map(|d| Instant::now() + d);
+        // earliest held message is due.
+        let deadline = sleep.map(|d| Instant::now() + d);
         DRAIN.sleep(|| { let t = live(); t.iter().any(|t| t.any_queued()) || t.iter().all(|t| t.open_count() == 0) }, deadline);
     }
+}
+
+/// One pass of the drain: `pump` delivers what is due at `clock()` and returns
+/// when it must next pump; then how long to sleep until then, measured from the
+/// clock after the pump, which may have spent a while delivering. Measured from
+/// before it, a message due during a slow delivery would go out late by the
+/// time the delivery took. The pump and the clock are arguments so a test can
+/// drive a pass on a clock of its own (tests below).
+fn pass(pump: impl FnOnce(Timetag) -> Option<Timetag>, clock: &dyn Fn() -> Timetag) -> Option<std::time::Duration> {
+    let next = pump(clock());
+    sleep_for(next, clock())
 }
 
 /// How long the drain sleeps towards `next`, when it must next pump, as seen
@@ -143,5 +152,24 @@ mod tests {
         assert!(d > Duration::from_millis(99) && d <= Duration::from_millis(100), "{d:?}");
         assert_eq!(sleep_for(Some(now), now), Some(MIN_SLEEP));   // due: the shortest sleep
         assert_eq!(sleep_for(None, now), None);                   // nothing held: until a send
+    }
+
+    #[test]
+    fn a_pass_measures_its_sleep_from_the_clock_after_a_slow_delivery() {
+        // The pump spends a second delivering (the clock moves on a second
+        // while it runs), and the next message is due 1.5 s after the pass
+        // began. From the clock after the pump the drain sleeps half a second
+        // and sends it on time; from the clock before, it would sleep a second
+        // (the cap) and send it half a second late.
+        let start = time::now();
+        let clock = std::cell::Cell::new(start);
+        let due = start.plus(3i64 << 31);   // 1.5 s, in 32.32 fixed point
+        let slow_pump = |_now: Timetag| {
+            clock.set(clock.get().plus(1i64 << 32));
+            Some(due)
+        };
+        let sleep = pass(slow_pump, &|| clock.get());
+        assert_eq!(sleep, sleep_for(Some(due), start.plus(1i64 << 32)));
+        assert_eq!(sleep, Some(Duration::from_millis(500)));
     }
 }

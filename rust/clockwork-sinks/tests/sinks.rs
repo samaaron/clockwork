@@ -341,9 +341,11 @@ fn an_osc_sink_puts_bytes_on_a_real_socket_without_being_pumped() {
 fn an_osc_sink_honours_a_future_time_by_holding_it() {
     let _g = serialise();
     use std::net::UdpSocket;
-    // UDP has no scheduled send, so the sink holds. What this proves is that
-    // it holds for about the right length of time rather than either sending
-    // early or forgetting.
+    // UDP has no scheduled send, so the sink holds. This proves a real OSC
+    // sink, on the drain's own thread, holds a message and then sends it, and
+    // never early. That it is held until exactly its time, and sent then, is
+    // a_message_drained_after_its_time_is_counted_late's, pumped at chosen
+    // times; on real time only "not early" holds on any machine.
     let listener = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
     // Bounded only against a sink that holds forever.
     listener.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
@@ -437,8 +439,14 @@ impl clockwork_sinks::Endpoint for SlowEndpoint {
     }
 }
 
+// That the drain's sleep after a slow delivery is measured from the clock after
+// it, so a message due meanwhile is not late, is service.rs's
+// a_pass_measures_its_sleep_from_the_clock_after_a_slow_delivery, on a clock
+// the test drives. Until 29 Nov 2026 this case claimed it, on the wall clock
+// (late < 500 ms): a bound a loaded machine could break, and one the drain's
+// one-second sleep cap kept the bug it named from ever reaching.
 #[test]
-fn a_slow_delivery_does_not_make_the_drain_late_for_the_next_held_message() {
+fn a_slow_delivery_does_not_stop_the_drain_delivering_the_next_held_message() {
     let _g = serialise();
     t().sinks().close_all();
 
@@ -448,22 +456,20 @@ fn a_slow_delivery_does_not_make_the_drain_late_for_the_next_held_message() {
                                        ep.clone(), Drive::Service, false);
     assert_ne!(h, 0);
 
-    // The drain spends a second delivering the first message, then sleeps
-    // towards the second, due two seconds from now. It must measure that
-    // sleep from the clock after the delivery, not before it.
+    // The drain spends a second delivering the first message, then goes on to
+    // the second, held until two seconds from now.
     let when = clockwork_sinks::time::now() + (2i64 << 32);
     assert!(send(h, b"/slow", Timetag::IMMEDIATELY));
     assert!(send(h, b"/timed", when));
 
-    let until = Instant::now() + Duration::from_secs(30);
+    let until = Instant::now() + Duration::from_secs(30);   // wedge-only
     while ep.out.lock().unwrap().len() < 2 && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(5));
     }
     let out = ep.out.lock().unwrap().clone();
     assert_eq!(out.len(), 2, "both delivered");
     let (w, at) = out[1];
-    assert_eq!(w, when);
-    let late = Duration::from_secs_f64(at.seconds_from(w).max(0.0));
-    assert!(late < Duration::from_millis(500), "delivered {late:?} after its time");
+    assert_eq!(w, when, "the second carried its own time");
+    assert!(at.seconds_from(w) >= -0.001, "delivered {:.3} s before its time", -at.seconds_from(w));
     t().close(h);
 }
