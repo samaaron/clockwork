@@ -1693,16 +1693,25 @@ pub(crate) mod tests {
         assert_eq!(address(&packets[0].1), "/after-eintr");
     }
 
+    // Stopping wakes every reader itself. A reader past the secret waits on its
+    // client with no deadline, so a stop that left it waiting would never
+    // return, and nothing in this case waits on a clock. Until 29 Nov 2026 it
+    // stopped straight after connecting, before the server had accepted the
+    // connection, so there was no reader to wake: a stop that woke none, and
+    // shut no connection down, passed in no time at all.
     #[test]
-    fn stop_is_prompt() {
+    fn stop_wakes_a_reader_that_is_waiting_on_its_client() {
         let cap = Cap::new();
         let (h, port) = start_tcp(&cap);
-        let _c = connect(port); // an open connection must not delay stop
-        let t0 = Instant::now();
-        stop(h);
-        // A stop that waited on something that never comes would never
-        // return; any bound tells the two apart, and this one only that does.
-        assert!(t0.elapsed() < Duration::from_secs(30), "stop should be prompt");
+        let mut c = connect(port);
+        c.write_all(&frame(&osc("/clockwork/status", |_| Ok(())))).unwrap();
+        assert!(wait_until(|| !cap.packets.lock().unwrap().is_empty()), "the reader is live and past the secret");
+
+        // A raw pointer is not Send; the stopping thread takes it as an address.
+        let at = h as usize;
+        let stopper = std::thread::spawn(move || stop(at as *mut ClockworkOscStream));
+        assert!(wait_until(|| stopper.is_finished()), "stop did not return: it left a reader waiting");
+        stopper.join().unwrap();
     }
 
     #[cfg(unix)]

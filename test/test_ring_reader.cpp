@@ -62,28 +62,32 @@ struct CaseClock {
 
 }  // namespace
 
-TEST_CASE("RingReader stops promptly when its wake word is never bumped",
+// Destroying the reader wakes it itself (the stop callback's wakeForStop). Its
+// wait has no timeout, so a stop that did not change the wake word (a notify
+// with no value change) would leave it parked and the destructor's join would
+// never return; nothing here waits on a clock. Until 29 Nov 2026 the case
+// slept 50 ms hoping the thread had reached its wait (had it not, it saw the
+// stop first and left without the wake being tested), and destroyed the reader
+// on the test's own thread, where a broken stop hung until ctest's timeout.
+TEST_CASE("RingReader stops while parked in its wait though its wake word is never bumped",
           "[RingReader]") {
-
     auto reader = std::make_unique<RingReader>("test-ringreader-stop");
     reader->start();
 
-    // Give the run loop time to reach its blocking wait on `wake`.
-    std::this_thread::sleep_for(milliseconds(50));
+    // Parked: blocked in its wait, the word unchanged (RingReader::idle).
+    const auto until = steady_clock::now() + seconds(30);   // only a guard against a hang
+    while (!reader->idle() && steady_clock::now() < until) std::this_thread::sleep_for(milliseconds(1));
+    REQUIRE(reader->idle());
 
-    // Nobody ever changes `wake`. Destroying the reader must still stop the
-    // thread quickly. The broken path (notify_all without a value change)
-    // leaves the thread parked in atomic::wait, so the destructor blocks for
-    // the join timeout.
-    const auto t0 = steady_clock::now();
-    reader.reset();
-    const auto elapsedMs =
-        duration_cast<milliseconds>(steady_clock::now() - t0).count();
-
-    // The broken path never returns (the join has no timeout), so any bound
-    // tells the two apart; this one only a wedge reaches.
-    INFO("RingReader destructor took " << elapsedMs << " ms");
-    REQUIRE(elapsedMs < 30000);
+    // Nobody ever changes `wake`; the destructor must stop the thread anyway.
+    std::atomic<bool> stopped{false};
+    std::thread destroyer([&] { reader.reset(); stopped.store(true); });
+    while (!stopped.load() && steady_clock::now() < until + seconds(30)) std::this_thread::sleep_for(milliseconds(1));
+    const bool returned = stopped.load();
+    if (!returned) destroyer.detach();   // left parked: say so rather than hang
+    else destroyer.join();
+    INFO("the destructor did not return: the stop left the reader parked");
+    REQUIRE(returned);
 }
 
 TEST_CASE("RingReader delivers a message after its wake word is bumped",
