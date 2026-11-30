@@ -10,7 +10,6 @@ Checks: >
   -*,
   clang-analyzer-*,
   -clang-analyzer-optin.performance.Padding,
-  -clang-analyzer-security.ArrayBound,
   bugprone-*,
   -bugprone-easily-swappable-parameters,
   -bugprone-narrowing-conversions,
@@ -37,9 +36,8 @@ WarningsAsErrors: '*'   # at zero on Linux and macOS (CI tidy): the next finding
 # regex engine here (llvm::Regex, POSIX ERE) has no lookahead: a "not vendor" written as one let the vendored
 # dr_flac.h through to the analyzer.
 HeaderFilterRegex: '/src/([^/]+\.(h|hpp)|(clock|comms|embed|host|lanes|native|nif|ring|scheduler|workers)/)'
-# The analyzer reports a path's finding wherever it lands — this exclusion, the header filter and a system
-# include all leave it be — and its one finding is inside the vendored FLAC decoder (dr_flac.h, not ours to fix),
-# from security.ArrayBound; that check is off above until a toolchain can keep vendored code out of the analyzer.
+# security.ArrayBound was off from Oct 2026 for one finding inside the vendored FLAC decoder (dr_flac.h), which
+# c12322e (27 Oct 2026) removed with the other vendored decoders; on again 29 Nov 2026.
 # Needs clang-tidy 19 or later, which CI installs (ci.yml tidy job).
 ExcludeHeaderFilterRegex: '.*/(vendor|smoothie|_deps)/.*'
 CheckOptions:
