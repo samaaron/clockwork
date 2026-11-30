@@ -981,10 +981,18 @@ private:
     // changed since the last send. Called after startAudioSource() and after
     // each task on the device lane, so it runs only once a swap or recovery
     // has finished (including a swap that stopped the source and opened no
-    // device). Not called on the audio thread.
+    // device). Not called on the audio thread. Does nothing unless
+    // mAudioSourceReports is set.
     void reportAudioSource();
     std::mutex  mAudioSourceReportMutex;
     const char* mReportedAudioSource = nullptr;   // guarded by the mutex; a value returned by audioSourceName()
+    // Guarded by the mutex. Set by initEngine once the egress has its core and
+    // its transport, cleared at the start of shutdown(). The device lane calls
+    // reportAudioSource() after every task, and two of those tasks run while
+    // another thread is still building or tearing down what a report reads:
+    // initAudioDevice (init() goes on into initEngine as soon as it returns)
+    // and closeDevices (shutdown() goes on to free the core).
+    bool        mAudioSourceReports = false;
 
     // Atomic: written on whichever thread runs start/stopAudioSource (boot,
     // the watchdog, the device task lane during recoverAudio, and the device-switch

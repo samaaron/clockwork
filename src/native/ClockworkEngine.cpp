@@ -1459,6 +1459,15 @@ void ClockworkEngine::initEngine(const Config& cfg) {
     if (clockwork::CoreState* st = clockwork::state(mCore))
         st->egress.nrt_drained.store(true, std::memory_order_relaxed);
 
+    // The egress has its core and its transport, so the audio source can be
+    // reported from here on (mAudioSourceReports). A restarted engine reports
+    // its source afresh.
+    {
+        std::lock_guard<std::mutex> lock(mAudioSourceReportMutex);
+        mAudioSourceReports  = true;
+        mReportedAudioSource = nullptr;
+    }
+
     // -- Start the audio source (real callback or headless fallback) -------
     // Blocks until process_audio has ticked once, or 5 s with a warning. After this
     // returns the engine is fully responsive: OSC sent via sendOSC() or UDP is
@@ -1511,6 +1520,14 @@ void ClockworkEngine::shutdown() {
     bool wasRunning = mRunning.exchange(false);
     if (wasRunning)
         setEngineState(EngineState::Stopped, "shutdown");
+
+    // Stop reporting the audio source before anything is taken down: the
+    // device lane reports after each task, including closeDevices below,
+    // while this thread goes on to free the core the report reads.
+    {
+        std::lock_guard<std::mutex> lock(mAudioSourceReportMutex);
+        mAudioSourceReports = false;
+    }
 
     // Join the ClockworkClock session worker FIRST. It drives MIDI staleness every
     // ~250 ms and reaches both the SHM arena the clock binds into and the Link Audio
@@ -3311,6 +3328,7 @@ void ClockworkEngine::reportAudioSource() {
     // source changes, it receives the snapshot and the change in the order
     // they happened, and the last value it receives is the current source.
     std::lock_guard<std::mutex> lock(mAudioSourceReportMutex);
+    if (!mAudioSourceReports) return;
     const char* now = audioSourceName();
     if (mReportedAudioSource && std::strcmp(mReportedAudioSource, now) == 0) return;
     mReportedAudioSource = now;
