@@ -42,12 +42,16 @@ SET_ASIDE = ("src/vendor/", "plugins/", "build/", "node_modules/", "rust/target/
 
 # A rule that cannot judge the code it is run on, by rule id and the path it
 # does not suit, with the check that does the job instead:
-#   rust/access-invalid-pointer over rust/: the crates are an allocator and
-#   ring readers over the shared arena, where every pointer is an offset the
-#   arena published and the rule can prove none of them, so it flags each
+#   rust/access-invalid-pointer over the arena crates: an allocator and ring
+#   readers over the shared arena, where every pointer is an offset the arena
+#   published and the rule can prove none of them, so it flags each
 #   dereference in each SAFETY block. Their validity is executed, not
-#   inferred: the invariant checker in clockwork-heap and the Miri job in CI.
-UNSUITED = (("rust/access-invalid-pointer", "rust/"),)
+#   inferred: the invariant checker in clockwork-heap and the Miri job in CI,
+#   which runs exactly these crates (ci.yml, miri). A crate Miri does not run
+#   is not on this list, so its findings are reported. (Until 30 Nov 2026 the
+#   exemption covered all of rust/, crates Miri never runs included.)
+MIRI_CRATES = ("clockwork-heap", "clockwork-ports", "clockwork-sinks", "clockwork-slots", "clockwork-schedule")
+UNSUITED = tuple(("rust/access-invalid-pointer", f"rust/{c}/") for c in MIRI_CRATES)
 FAILING = ("error", "warning")
 ORDER = {"error": 0, "?": 1, "warning": 2, "note": 3}
 
@@ -102,7 +106,7 @@ def with_results(sarif, keep):
 
 def trim(src, ours_path, smoothie_path=None):
     sarif = json.load(open(src))
-    rows, smoothie, aside, unknown = [], 0, 0, []
+    rows, smoothie, aside, unknown, unsuited_rows = [], 0, 0, [], []
     for run in sarif.get("runs", []):
         levels = severities(run)
         for r in run.get("results", []):
@@ -110,8 +114,11 @@ def trim(src, ours_path, smoothie_path=None):
             if path.startswith(SMOOTHIE):
                 smoothie += 1
                 continue
-            if path.startswith(SET_ASIDE) or unsuited(r.get("ruleId"), path):
+            if path.startswith(SET_ASIDE):
                 aside += 1
+                continue
+            if unsuited(r.get("ruleId"), path):
+                unsuited_rows.append(f"{r.get('ruleId')} {path}:{line}")
                 continue
             level = r.get("level") or levels.get(r.get("ruleId"))
             if level is None:
@@ -126,10 +133,15 @@ def trim(src, ours_path, smoothie_path=None):
 
     rows.sort(key=lambda x: (ORDER.get(x[0], 9), x[1], x[2]))
     seen = rows or smoothie or aside
+    seen = seen or unsuited_rows
     lines = [f"CodeQL found {len(rows)} findings in Clockwork's code, {smoothie} in Smoothie "
              f"({aside} third-party findings set aside)"]
     if rows:
         lines += table(rows)
+    # Each one by name, so a finding the exemption takes is still seen.
+    if unsuited_rows:
+        lines.append(f"{len(unsuited_rows)} set aside as a rule unsuited to the code (UNSUITED above):")
+        lines += [f"  {u}" for u in sorted(unsuited_rows)]
     if not seen:
         lines.append("no results in the SARIF at all: the analysis did not look")
     if unknown:
