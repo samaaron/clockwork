@@ -74,7 +74,13 @@ if [ -z "${CARGO_NIGHTLY_BIN:-}" ] && command -v rustup >/dev/null; then
     for tc in "${CLOCKWORK_RUST_NIGHTLY:-nightly-2026-07-02}" nightly; do
         rustup toolchain list 2>/dev/null | grep -q "^$tc" || continue
         rustup target list --installed --toolchain "$tc" 2>/dev/null | grep -qx "$TARGET" || continue
-        CARGO_NIGHTLY_BIN="$(dirname "$(rustup which --toolchain "$tc" cargo 2>/dev/null)")" && break
+        cargo_path="$(rustup which --toolchain "$tc" cargo 2>/dev/null)" || continue
+        # On Windows (Git's bash) rustup answers with a Windows path, C:\...\bin\cargo.exe. Put on PATH as it is, bash
+        # splits it at the drive's colon, `cargo` is then rustup's proxy for the default toolchain, which has no
+        # wasm32 target, and the build dies on "can't find crate for `core`". cygpath gives the POSIX form,
+        # /c/.../bin/cargo.exe, before dirname, which doesn't split at backslashes.
+        if command -v cygpath >/dev/null; then cargo_path="$(cygpath -u "$cargo_path")"; fi
+        CARGO_NIGHTLY_BIN="$(dirname "$cargo_path")" && break
     done
 fi
 if [ -n "${CARGO_NIGHTLY_BIN:-}" ] && [ -x "$CARGO_NIGHTLY_BIN/cargo" ]; then
