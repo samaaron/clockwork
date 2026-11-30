@@ -16,6 +16,8 @@
  * on one without, so these cases do not skip on CI, in a container, or here.
  * The cases that genuinely need a port say so and are guarded.
  */
+#include "clockwork_midi.h"
+#include "MidiTestPort.h"
 #include "LanesFixture.h"
 #include "clock/MidiClockOut.h"
 #include "clock/ClockworkClock.h"
@@ -24,6 +26,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
+#include <cstdlib>
 #include <cmath>
 #include <string>
 
@@ -449,33 +453,73 @@ TEST_CASE("midi clock: two followers on one ring stay in time order",
 // run time rather than compiled out, so they start passing the moment a box
 // has MIDI instead of needing anyone to remember to switch them on.
 
-TEST_CASE("midi clock: ticks reach an open port, carrying their own time",
-          "[midi][clock][device]") {
-    const ClockworkSink sink = clockwork_sink_open(clockwork_core_sinks(lanes_test::core()), kClockworkSinkMidi, "clockwork-clock-test", 256);
-    if (sink == CLOCKWORK_SINK_NONE) {
-        WARN("no MIDI port could be opened — skipping delivery. On Linux: "
-             "usermod -aG audio $USER, then log in again.");
-        return;
+// The port is the test's own (MidiTestPort.h). Until 29 Nov 2026 this case
+// opened a port named "clockwork-clock-test" that nothing created, so on every
+// machine, Sam's Mac and every CI job alike, it warned "no MIDI port could be
+// opened" and passed without sending anything; and had it opened one, it
+// checked only that the sink took the ticks, not that the port got them.
+// The process's MIDI layer (rust/clockwork-midi), which an engine starts when
+// it boots. A sink opens its port through it, so with none in the process
+// every MIDI sink is refused; this file runs on the bare lanes core, which
+// starts none. Its callbacks are for what the layer hears, which these cases
+// do not listen to.
+struct MidiLayer {
+    ClockworkMidi* handle;
+    MidiLayer() : handle(clockwork_midi_create(nullptr, nullptr, &noEmit, &noEvent, &noClock, &noTransport,
+                                               "clockwork-clock-test-host")) {}
+    ~MidiLayer() { if (handle) clockwork_midi_destroy(handle); }
+    static void noEmit(void*, int32_t, const uint8_t*, uint32_t) {}
+    static void noEvent(void*, uint32_t, clockwork_midi_fill_fn, void*) {}
+    static void noClock(void*, const uint8_t*, uint32_t, const uint8_t*, uint32_t, uint64_t) {}
+    static void noTransport(void*, const uint8_t*, uint32_t, const uint8_t*, uint32_t, int32_t, double) {}
+};
+
+TEST_CASE("midi clock: every tick of a beat reaches a MIDI port", "[midi][clock][device]") {
+    midi_test::MidiTestPort port("clockwork-clock-test");
+    if (!port.available()) {
+        // CI sets CLOCKWORK_REQUIRE_MIDI where it gives the job an ALSA
+        // sequencer (.github/workflows/ci.yml), so there a missing port fails.
+        if (std::getenv("CLOCKWORK_REQUIRE_MIDI")) FAIL("CLOCKWORK_REQUIRE_MIDI is set, but " << port.why());
+        SKIP("no MIDI port of the test's own here: " << port.why());
     }
+    MidiLayer midi;
+    REQUIRE(midi.handle != nullptr);
+
+    const auto sinks = clockwork_core_sinks(lanes_test::core());
+    const ClockworkSink sink = clockwork_sink_open(sinks, kClockworkSinkMidi, port.handle().c_str(), 256);
+    INFO("the test's port is listed as \"" << port.handle() << "\"");
+    REQUIRE(sink != CLOCKWORK_SINK_NONE);
 
     ClockworkClock clock;
     MidiClockOut m;
+    m.setSinks(sinks);   // the table its ticks leave through, as the engine sets it
 
     ClockworkSinkStats before{};
-    REQUIRE(clockwork_sink_stats(clockwork_core_sinks(lanes_test::core()), sink, &before));
+    REQUIRE(clockwork_sink_stats(sinks, sink, &before));
 
+    // A quarter-second beat: its 24 pulses are due within 250 ms, so they all
+    // reach the port soon after (each goes out carrying its own time, and the
+    // port receives it then).
+    constexpr double kShortBeat = 0.25;
     const double t0 = clock.now();
-    m.onBeat(clock, "clockwork-clock-test", kWideBeat);
+    m.onBeat(clock, port.handle(), kShortBeat);
     m.generate(t0 + 100.0);
 
     ClockworkSinkStats after{};
-    REQUIRE(clockwork_sink_stats(clockwork_core_sinks(lanes_test::core()), sink, &after));
-
-    // Every pulse reached the sink, and the sink took them all.
+    REQUIRE(clockwork_sink_stats(sinks, sink, &after));
     CHECK(m.sent() >= static_cast<uint64_t>(MidiClockOut::kPulsesPerBeat));
     CHECK(after.dropped == before.dropped);
 
-    clockwork_sink_close(clockwork_core_sinks(lanes_test::core()), sink);
+    // The port received every pulse: a MIDI clock is one byte, 0xF8.
+    const auto pulses = [](const std::vector<uint8_t>& got) {
+        return std::count(got.begin(), got.end(), uint8_t{0xF8});
+    };
+    CHECK(port.waitFor([&](const std::vector<uint8_t>& got) { return pulses(got) >= MidiClockOut::kPulsesPerBeat; }));
+    const std::vector<uint8_t> got = port.received();
+    CHECK(pulses(got) == MidiClockOut::kPulsesPerBeat);
+    CHECK(static_cast<std::ptrdiff_t>(got.size()) == pulses(got));   // nothing but clock
+
+    clockwork_sink_close(sinks, sink);
     clock.stopBackgroundWork();
 }
 

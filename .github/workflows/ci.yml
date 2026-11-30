@@ -216,6 +216,9 @@ jobs:
             libasound2-dev libudev-dev libjack-jackd2-dev \
             libpipewire-0.3-dev
 
+      - name: ALSA sequencer, for the MIDI device cases (scripts/ci-midi-sequencer.sh)
+        if: runner.os == 'Linux'
+        run: bash scripts/ci-midi-sequencer.sh
       - name: Configure
         shell: bash
         run: |
@@ -429,6 +432,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential cmake pkg-config \
             libasound2-dev libudev-dev libjack-jackd2-dev ${{ matrix.apt }}
+      - name: ALSA sequencer, for the MIDI device cases (scripts/ci-midi-sequencer.sh)
+        if: runner.os == 'Linux'
+        run: bash scripts/ci-midi-sequencer.sh
       - name: Configure
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=ON ${{ matrix.flags }}
       - name: Build
@@ -493,6 +499,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential cmake pkg-config \
             libasound2-dev libudev-dev libjack-jackd2-dev ffmpeg
+      - name: ALSA sequencer, for the MIDI device cases (scripts/ci-midi-sequencer.sh)
+        if: runner.os == 'Linux'
+        run: bash scripts/ci-midi-sequencer.sh
       - name: Configure
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_TESTS=ON \
