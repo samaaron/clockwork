@@ -179,8 +179,8 @@ void OscEgress::sendAudioSource(const char* source) {
     broadcastToTargets(packet.ptr(), packet.size());
 }
 
-// To a client registering: part of the answer to its /clockwork/notify, as
-// the statechange before it.
+// Sent to one client as part of the reply to its /clockwork/notify, after
+// the statechange.
 void OscEgress::sendAudioSourceTo(uint32_t token, const char* source) {
     const OscPacket packet = audioSource(source);
     reply(token, packet.ptr(), packet.size());

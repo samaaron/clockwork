@@ -220,9 +220,9 @@ export class Clockwork {
   // Counted up by every shutdown(): a boot that started before one sees the count move, and stops, rather than going
   // on to build on what shutdown() took away (and to say 'ready' for an engine that is gone)
   #lifeEpoch = 0;
-  // What the engine is doing, in native's words (getEngineState), and 'statechange' says every change of it
+  // The engine's state, with the same values as native (getEngineState); each change emits 'statechange'
   #engineState = 'stopped';
-  // What renders the blocks, in native's words (getAudioSource), and 'audio:source' says every change of it
+  // The audio source, with the same values as native (getAudioSource); each change emits 'audio:source'
   #audioSource = 'none';
   // The page's events the engine is listening to, while it is up
   #pageHandlers = null;
@@ -442,16 +442,16 @@ export class Clockwork {
   //   'stopped'     not started, or shut down
   //   'error'       the last init() or reload() failed; init() or reset() tries again
   // Every change is emitted as 'statechange' { state, previous, reason } (and { error } on 'error'), as native sends
-  // /clockwork/statechange <state> <reason>. Whether the audio itself is running is not the engine's state but what
-  // renders its blocks (getAudioSource).
+  // /clockwork/statechange <state> <reason>. Whether audio is actually being rendered is reported separately, by
+  // getAudioSource().
   getEngineState() { return this.#engineState; }
 
-  // What renders the engine's blocks, in native's words (/clockwork/audio/source, docs/SURFACE.md). The page's
-  // context is its device: 'device' while it runs, 'none' while it is suspended or interrupted, or before there is one
-  // and after it is let go (nothing renders: the browser has yet to let it start, or a call or another app has the
-  // audio), and 'requests' for an OfflineAudioContext, which renders only when asked. Every change is emitted as
-  // 'audio:source' { source, previous }, as native sends /clockwork/audio/source <source>, so a host says the same thing
-  // from the same words on every target.
+  // The audio source, with the same values native sends in /clockwork/audio/source (docs/SURFACE.md):
+  //   'device'    the AudioContext is running
+  //   'none'      the AudioContext is suspended or interrupted (the browser has not let it start yet, or a call or
+  //               another app has taken the audio), or there is no AudioContext
+  //   'requests'  an OfflineAudioContext, which renders only when startRendering() is called
+  // Each change emits 'audio:source' { source, previous }, so a host can use the same code on web and native.
   getAudioSource() { return this.#audioSource; }
 
   #setAudioSource(ctx) {

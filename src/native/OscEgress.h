@@ -58,9 +58,10 @@ public:
     // Note: no setup variant — /clockwork/setup is a rebuild EVENT, never
     // replayed to late joiners (it would trigger spurious client reinits).
     void sendStateChangeTo(uint32_t token, const char* state, const char* reason);
-    // "/clockwork/audio/source ,s <source>": what renders the engine's blocks
-    // (ClockworkEngine::audioSourceName), to the clients that asked for the
-    // lifecycle, and to one that has just registered.
+    // "/clockwork/audio/source ,s <source>", the value of
+    // ClockworkEngine::audioSourceName(). sendAudioSource() broadcasts it to
+    // the clients registered with /clockwork/notify; sendAudioSourceTo() sends
+    // it to one client that has just registered.
     void sendAudioSource(const char* source);
     void sendAudioSourceTo(uint32_t token, const char* source);
     // The guest instance's generation now, off the arena: the number every

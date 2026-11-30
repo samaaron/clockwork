@@ -255,9 +255,9 @@ SwapResult switchWhenFree(Fix& fix, Args&&... args) {
 // happen pass their own shorter timeout instead.
 constexpr int kWaitLimitMs = 30000;
 
-// What the engine last told the case renders its blocks
-// (/clockwork/audio/source): "device", "timer", "requests" or "none"; "" when
-// it has told it nothing since the replies were last cleared.
+// The value in the last /clockwork/audio/source message received: "device",
+// "timer", "requests" or "none". "" if none has arrived since the replies
+// were last cleared.
 template <typename Fix>
 std::string lastAudioSource(Fix& fix) {
     std::string out;
@@ -266,26 +266,27 @@ std::string lastAudioSource(Fix& fix) {
     return out;
 }
 
-// How many times it has told the case, since the replies were last cleared.
+// The number of /clockwork/audio/source messages received since the replies
+// were last cleared.
 template <typename Fix>
-int audioSourcesTold(Fix& fix) {
+int audioSourceMessageCount(Fix& fix) {
     int n = 0;
     for (const auto& r : fix.allReplies())
         if (r.address == CLOCKWORK_SYS("audio/source")) ++n;
     return n;
 }
 
-// Booted, and subscribed to the engine's broadcasts as a GUI is: statechange,
-// setup, the device reports, what renders the blocks. A case that waits for
-// any of those needs this.
+// Registers with /clockwork/notify, as a GUI does, so the case receives the
+// engine's broadcasts: statechange, setup, the device reports and
+// /clockwork/audio/source. A case that waits for any of those calls this.
 //
-// The engine answers /clockwork/notify with notify.reply and THEN a snapshot
-// of its state (snapshotStateTo): the statechange (reason "snapshot", or an
-// error's own reason) and, last, /clockwork/audio/source. All of it is the
-// handshake, not anything the case heard happen, so all of it is in before
-// the slate is cleared. Clearing on the reply alone lets the snapshot land
-// after the clear, where a case reads its "running" as a state change it
-// never heard happen.
+// The engine answers /clockwork/notify with notify.reply and then a snapshot
+// of its state (snapshotStateTo): a statechange (reason "snapshot", or the
+// error's reason) and, last, /clockwork/audio/source. The snapshot is part of
+// registering, not an event the case caused, so this waits for the last
+// message of it before clearing the replies. Clearing on notify.reply alone
+// lets the snapshot arrive after the clear, and the case then reads its
+// "running" as a state change.
 template <typename Fix>
 void subscribe(Fix& fix) {
     fix.send(osc_test::message(CLOCKWORK_SYS("notify")));

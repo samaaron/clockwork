@@ -348,9 +348,10 @@ void ClockworkEngine::snapshotStateTo(uint32_t token) {
     } else {
         mEgress.sendStateChangeTo(token, engineStateToString(state), "snapshot");
     }
-    // Then what renders the blocks, last: a client that has it has the whole
-    // snapshot. Under reportAudioSource's lock, so a change being told the
-    // other clients reaches this one after its replay, not before.
+    // Send /clockwork/audio/source last, so a client that has received it has
+    // the whole snapshot. Hold mAudioSourceReportMutex, the lock
+    // reportAudioSource() takes, so a source change broadcast at the same time
+    // reaches this client after the snapshot, not before it.
     std::lock_guard<std::mutex> lock(mAudioSourceReportMutex);
     mEgress.sendAudioSourceTo(token, audioSourceName());
 }
@@ -2078,8 +2079,8 @@ void ClockworkEngine::deviceTaskLoop(const std::stop_token& stop) {
         if (passDue)   reconcileDevices();
         else if (task) task();
         else         { mDeviceLane.sleep(); continue; }
-        // A swap, a recovery or a pass that changed what renders the blocks
-        // is over here, whether it opened a device or not.
+        // Any swap, recovery or device pass that changed the audio source has
+        // finished by this point, whether or not it opened a device.
         reportAudioSource();
     }
     mDeviceLane.leave();
@@ -3306,9 +3307,9 @@ const char* ClockworkEngine::audioSourceName() const {
 }
 
 void ClockworkEngine::reportAudioSource() {
-    // Under the lock the registration's replay takes too (snapshotStateTo),
-    // so a client registering as the source changes is told the two in the
-    // order they happened, and is left with where the source ended.
+    // snapshotStateTo() takes the same lock. If a client registers while the
+    // source changes, it receives the snapshot and the change in the order
+    // they happened, and the last value it receives is the current source.
     std::lock_guard<std::mutex> lock(mAudioSourceReportMutex);
     const char* now = audioSourceName();
     if (mReportedAudioSource && std::strcmp(mReportedAudioSource, now) == 0) return;

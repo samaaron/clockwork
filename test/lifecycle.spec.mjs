@@ -378,9 +378,9 @@ test("the engine's state is native's, and every change of it is said", async ({ 
   expect(r.final).toBe("stopped");
 });
 
-test("what renders the blocks is said in native's words, and every change of it", async ({ page, clockworkConfig }) => {
-  // Native sends /clockwork/audio/source (docs/SURFACE.md); the page's context is its device. A host that shows "no
-  // audio" reads the same words on every target. Each change is waited for as it is said, not for a time.
+test("getAudioSource() and 'audio:source' report device while the AudioContext runs and none otherwise", async ({ page, clockworkConfig }) => {
+  // The same values native sends in /clockwork/audio/source (docs/SURFACE.md). Each step waits for the
+  // 'audio:source' event, not for a fixed time.
   await boot(page);
   const r = await page.evaluate(async ([config, withinSrc]) => {
     const within = eval(withinSrc);
@@ -391,24 +391,24 @@ test("what renders the blocks is said in native's words, and every change of it"
       seen.push(`${previous} -> ${source}`);
       for (const w of waiting.splice(0)) w(source);
     });
-    const told = () => within(new Promise((resolve) => waiting.push(resolve)), 5000);
+    const nextChange = () => within(new Promise((resolve) => waiting.push(resolve)), 5000);
     const before = cw.getAudioSource();
     await cw.init();
     const afterInit = cw.getAudioSource();
-    const suspending = told();
+    const suspending = nextChange();
     await cw.suspend();
     const suspended = await suspending;
-    const resuming = told();
+    const resuming = nextChange();
     await cw.resume();
     const resumed = await resuming;
     await cw.shutdown();
     return { before, afterInit, suspended, resumed, final: cw.getAudioSource(), seen };
   }, [clockworkConfig, within]);
-  expect(r.before, "nothing renders before init()").toBe("none");
+  expect(r.before, "none before init()").toBe("none");
   expect(r.afterInit).toBe("device");
   expect(r.suspended).toEqual({ settled: true, value: "none" });
   expect(r.resumed).toEqual({ settled: true, value: "device" });
-  expect(r.final, "nothing renders once shut down").toBe("none");
+  expect(r.final, "none after shutdown()").toBe("none");
   expect(r.seen).toEqual(["none -> device", "device -> none", "none -> device", "device -> none"]);
 });
 

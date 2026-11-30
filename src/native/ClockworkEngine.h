@@ -967,23 +967,24 @@ public:
             && !mCurrentConfig.manualAudioPump;
     }
 
-    // What renders the engine's blocks, in the words its clients are told
-    // (/clockwork/audio/source, docs/SURFACE.md): "device", "timer"
-    // (headless), "requests" (Config::manualAudioPump: only blocks something
-    // asks for), or "none" (no device could be opened: nothing renders until
-    // one appears). A swap passes through "none" on its way between devices;
-    // clients are told only where it ends (reportAudioSource).
+    // The current audio source, as sent in /clockwork/audio/source
+    // (docs/SURFACE.md): "device" (an audio device is rendering), "timer"
+    // (headless), "requests" (Config::manualAudioPump: blocks are rendered
+    // only when asked for), or "none" (no device could be opened, so nothing
+    // is rendering). A swap between devices is "none" for a moment;
+    // reportAudioSource() is called only after the swap finishes, so clients
+    // never receive that "none".
     const char* audioSourceName() const;
 
 private:
-    // Tells the clients what renders the blocks now, when that is not what
-    // they were last told. Called where a change of source is over: as
-    // startAudioSource ends, and after each piece of the device lane's work
-    // (a swap that stops the source and opens nothing ends there). Off the
-    // audio thread.
+    // Sends /clockwork/audio/source to the clients if audioSourceName() has
+    // changed since the last send. Called after startAudioSource() and after
+    // each task on the device lane, so it runs only once a swap or recovery
+    // has finished (including a swap that stopped the source and opened no
+    // device). Not called on the audio thread.
     void reportAudioSource();
     std::mutex  mAudioSourceReportMutex;
-    const char* mReportedAudioSource = nullptr;   // under the mutex; one of audioSourceName()'s words
+    const char* mReportedAudioSource = nullptr;   // guarded by the mutex; a value returned by audioSourceName()
 
     // Atomic: written on whichever thread runs start/stopAudioSource (boot,
     // the watchdog, the device task lane during recoverAudio, and the device-switch
