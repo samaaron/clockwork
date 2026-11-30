@@ -2011,16 +2011,21 @@ void ClockworkEngine::deviceTaskLoop(const std::stop_token& stop) {
     const std::stop_callback wake(stop, [this] { mDeviceLane.wake(); });
     mDeviceLane.enter();
     for (;;) {
-        // A pass that is due runs before the next task: a task posted after
-        // a change was reported finds it looked at.
-        if (mDeviceChanges.load() & kPassQueued) {
-            reconcileDevices();
-            continue;
-        }
+        if (testDeviceLaneAboutToTake) testDeviceLaneAboutToTake();
+        bool passDue = false;
         std::function<void()> task;
         {
+            // A pass that is due runs before the next task, so a task posted
+            // after a change was reported finds the change acted on. The
+            // flag is read under the lock tasks are posted under: a change
+            // sets it before the task after it is queued, so a task found
+            // here comes with its change's flag. Read before the lock, a
+            // change and a task could both arrive in between, and the task
+            // would run first.
             std::lock_guard<std::mutex> lock(mDeviceTaskMutex);
-            if (!mDeviceTasks.empty()) {
+            if (mDeviceChanges.load() & kPassQueued) {
+                passDue = true;
+            } else if (!mDeviceTasks.empty()) {
                 task = std::move(mDeviceTasks.front());
                 mDeviceTasks.pop_front();
             } else if (stop.stop_requested()) {
@@ -2028,8 +2033,9 @@ void ClockworkEngine::deviceTaskLoop(const std::stop_token& stop) {
                 break;
             }
         }
-        if (task) task();
-        else      mDeviceLane.sleep();
+        if (passDue)   reconcileDevices();
+        else if (task) task();
+        else           mDeviceLane.sleep();
     }
     mDeviceLane.leave();
 }

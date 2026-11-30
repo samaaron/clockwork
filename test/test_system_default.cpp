@@ -29,7 +29,10 @@
 #include "DeviceInvariants.h"
 #include "EngineFixture.h"
 #include "FakeAudioDevice.h"
+#include <atomic>
 #include <chrono>
+#include <functional>
+#include <future>
 #include <memory>
 #include <string>
 #include <vector>
@@ -240,6 +243,48 @@ TEST_CASE("SystemDefault: a default that will not open is tried once each time "
     deviceLaneDone(fix.engine());
     INFO(fix.debugMessagesDump());
     CHECK(phones->opens.load() > tried);
+}
+
+TEST_CASE("SystemDefault: a task posted after the default moves runs after the pass "
+          "that follows it, though both arrive as the device lane takes its next "
+          "task", "[SystemDefault]") {
+    // The device lane runs a pass that is due before its next task, so a task
+    // posted after a change was reported finds the change acted on: every
+    // deviceLaneDone in these cases counts on it. The lane is still finishing
+    // one task when the thread that posted it carries on, so the next change
+    // and task can arrive while the lane is between its work. Here they
+    // arrive just before it takes the next piece off its queue (CI caught
+    // this on 29 Nov 2026: the case above read the headphones' opens before
+    // the pass that tried them had run).
+    const Driver driver = GENERATE(from_range(waysADefaultMoveIsHeard()));
+    CAPTURE(fake_audio::driverName(driver));
+    auto sys = systemOn(driver);               // the default is Fake Speakers
+    std::atomic<bool> armed{false};
+    std::function<void()> moveTheDefault;
+    EngineFixture fix(fakeEngineConfig(sys, "Fake Interface"), [&](ClockworkEngine& engine) {
+        engine.testDeviceLaneAboutToTake = [&] {
+            if (armed.exchange(false)) moveTheDefault();
+        };
+    });
+    REQUIRE(fix.engine().setDeviceMode("system").empty());
+    REQUIRE(fix.engine().currentDevice().name == "Fake Speakers");
+
+    std::promise<std::string> seen;
+    moveTheDefault = [&] {
+        {
+            auto hold = fix.engine().testHoldSwapGate();
+            sys->types[0].defaultDeviceIndex = 1;   // Fake Interface
+        }
+        sys->reportDefaultChanged();
+        fix.engine().postDeviceTask([&] { seen.set_value(fix.engine().currentDevice().name); });
+    };
+    // Armed by a task on the lane, so it fires as the lane takes the work
+    // after that task, with nothing else queued.
+    fix.engine().postDeviceTask([&] { armed = true; });
+    auto playing = seen.get_future();
+    REQUIRE(playing.wait_for(std::chrono::seconds(30)) == std::future_status::ready);
+    INFO(fix.debugMessagesDump());
+    CHECK(playing.get() == "Fake Interface");
 }
 
 TEST_CASE("SystemDefault: a default seen back on the playing device while a recovery "

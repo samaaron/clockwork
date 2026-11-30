@@ -673,6 +673,13 @@ public:
     // cleanup path.
     std::function<std::string()> testInitFailure;
 
+    // Injectable hook for testing: called on the device lane each time it is
+    // about to take its next piece of work (a pass that is due, or a task)
+    // off its queue. Set before init, as the lane starts on the first task
+    // posted. A case uses it to report a device change and post a task at
+    // that moment.
+    std::function<void()> testDeviceLaneAboutToTake;
+
     // Times the callback watchdog has recovered a stalled audio source
     // (restarted the headless driver / requested a device reopen). See
     // Config::callbackWatchdog.
