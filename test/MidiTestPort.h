@@ -13,8 +13,10 @@
  * Where the platform has no MIDI service, available() is false and why() says
  * why, and a case SKIPs with it: a container with no /dev/snd/seq, a GitHub
  * macOS runner (no MIDI server: MIDIClientCreate answers -304), Windows (no
- * virtual ports without a driver). A case must not pass there; until 29 Nov
- * 2026 one did, warning, on every machine including ones with MIDI.
+ * virtual ports without a driver), or a GitHub Linux runner (its Azure
+ * kernel has no snd-seq module). A case must not pass there; until 29 Nov
+ * 2026 one did, warning, on every machine including ones with MIDI. CI runs
+ * these cases in a VM with Ubuntu's generic kernel (scripts/ci-midi-vm.sh).
  */
 #pragma once
 

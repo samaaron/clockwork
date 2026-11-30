@@ -216,9 +216,6 @@ jobs:
             libasound2-dev libudev-dev libjack-jackd2-dev \
             libpipewire-0.3-dev
 
-      - name: ALSA sequencer, for the MIDI device cases (scripts/ci-midi-sequencer.sh)
-        if: runner.os == 'Linux'
-        run: bash scripts/ci-midi-sequencer.sh
       - name: Configure
         shell: bash
         run: |
@@ -432,9 +429,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential cmake pkg-config \
             libasound2-dev libudev-dev libjack-jackd2-dev ${{ matrix.apt }}
-      - name: ALSA sequencer, for the MIDI device cases (scripts/ci-midi-sequencer.sh)
-        if: runner.os == 'Linux'
-        run: bash scripts/ci-midi-sequencer.sh
       - name: Configure
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=ON ${{ matrix.flags }}
       - name: Build
@@ -448,6 +442,56 @@ jobs:
       - name: Test (one process, shuffled)
         run: |
           for t in ${{ matrix.tests }}; do "$t" "~[rt]" --order rand --rng-seed "$GITHUB_RUN_NUMBER"; done
+
+  # -------------------------------------------------------------------- midi --
+  # The MIDI device cases (test/MidiTestPort.h) need a MIDI port of the test's own, and no GitHub runner can give
+  # them one: the Linux runners boot an Azure kernel, and Ubuntu builds no ALSA sequencer module (snd-seq) for it;
+  # the macOS runners have no MIDI server; Windows has no virtual ports without a driver. So the jobs above skip them,
+  # and this job runs them in a VM with Ubuntu's generic kernel, which has snd-seq (scripts/ci-midi-vm.sh). The script
+  # sets CLOCKWORK_REQUIRE_MIDI, so a case that can't make its port fails here instead of skipping.
+  midi:
+    name: midi (${{ matrix.platform }}, VM)
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux-x64
+            qemu: qemu-system-x86
+          - os: ubuntu-24.04-arm
+            platform: linux-arm64
+            qemu: qemu-system-arm qemu-efi-aarch64
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake pkg-config \
+            libasound2-dev libudev-dev libjack-jackd2-dev libpipewire-0.3-dev \
+            qemu-utils cloud-image-utils ${{ matrix.qemu }}
+      # GitHub's x64 Linux runners have /dev/kvm but leave it to root. Without it the script emulates the CPU.
+      - name: Let the job use KVM
+        run: |
+          if [ -e /dev/kvm ]; then
+            echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+            sudo udevadm control --reload-rules
+            sudo udevadm trigger --name-match=kvm
+            ls -l /dev/kvm
+          else
+            echo "no /dev/kvm on this runner"
+          fi
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=ON
+      - name: Build
+        run: cmake --build build --target clockwork_tests --parallel 2
+      # Every [midi] case but the hidden ones ("[.midi-hardware]" needs a loopback port and runs on real time).
+      # --warn UnmatchedTestSpec: a filter that matches no case fails the run instead of passing it.
+      - name: The MIDI cases, in a VM with an ALSA sequencer
+        timeout-minutes: 60
+        run: scripts/ci-midi-vm.sh build/test/clockwork_tests "[midi]~[.]" --warn UnmatchedTestSpec
 
   # ---------------------------------------------------------------- sanitize --
   # Plugin hosting is off here: the in-tree test plugins would be built
@@ -499,9 +543,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential cmake pkg-config \
             libasound2-dev libudev-dev libjack-jackd2-dev ffmpeg
-      - name: ALSA sequencer, for the MIDI device cases (scripts/ci-midi-sequencer.sh)
-        if: runner.os == 'Linux'
-        run: bash scripts/ci-midi-sequencer.sh
       - name: Configure
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_TESTS=ON \

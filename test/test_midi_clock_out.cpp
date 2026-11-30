@@ -477,8 +477,8 @@ struct MidiLayer {
 TEST_CASE("midi clock: every tick of a beat reaches a MIDI port", "[midi][clock][device]") {
     midi_test::MidiTestPort port("clockwork-clock-test");
     if (!port.available()) {
-        // CI sets CLOCKWORK_REQUIRE_MIDI where it gives the job an ALSA
-        // sequencer (.github/workflows/ci.yml), so there a missing port fails.
+        // CI's midi job runs this in a VM with an ALSA sequencer and sets
+        // CLOCKWORK_REQUIRE_MIDI (scripts/ci-midi-vm.sh), so there a missing port fails.
         if (std::getenv("CLOCKWORK_REQUIRE_MIDI")) FAIL("CLOCKWORK_REQUIRE_MIDI is set, but " << port.why());
         SKIP("no MIDI port of the test's own here: " << port.why());
     }
