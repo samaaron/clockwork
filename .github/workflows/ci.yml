@@ -250,31 +250,20 @@ jobs:
       # a failed job runs the same order again. Catch2 prints it first
       # ("Randomness seeded to"); locally, --order rand --rng-seed <that>.
       #
-      # --durations prints each case as it ends, so a hang in the engine suite
-      # names the case after the last one printed, and the step timeout stops
-      # it well short of the job's.
+      # scripts/ci-run-tests.sh prints each case as it ends, and if a binary
+      # prints nothing for CI_TEST_QUIET_SECONDS it prints every thread's stack
+      # (gdb, lldb, or cdb where Windows has it) and fails: a hang names the
+      # case after the last one printed, well short of the step's timeout.
       - name: Test (one process, shuffled)
         shell: bash
         timeout-minutes: 15
+        env:
+          CI_TEST_QUIET_SECONDS: 300
         run: |
-          if [[ "$RUNNER_OS" == "Windows" ]]; then
-            build/test/Release/clockwork_tests.exe "~[rt]" --order rand --rng-seed "$GITHUB_RUN_NUMBER"
-            build/test/Release/clockwork_lanes_reserved_tests.exe "~[rt]" --order rand --rng-seed "$GITHUB_RUN_NUMBER"
-            build/test/Release/clockwork_attach_tests.exe "~[rt]" --order rand --rng-seed "$GITHUB_RUN_NUMBER"
-            build/test/Release/clockwork_engine_tests.exe "~[rt]" --order rand --rng-seed "$GITHUB_RUN_NUMBER" --durations yes
-          elif [[ "$RUNNER_OS" == "Linux" ]]; then
-            # Same binaries, but a hang prints every thread's stack first.
-            bash scripts/ci-run-tests-linux.sh \
-              build/test/clockwork_tests \
-              build/test/clockwork_lanes_reserved_tests \
-              build/test/clockwork_attach_tests \
-              build/test/clockwork_engine_tests
-          else
-            build/test/clockwork_tests "~[rt]" --order rand --rng-seed "$GITHUB_RUN_NUMBER"
-            build/test/clockwork_lanes_reserved_tests "~[rt]" --order rand --rng-seed "$GITHUB_RUN_NUMBER"
-            build/test/clockwork_attach_tests "~[rt]" --order rand --rng-seed "$GITHUB_RUN_NUMBER"
-            build/test/clockwork_engine_tests "~[rt]" --order rand --rng-seed "$GITHUB_RUN_NUMBER" --durations yes
-          fi
+          for t in clockwork_tests clockwork_lanes_reserved_tests clockwork_attach_tests clockwork_engine_tests; do
+            if [[ "$RUNNER_OS" == "Windows" ]]; then bin="build/test/Release/${t}.exe"; else bin="build/test/${t}"; fi
+            bash scripts/ci-run-tests.sh "$bin" "~[rt]" --order rand --rng-seed "$GITHUB_RUN_NUMBER"
+          done
 
       # Real sample files the whole way round: every sample Sonic Pi ships
       # (the npm package, at a pinned version), decoded by clockwork and by
