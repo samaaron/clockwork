@@ -21,6 +21,8 @@ open a socket, or notice a device being unplugged, because the guest is behind
                                   a port clocked continuously from a timeline
     osc/cue-server/*, osc/notify/*
     devices/*, drivers/*, clock/*, notify, debug, statechange
+    render                        render N frames when Config::manualAudioPump
+                                  is set (below)
     param/define, param/list, param/set,    the parameter table (docs/PARAMS.md)
     param/text
     audio/source                  what renders the blocks, told to the clients (below)
@@ -96,6 +98,32 @@ subscribed to that subsystem, and hands it to the guest if the guest asked
 (`DspInfo::wants_events`) — the one thing under the prefix that reaches a
 DSP, and only because it asked. A client subscribes the same way on both
 hosts; a guest that sets the flag never learns which host it is on.
+
+## Rendering on request
+
+An engine normally renders continuously, from an audio device, or from a
+timer when it is headless. With `Config::manualAudioPump` it renders a block
+only when asked: a host in the same process calls `pumpAudioBlock()`, and a
+client over a transport sends `/clockwork/render`. With
+`Config::freewheelClock` the clock counts rendered frames instead of reading
+the wall clock. With both set, the same commands give the same audio on every
+run, whatever the machine's load. Tests that check a guest's audio need that.
+
+    /clockwork/render <frames:i> [token:i]
+    → /clockwork/render.reply <frames rendered:i> [token:i]
+
+The engine renders at least `frames`, in whole blocks, and replies when it has.
+Before each block it waits for the control pass to finish delivering what
+clients sent and what the previous block produced, then calls
+`Config::beforeRenderedBlock` so the host can finish work audio depends on
+(SuperSonic runs its file loads there). So every command sent before a render
+is applied from that render's first block. For identical audio on every run,
+a client waits for the reply before sending more commands: a command sent
+during a render is applied in whichever block is rendered next.
+
+If the control pass is still busy after 30 s (a stuck engine), the engine
+stops rendering and replies with the number of frames it rendered, fewer than
+asked. An engine that renders from a device or a timer refuses the verb.
 
 ## Whose thread
 

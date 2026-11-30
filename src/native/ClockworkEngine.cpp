@@ -1685,6 +1685,43 @@ void ClockworkEngine::pumpAudioBlock() {
     pumpAudioCallback(0);
 }
 
+uint32_t ClockworkEngine::renderFrames(uint32_t frames) {
+    using namespace std::chrono;
+    // Waits until the control pass has nothing running or pending, and returns false if it is still busy after
+    // 30 s (a stuck engine). Rendering on regardless would put commands sent before the render into a later block,
+    // and a run would no longer give the same audio every time. With hostDrivesControl the host runs the pass on
+    // its own thread, so there is nothing here to wait for.
+    const auto controlSettles = [this] {
+        if (mCurrentConfig.hostDrivesControl) return true;
+        const auto giveUp = steady_clock::now() + seconds(30);
+        while (!mNrtGateway.idle()) {
+            if (steady_clock::now() >= giveUp) return false;
+            std::this_thread::sleep_for(microseconds(50));
+        }
+        return true;
+    };
+    uint32_t rendered = 0;
+    // A dropped block (a cold swap has the DSP down) is retried for up to 5 s, about as long as a swap takes; after
+    // that, reply with what was rendered.
+    auto dropsUntil = steady_clock::now() + seconds(5);
+    while (rendered < frames) {
+        if (!controlSettles()) break;
+        if (mCurrentConfig.beforeRenderedBlock) mCurrentConfig.beforeRenderedBlock();
+        const uint32_t before = mProcessor.processCount.value.load(std::memory_order_acquire);
+        const uint32_t block  = clockwork_block_size(mCore);
+        pumpAudioBlock();
+        if (mProcessor.processCount.value.load(std::memory_order_acquire) == before) {
+            if (steady_clock::now() >= dropsUntil) break;
+            std::this_thread::sleep_for(milliseconds(1));
+            continue;
+        }
+        rendered += block;
+        dropsUntil = steady_clock::now() + seconds(5);
+    }
+    controlSettles();   // let the control pass deliver what the last block produced before the reply goes out
+    return rendered;
+}
+
 uint32_t ClockworkEngine::blocksBusy() const {
     return clockwork_core_gate_busy(mCore);
 }

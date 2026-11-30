@@ -171,7 +171,7 @@ TEST_CASE("clockwork-sys: which of clockwork's verbs the audio thread answers, a
     const auto control = { "notify", "devices/list", "devices/switch", "devices/reopen",
                            "clock/tempo/set", "clock/tempo/get", "midi/ports/list", "midi/in/enable",
                            "midi/out/note_on", "gamepad/devices/list", "osc/send", "track/plugin/params",
-                           "state", "no-such-verb" };
+                           "state", "render", "no-such-verb" };
     for (const char* v : control) {
         const std::string addr = std::string(CLOCKWORK_SYS_PREFIX_LIT) + v;
         INFO(addr);

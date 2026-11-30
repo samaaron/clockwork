@@ -146,6 +146,12 @@ public:
                                                    // on its own thread. Implies headless.
                                                    // Prevents a second autonomous audio
                                                    // thread racing the manual caller.
+        // With manualAudioPump: called on the rendering thread before each
+        // block that "/clockwork/render" renders. A host does work here that
+        // the audio depends on (SuperSonic runs its file loads here), so the
+        // work finishes before the same block on every run. Not called for
+        // blocks the host renders itself with pumpAudioBlock().
+        std::function<void()> beforeRenderedBlock;
         bool   freewheelClock           = false;   // deterministic sample-derived
                                                    // NTP (no wall-clock drift IIR);
                                                    // for offline/accuracy tests.
@@ -359,6 +365,17 @@ public:
     // were dropped rather than rendered against it: pumped blocks and device
     // callbacks alike (core_state.h, Gate).
     uint32_t blocksBusy() const;
+    // True when blocks render only on request (Config::manualAudioPump).
+    bool rendersOnRequest() const { return mCurrentConfig.manualAudioPump; }
+    // Renders at least `frames`, in whole blocks, on the calling thread
+    // ("/clockwork/render" calls it on the device lane). Before each block it
+    // waits for the control pass to deliver what clients sent and what the
+    // previous block produced, then calls Config::beforeRenderedBlock, so a
+    // run with the same commands renders the same audio. Returns the frames
+    // rendered, which is fewer than asked only when the engine is stuck: the
+    // control pass still busy after 30 s, or the DSP held down by a swap for
+    // 5 s.
+    uint32_t renderFrames(uint32_t frames);
     // The next manual pump starts the audio-thread clock afresh, as a device
     // starting does.
     void restartManualPump() { mManualPumpStarted = false; }

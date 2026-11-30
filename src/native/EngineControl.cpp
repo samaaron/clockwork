@@ -518,6 +518,39 @@ bool EngineControl::handleEngineCommand(const DrainCallCtx& meta, const uint8_t*
             return true;
 
 
+        } else if (std::strcmp(addr, CLOCKWORK_SYS("render")) == 0) {
+            // "/clockwork/render <frames:i> [token:i]": render that many
+            // frames (whole blocks), then reply "/clockwork/render.reply
+            // <frames rendered:i> [token:i]". Refused unless
+            // Config::manualAudioPump is set: an engine with a device or a timer
+            // already renders continuously. renderFrames() runs on the device
+            // lane, so the control pass keeps running between blocks and
+            // delivers the commands and replies each block depends on.
+            auto arg = msg.ArgumentsBegin();
+            if (arg == msg.ArgumentsEnd() || !arg->IsInt32() || arg->AsInt32Unchecked() < 0) {
+                mEgress->refuse(token, data, size, "expected the number of frames to render, an int32 of 0 or more");
+                return true;
+            }
+            const uint32_t frames = static_cast<uint32_t>(arg->AsInt32Unchecked());
+            ++arg;
+            const bool    hasEchoToken = arg != msg.ArgumentsEnd() && arg->IsInt32();
+            const int32_t echoToken    = hasEchoToken ? arg->AsInt32Unchecked() : 0;
+            if (!mEngine->rendersOnRequest()) {
+                mEgress->refuse(token, data, size, "render needs Config::manualAudioPump; this engine renders from a device or a timer");
+                return true;
+            }
+            const bool posted = mEngine->postDeviceTask([this, token, frames, hasEchoToken, echoToken] {
+                const uint32_t rendered = mEngine->renderFrames(frames);
+                std::array<char, 128> buf{};
+                osc::OutboundPacketStream s(buf.data(), buf.size());
+                s << osc::BeginMessage(CLOCKWORK_SYS("render.reply")) << static_cast<osc::int32>(rendered);
+                if (hasEchoToken) s << static_cast<osc::int32>(echoToken);
+                s << osc::EndMessage;
+                mEgress->reply(token, reinterpret_cast<const uint8_t*>(s.Data()), static_cast<uint32_t>(s.Size()));
+            });
+            if (!posted) mEgress->refuse(token, data, size, "the engine is shutting down");
+            return true;
+
         } else if (std::strcmp(addr, CLOCKWORK_SYS("devices/list")) == 0) {
             // Device questions are answered on the device lane, never here: the
             // device readers take the swap gate, and a cold swap holding it

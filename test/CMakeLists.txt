@@ -520,6 +520,7 @@ add_executable(clockwork_engine_tests
     OscTestUtils.cpp
     EngineFixture.cpp
     test_engine_control.cpp
+    test_render_verb.cpp
     test_engine_lanes.cpp
     test_client_abi.cpp
     test_pumped_device.cpp
