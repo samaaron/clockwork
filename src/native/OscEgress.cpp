@@ -166,3 +166,22 @@ void OscEgress::sendStateChangeTo(uint32_t token, const char* state, const char*
     // /clockwork/notify, and must also reach in-process (embedder) callers.
     reply(token, packet.ptr(), packet.size());
 }
+
+static OscPacket audioSource(const char* source) {
+    return oscPacketOf(64 + std::strlen(source), [&](osc::OutboundPacketStream& s) {
+        s << osc::BeginMessage(CLOCKWORK_SYS("audio/source")) << source << osc::EndMessage;
+    });
+}
+
+void OscEgress::sendAudioSource(const char* source) {
+    if (!wanted(CLOCKWORK_WANTS_NOTIFY)) return;
+    const OscPacket packet = audioSource(source);
+    broadcastToTargets(packet.ptr(), packet.size());
+}
+
+// To a client registering: part of the answer to its /clockwork/notify, as
+// the statechange before it.
+void OscEgress::sendAudioSourceTo(uint32_t token, const char* source) {
+    const OscPacket packet = audioSource(source);
+    reply(token, packet.ptr(), packet.size());
+}

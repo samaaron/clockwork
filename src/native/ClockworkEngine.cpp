@@ -345,9 +345,14 @@ void ClockworkEngine::snapshotStateTo(uint32_t token) {
     if (state == EngineState::Error) {
         std::lock_guard<std::mutex> lock(mErrorReasonMutex);
         mEgress.sendStateChangeTo(token, engineStateToString(state), mErrorReason.c_str());
-        return;
+    } else {
+        mEgress.sendStateChangeTo(token, engineStateToString(state), "snapshot");
     }
-    mEgress.sendStateChangeTo(token, engineStateToString(state), "snapshot");
+    // Then what renders the blocks, last: a client that has it has the whole
+    // snapshot. Under reportAudioSource's lock, so a change being told the
+    // other clients reaches this one after its replay, not before.
+    std::lock_guard<std::mutex> lock(mAudioSourceReportMutex);
+    mEgress.sendAudioSourceTo(token, audioSourceName());
 }
 
 ClockworkEngine::~ClockworkEngine() {
@@ -2035,7 +2040,10 @@ void ClockworkEngine::deviceTaskLoop(const std::stop_token& stop) {
         }
         if (passDue)   reconcileDevices();
         else if (task) task();
-        else           mDeviceLane.sleep();
+        else         { mDeviceLane.sleep(); continue; }
+        // A swap, a recovery or a pass that changed what renders the blocks
+        // is over here, whether it opened a device or not.
+        reportAudioSource();
     }
     mDeviceLane.leave();
 }
@@ -3195,6 +3203,7 @@ bool ClockworkEngine::startAudioSource() {
                 "[engine] manual audio pump — no audio source started; "
                 "caller drives process_audio()");
         mActiveSource.store(AudioSource::None, std::memory_order_release);
+        reportAudioSource();
         return true;
     }
 
@@ -3240,10 +3249,35 @@ bool ClockworkEngine::startAudioSource() {
         log("[engine] no audio device available — engine is idle and will "
                "recover when one appears");
         sendDeviceReport();   // GUI sees an empty current device
+        reportAudioSource();
         return true;          // nothing will tick; don't wait for a first block
     }
 
-    return waitForFirstAudioTick(before);
+    const bool ticked = waitForFirstAudioTick(before);
+    reportAudioSource();
+    return ticked;
+}
+
+const char* ClockworkEngine::audioSourceName() const {
+    if (mCurrentConfig.manualAudioPump) return "requests";
+    switch (mActiveSource.load(std::memory_order_acquire)) {
+    case AudioSource::RealCallback: return "device";
+    case AudioSource::Headless:     return "timer";
+    case AudioSource::None:         break;
+    }
+    return "none";
+}
+
+void ClockworkEngine::reportAudioSource() {
+    // Under the lock the registration's replay takes too (snapshotStateTo),
+    // so a client registering as the source changes is told the two in the
+    // order they happened, and is left with where the source ended.
+    std::lock_guard<std::mutex> lock(mAudioSourceReportMutex);
+    const char* now = audioSourceName();
+    if (mReportedAudioSource && std::strcmp(mReportedAudioSource, now) == 0) return;
+    mReportedAudioSource = now;
+    log("[engine] audio source: %s", now);
+    mEgress.sendAudioSource(now);
 }
 
 void ClockworkEngine::stopAudioSource() {

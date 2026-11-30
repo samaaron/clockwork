@@ -950,7 +950,24 @@ public:
             && !mCurrentConfig.manualAudioPump;
     }
 
+    // What renders the engine's blocks, in the words its clients are told
+    // (/clockwork/audio/source, docs/SURFACE.md): "device", "timer"
+    // (headless), "requests" (Config::manualAudioPump: only blocks something
+    // asks for), or "none" (no device could be opened: nothing renders until
+    // one appears). A swap passes through "none" on its way between devices;
+    // clients are told only where it ends (reportAudioSource).
+    const char* audioSourceName() const;
+
 private:
+    // Tells the clients what renders the blocks now, when that is not what
+    // they were last told. Called where a change of source is over: as
+    // startAudioSource ends, and after each piece of the device lane's work
+    // (a swap that stops the source and opens nothing ends there). Off the
+    // audio thread.
+    void reportAudioSource();
+    std::mutex  mAudioSourceReportMutex;
+    const char* mReportedAudioSource = nullptr;   // under the mutex; one of audioSourceName()'s words
+
     // Atomic: written on whichever thread runs start/stopAudioSource (boot,
     // the watchdog, the device task lane during recoverAudio, and the device-switch
     // workers) and read lock-free by audioSource() and status paths on other

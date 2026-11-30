@@ -23,6 +23,7 @@ open a socket, or notice a device being unplugged, because the guest is behind
     devices/*, drivers/*, clock/*, notify, debug, statechange
     param/define, param/list, param/set,    the parameter table (docs/PARAMS.md)
     param/text
+    audio/source                  what renders the blocks, told to the clients (below)
 
 Plus the part with no OSC address at all: `clockwork_sink_send(sink, bytes, when)`,
 which is how a guest gets bytes onto a wire with a time attached. That is the
@@ -131,6 +132,34 @@ bundle carrying its time, and the front hands the browser the bytes with the
 moment. The port is opened on demand, as opening a sink onto a port opens it
 natively. Nothing about the guest changes between the two hosts: it said
 when it meant, and the edge did the rest.
+
+## What renders the blocks
+
+A guest answers as its blocks are rendered: a client's command is acted on
+at the start of a block, and its reply goes out from one. So whether anything
+is rendering is something a client needs to know. A wait for a reply means
+nothing while nothing renders, and the person at the machine should be told
+that nothing will sound until they connect a device. A client that has asked
+for the lifecycle (`/clockwork/notify`) is told:
+
+    /clockwork/audio/source <source:s>
+
+`source` is one of:
+
+- `device`: an audio device renders the blocks.
+- `timer`: the engine is headless (`Config::headless`), and a timer renders
+  them at the device's pace.
+- `requests`: blocks are rendered only when something asks for them
+  (`Config::manualAudioPump`): a host in the same process, or a client.
+- `none`: no device could be opened, so nothing renders. The engine keeps
+  looking, and when a device appears it plays on it. What waited meanwhile is
+  then delivered, late by the wait.
+
+It is the last part of the snapshot a client is sent when it registers, after
+the `statechange`, and it is sent again whenever it changes, once the change
+is over. A switch from one device to another passes through no source at all
+on the way, and says nothing: a client is told `none` only when the engine
+has ended up with no device.
 
 ## Device verbs
 

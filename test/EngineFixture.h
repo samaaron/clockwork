@@ -255,28 +255,43 @@ SwapResult switchWhenFree(Fix& fix, Args&&... args) {
 // happen pass their own shorter timeout instead.
 constexpr int kWaitLimitMs = 30000;
 
+// What the engine last told the case renders its blocks
+// (/clockwork/audio/source): "device", "timer", "requests" or "none"; "" when
+// it has told it nothing since the replies were last cleared.
+template <typename Fix>
+std::string lastAudioSource(Fix& fix) {
+    std::string out;
+    for (const auto& r : fix.allReplies())
+        if (r.address == CLOCKWORK_SYS("audio/source")) out = r.parsed().argString(0);
+    return out;
+}
+
+// How many times it has told the case, since the replies were last cleared.
+template <typename Fix>
+int audioSourcesTold(Fix& fix) {
+    int n = 0;
+    for (const auto& r : fix.allReplies())
+        if (r.address == CLOCKWORK_SYS("audio/source")) ++n;
+    return n;
+}
+
 // Booted, and subscribed to the engine's broadcasts as a GUI is: statechange,
-// setup, the device reports. A case that waits for any of those needs this.
+// setup, the device reports, what renders the blocks. A case that waits for
+// any of those needs this.
 //
 // The engine answers /clockwork/notify with notify.reply and THEN a snapshot
-// of its state (snapshotStateTo: reason "snapshot", or an error's own
-// reason). Both are the handshake, not anything the case heard happen, so
-// both are in before the slate is cleared. Clearing on the reply alone lets
-// the snapshot land after the clear, where a case reads its "running" as a
-// state change it never heard happen.
+// of its state (snapshotStateTo): the statechange (reason "snapshot", or an
+// error's own reason) and, last, /clockwork/audio/source. All of it is the
+// handshake, not anything the case heard happen, so all of it is in before
+// the slate is cleared. Clearing on the reply alone lets the snapshot land
+// after the clear, where a case reads its "running" as a state change it
+// never heard happen.
 template <typename Fix>
 void subscribe(Fix& fix) {
     fix.send(osc_test::message(CLOCKWORK_SYS("notify")));
     OscReply ack;
     REQUIRE(fix.waitForReply(CLOCKWORK_SYS("notify.reply"), ack));
-    REQUIRE(fix.pollUntil([&] {
-        for (const auto& r : fix.allReplies()) {
-            if (r.address != CLOCKWORK_SYS("statechange")) continue;
-            const auto p = r.parsed();
-            if (p.argString(1) == "snapshot" || p.argString(0) == "error") return true;
-        }
-        return false;
-    }));
+    REQUIRE(fix.pollUntil([&] { return !lastAudioSource(fix).empty(); }));
     fix.clearReplies();
 }
 

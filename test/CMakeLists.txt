@@ -541,6 +541,7 @@ add_executable(clockwork_engine_tests
     test_driver_switch.cpp
     test_device_selection.cpp
     test_no_audio_device.cpp
+    test_audio_source.cpp
     test_input_fallback.cpp
     test_boot_input_pairing.cpp
     # Every driver dates the Link Audio reads it makes: the device callback,

@@ -174,8 +174,8 @@ any other.
   that anything received it. What reached no one is counted
   (`egress_frames_undelivered`).
 - **Clockwork's own notices are asked for.** The engine's lifecycle
-  (`/clockwork/statechange`, setup, device reports) is written only once the
-  client has sent `/clockwork/notify` (or `/clockwork/devices/report`, which
+  (`/clockwork/statechange`, setup, device reports, what renders the blocks:
+  `/clockwork/audio/source`) is written only once the client has sent `/clockwork/notify` (or `/clockwork/devices/report`, which
   asks for the same); the timeline's, a port's, a
   controller's and outside OSC only once it has subscribed to that kind
   (`clockwork_client_wants`, `lanes.h`). `/clockwork/debug` is a line for the
