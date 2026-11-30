@@ -65,16 +65,23 @@ public:
         return mBytes;
     }
 
-    // Waits until `done(received())` is true, or `limit` passes. The limit is
-    // only a guard against a hang: the wait ends when the bytes arrive.
+    // Waits until `done` is true of the bytes received so far, or `limit`
+    // passes. The limit is only a guard against a hang: the wait ends when the
+    // bytes arrive. `done` is called under the port's lock with the bytes
+    // themselves, not a copy, so it must be quick and must not call into the
+    // port. (Copying them on every poll also made GCC 15 at -O3 report a
+    // -Wfree-nonheap-object false positive on the copy's destructor.)
     template <typename Done>
     bool waitFor(Done done, std::chrono::milliseconds limit = std::chrono::seconds(30)) {
         const auto until = std::chrono::steady_clock::now() + limit;
-        while (!done(received())) {
+        for (;;) {
+            {
+                std::lock_guard<std::mutex> lock(mMutex);
+                if (done(static_cast<const std::vector<uint8_t>&>(mBytes))) return true;
+            }
             if (std::chrono::steady_clock::now() >= until) return false;
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
-        return true;
     }
 
 private:
