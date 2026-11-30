@@ -440,6 +440,12 @@
           {
             "type": "unofficial",
             "diff": {
+              "url": "external/link-linkaudio-late-requester.patch"
+            }
+          },
+          {
+            "type": "unofficial",
+            "diff": {
               "url": "external/link-linkaudio-teardown-race.patch"
             }
           },

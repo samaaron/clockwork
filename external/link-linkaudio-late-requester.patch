@@ -1,0 +1,55 @@
+Send Link Audio to a subscriber whose channel request arrived before its
+announcement, instead of 5 s later.
+
+A subscriber sends a ChannelRequest when it subscribes, then again every 5 s
+(SourceProcessor::sendAudioRequest, kTtl). On the publisher,
+Receivers::receive() calls GetSender::forPeer() for the subscriber once, when
+the request arrives, and stores the result with the request.
+Receivers::operator() skips a stored request whose send handler is empty.
+
+forPeer() finds the subscriber only after the subscriber's Link Audio
+announcement has arrived (Channels::sawAnnouncementOnGateway). Each peer adds
+the other to its receivers when Link discovery reports the other's endpoint
+(UdpMessenger::sawLinkAudioEndpoint), but sends nothing at that point. Each
+peer sends its announcements on its own 250 ms timer. So the subscriber can
+receive the publisher's announcement, list the channel and send its request
+before the publisher has received the subscriber's announcement. The
+publisher then stores the request with an empty send handler and sends no
+audio until the next request, 5 s later.
+
+Measurements:
+- Two Clockwork engines on one machine, subscribing as soon as the channel
+  was listed: 6 runs of 8 took 5 s.
+- Two processes on Link-5.0b3 using only the public LinkAudio API, discovery
+  restricted to loopback: 11 runs of 12 took 5.0 s to the first buffer. With
+  this patch, 12 runs of 12 took 4-138 ms.
+
+The patch makes Receivers::operator() call forPeer() again while a stored
+request's send handler is empty. receive(), operator() and the Channels table
+that forPeer() reads all run on Link's single io thread (MainProcessor's
+process timer and the gateway observers), so no lock is needed. The extra
+cost is one map lookup per buffer while the subscriber is unknown.
+
+GetSender now needs forPeer() on the send path as well. The stub in Link's
+own tst_MainProcessor.cpp has only forChannel(), so Link's test suite needs
+a forPeer() added to it. Clockwork does not build Link's tests.
+
+This code is the same in Link-4.1.1, Link-5.0b3 and master (30 Nov 2026).
+
+diff --git a/include/ableton/link_audio/Receivers.hpp b/include/ableton/link_audio/Receivers.hpp
+--- a/include/ableton/link_audio/Receivers.hpp
++++ b/include/ableton/link_audio/Receivers.hpp
+@@ -151,6 +151,13 @@
+     {
+       for (auto& receiver : mReceivers)
+       {
++        // forPeer() returns nothing when the request arrives before the
++        // requester's announcement. Call it again here instead of waiting
++        // for the requester's next request, 5 s later.
++        if (!receiver.sendHandler)
++        {
++          receiver.sendHandler = mGetSender->forPeer(receiver.request.peerId);
++        }
+         if (auto& sendHandler = receiver.sendHandler)
+         {
+           (*sendHandler)(pData, numBytes);

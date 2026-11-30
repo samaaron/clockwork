@@ -106,6 +106,9 @@ add_executable(clockwork_tests
     # A peer's stream placed on the timeline: the vendored renderer, fed
     # buffers by hand on a session of one. Compiles to nothing without Link Audio.
     test_link_audio_input_renderer.cpp
+    # Link's Receivers with external/link-linkaudio-late-requester.patch,
+    # run on Link's serial test context. Compiles to nothing without Link Audio.
+    test_link_audio_requests.cpp
     test_block_stamp.cpp
     test_time_source.cpp
     test_metrics_history.cpp
@@ -267,6 +270,14 @@ endif()
 # which is the claim neither format's own suite can make about itself.
 if(TARGET clockwork_plugin_vst3 AND TARGET clockwork_plugin_clap)
     target_sources(clockwork_tests PRIVATE test_plugin_parity.cpp)
+endif()
+
+# test_link_audio_requests.cpp uses Link's serial test context. Its headers
+# are on Link's include path; its scheduler, SchedulerTree.cpp, is compiled
+# from Link's source here.
+if(CLOCKWORK_LINK_AUDIO)
+    target_sources(clockwork_tests PRIVATE
+        ${abletonlink_SOURCE_DIR}/src/ableton/test/serial_io/SchedulerTree.cpp)
 endif()
 
 # ─── The timed store, or its absence ─────────────────────────────────────────

@@ -14,6 +14,7 @@ set(PATCHES
     "${LINK_PATCH_DIR}/link-monotonic-commit-timestamp.patch"
     "${LINK_PATCH_DIR}/link-linkaudio-teardown-race.patch"
     "${LINK_PATCH_DIR}/link-string-bounds.patch"
+    "${LINK_PATCH_DIR}/link-linkaudio-late-requester.patch"
 )
 
 find_package(Git REQUIRED)
