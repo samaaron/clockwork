@@ -29,7 +29,6 @@ winrt = [
 ]
 
 [dependencies]
-log = "0.4"
 bitflags = { version = "2", optional = true }
 jack-sys = { version = "0.5", optional = true }
 libc = { version = "0.2.21", optional = true }
@@ -38,6 +37,9 @@ libc = { version = "0.2.21", optional = true }
 # Try to be compatible with a wide range of alsa versions
 alsa = ">=0.9.0, <0.13"
 libc = "0.2.21"
+# Only the ALSA and WinMM backends log. As a dependency on every target, cargo
+# 1.100 reports `log` unused where neither is built (macOS, iOS, the web).
+log = "0.4"
 
 [target.'cfg(target_os = "ios")'.dependencies]
 coremidi = "0.9.0"
@@ -57,6 +59,7 @@ windows = { version = "0.62", features = [
     "Win32_Media_Audio",
 ] }
 parking_lot = { version = "0.12.1" }
+log = "0.4"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 js-sys = "0.3"
@@ -91,3 +94,9 @@ jni-min-helper = "0.3"
 # is already provided by the NDK. (will show a link error below API 29)
 [target.'cfg(target_os = "android")'.build-dependencies]
 cc = "1.0"
+
+# Empty on purpose: rust/Cargo.toml's [workspace.lints] hold clockwork's own
+# crates to its unsafe policy, and this fork keeps upstream's code as it is.
+# With no [lints] table at all, cargo 1.100 warns on every build that the
+# crate doesn't inherit them.
+[lints]

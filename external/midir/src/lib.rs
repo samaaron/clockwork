@@ -42,12 +42,17 @@ impl Ignore {
 /// The timestamp is represented as the elapsed microseconds since
 /// a point in time that is arbitrary, but does not change for the
 /// lifetime of a given MidiInputConnection.
+// The WinRT backend reads each message straight from its event arguments and
+// never builds one of these: without the cfg, rustc warns there that it is
+// never constructed.
+#[cfg(not(all(target_os = "windows", feature = "winrt")))]
 #[derive(Debug, Clone)]
 struct MidiMessage {
     bytes: Vec<u8>,
     timestamp: u64,
 }
 
+#[cfg(not(all(target_os = "windows", feature = "winrt")))]
 impl MidiMessage {
     fn new() -> MidiMessage {
         MidiMessage {
