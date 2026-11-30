@@ -161,6 +161,15 @@ is over. A switch from one device to another passes through no source at all
 on the way, and says nothing: a client is told `none` only when the engine
 has ended up with no device.
 
+On the web the page's `AudioContext` is the device, and the client says the
+same words (`getAudioSource()`, and the `audio:source` event with `{ source,
+previous }`): `device` while the context runs, `none` while it is suspended or
+interrupted (the browser has yet to let it start, or a call or another app has
+the audio) and before there is one or after it is let go, and `requests` for an
+`OfflineAudioContext`, which renders only when asked. What puts it right
+differs (a press on the page, a device connected), but a host shows that
+nothing renders from the same word on every target.
+
 ## Device verbs
 
 `devices/*`, `drivers/*` and `inputs/enable` exist where clockwork owns the

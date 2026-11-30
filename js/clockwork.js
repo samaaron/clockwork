@@ -222,6 +222,8 @@ export class Clockwork {
   #lifeEpoch = 0;
   // What the engine is doing, in native's words (getEngineState), and 'statechange' says every change of it
   #engineState = 'stopped';
+  // What renders the blocks, in native's words (getAudioSource), and 'audio:source' says every change of it
+  #audioSource = 'none';
   // The page's events the engine is listening to, while it is up
   #pageHandlers = null;
 
@@ -440,9 +442,27 @@ export class Clockwork {
   //   'stopped'     not started, or shut down
   //   'error'       the last init() or reload() failed; init() or reset() tries again
   // Every change is emitted as 'statechange' { state, previous, reason } (and { error } on 'error'), as native sends
-  // /clockwork/statechange <state> <reason>. Whether the audio itself is running is the context's, not the engine's
-  // — native has no such state — and is said by the audiocontext:* events.
+  // /clockwork/statechange <state> <reason>. Whether the audio itself is running is not the engine's state but what
+  // renders its blocks (getAudioSource).
   getEngineState() { return this.#engineState; }
+
+  // What renders the engine's blocks, in native's words (/clockwork/audio/source, docs/SURFACE.md). The page's
+  // context is its device: 'device' while it runs, 'none' while it is suspended or interrupted, or before there is one
+  // and after it is let go (nothing renders: the browser has yet to let it start, or a call or another app has the
+  // audio), and 'requests' for an OfflineAudioContext, which renders only when asked. Every change is emitted as
+  // 'audio:source' { source, previous }, as native sends /clockwork/audio/source <source>, so a host says the same thing
+  // from the same words on every target.
+  getAudioSource() { return this.#audioSource; }
+
+  #setAudioSource(ctx) {
+    const source = !ctx ? 'none'
+      : typeof OfflineAudioContext !== 'undefined' && ctx instanceof OfflineAudioContext ? 'requests'
+      : ctx.state === 'running' ? 'device' : 'none';
+    const previous = this.#audioSource;
+    if (source === previous) return;
+    this.#audioSource = source;
+    this.#eventEmitter.emit('audio:source', { source, previous });
+  }
 
   #setEngineState(state, reason, detail = {}) {
     const previous = this.#engineState;
@@ -2127,8 +2147,10 @@ export class Clockwork {
     this.#contextStarting = ctx.state !== 'running' ? ctx.resume().catch(() => {}) : null;
 
     this.#previousAudioContextState = ctx.state;
+    this.#setAudioSource(ctx);
     this.#onContextState = () => {
       const state = ctx.state;
+      this.#setAudioSource(ctx);
       const previousState = this.#previousAudioContextState;
       this.#previousAudioContextState = state;
 
@@ -2204,6 +2226,7 @@ export class Clockwork {
     this.#audioContext = null;
     if (this.#onContextState) ctx.removeEventListener('statechange', this.#onContextState);
     this.#onContextState = null;
+    this.#setAudioSource(null);
     if (this.#ownsAudioContext && ctx.state !== 'closed') {
       try { await ctx.close(); } catch (e) { /* already closing */ }
     }
