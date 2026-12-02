@@ -4,7 +4,8 @@
 //!
 //! Port names come from the OS (or the browser) with spaces and characters that
 //! are unsafe inside an OSC address. We normalise them to a stable, OSC-safe,
-//! lowercase token matching sp_midi's `safeOscString`, then suffix
+//! lowercase token: sp_midi's `safeOscString`, and then tidied (no underscore
+//! at either end, no two together), then suffix
 //! duplicates (`_2`, `_3`, …) so every device has a unique handle. The handle is
 //! the identifier clients use in `/clockwork/midi/*` / `/clockwork/gamepad/*` messages, so it must
 //! be stable and reproducible across enumerations.
@@ -17,12 +18,30 @@ use alloc::{borrow::ToOwned, boxed::Box, format, string::{String, ToString}, vec
 /// the OSC string a handle is sent as.
 const UNSAFE: &[char] = &[' ', '#', '*', ',', '/', '?', '[', ']', '{', '}', ':', '\0'];
 
-/// Normalise one raw port name: replace unsafe chars with `_`, lowercase.
+/// Normalise one raw port name: lowercase, with each unsafe character an
+/// underscore, and tidy, since a handle is what a person types into their code:
+/// no underscore at either end and no two together, whether an unsafe
+/// character made them or they were the device's own. A name with nothing else
+/// in it is `unnamed`. A tidy name comes back as it went in.
 pub fn safe_osc_name(raw: &str) -> String {
-    raw.chars()
-        .map(|c| if UNSAFE.contains(&c) { '_' } else { c })
-        .flat_map(|c| c.to_lowercase())
-        .collect()
+    let mut name = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        if c == '_' || UNSAFE.contains(&c) {
+            // one between words, and none before the first
+            if !name.is_empty() && !name.ends_with('_') {
+                name.push('_');
+            }
+        } else {
+            name.extend(c.to_lowercase());
+        }
+    }
+    if name.ends_with('_') {
+        name.pop();
+    }
+    if name.is_empty() {
+        name.push_str("unnamed");
+    }
+    name
 }
 
 /// A raw OS port name paired with its normalised, de-duplicated handle.
@@ -78,8 +97,28 @@ mod tests {
     #[test]
     fn normalises_unsafe_chars() {
         assert_eq!(safe_osc_name("USB Keyboard 1"), "usb_keyboard_1");
-        assert_eq!(safe_osc_name("Arturia: BeatStep/Pro"), "arturia__beatstep_pro");
         assert_eq!(safe_osc_name("MIDI*Port#3"), "midi_port_3");
+    }
+
+    // A handle is what a person types into their code ("/midi:<port>:1/note_on",
+    // "/gamepad:<pad>/button/south"), so it reads as words joined by single
+    // underscores, whatever the system put around and between them.
+    #[test]
+    fn a_name_is_tidy_no_underscore_at_either_end_and_no_two_together() {
+        assert_eq!(safe_osc_name("Arturia: BeatStep/Pro"), "arturia_beatstep_pro");
+        assert_eq!(safe_osc_name("Xbox Bluetooth Gamepad "), "xbox_bluetooth_gamepad");
+        assert_eq!(safe_osc_name("  Pad  One  "), "pad_one");
+        // the device's own underscores are tidied as the ones made here are
+        assert_eq!(safe_osc_name("My__Own_Name_"), "my_own_name");
+        assert_eq!(safe_osc_name("a_b"), "a_b");
+        // a name with nothing in it but what is unsafe still gets one a person can type
+        assert_eq!(safe_osc_name(""), "unnamed");
+        assert_eq!(safe_osc_name(" :/ "), "unnamed");
+        assert_eq!(safe_osc_name("___"), "unnamed");
+        // a tidy name is left as it is, so a handle given back in is the same handle
+        for name in ["usb_keyboard_1", "arturia_beatstep_pro", "xbox_bluetooth_gamepad", "unnamed", "pad_2"] {
+            assert_eq!(safe_osc_name(name), name);
+        }
     }
 
     // A handle goes out as an OSC string, which ends at its first NUL: a name
