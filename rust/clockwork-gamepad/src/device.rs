@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-Clockwork-Commercial
 // Copyright (c) 2025 Sam Aaron
-//! gilrs-backed device IO: hotplug-tracked pad registry, event translation
-//! into the shared [`crate::state`] diffing, and best-effort rumble.
+//! gilrs-backed device IO: its events told to the shared [`crate::pads`], and
+//! best-effort rumble.
 //!
 //! Pads are addressed by their normalised handle (see
 //! `clockwork_osc::normalize`), assigned at connect time and stable for the
@@ -9,60 +9,54 @@
 //! renames a live one). All of this runs on the FFI shell's poll thread —
 //! gilrs itself never touches the audio thread.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gilrs::ff::{BaseEffect, BaseEffectType, Effect, EffectBuilder, Replay, Ticks};
 use gilrs::{Axis, Button, EventType, GamepadId, Gilrs};
 
-use crate::io::{assign_handle, Out, Registry};
+use crate::io::Out;
+use crate::pads::Pads;
 use clockwork_osc::timetag_of;
-use crate::state::{PadEvent, PadState};
-
-struct Pad {
-    handle: String,
-    state: PadState,
-}
 
 struct RumbleSlot {
-    handle: String,
+    id: GamepadId,
     effect: Effect,
     deadline: Option<Instant>,
 }
 
-/// Owns the gilrs context, the connected-pad map and any live rumble effects.
+/// Owns the gilrs context, the pads by gilrs's ids, and any live rumble effects.
 pub struct GamepadIo {
     gilrs: Gilrs,
-    registry: Arc<Mutex<Registry>>,
-    pads: HashMap<GamepadId, Pad>,
+    pads: Pads<GamepadId>,
     rumble: Vec<RumbleSlot>,
+    /// The pads already there when this started, told on the first poll.
+    arrived: Vec<Out>,
 }
 
 impl GamepadIo {
     /// The error is boxed: `gilrs::Error` is a large enum, and the one
     /// caller only checks for it.
-    pub fn new(registry: Arc<Mutex<Registry>>) -> Result<Self, Box<gilrs::Error>> {
+    pub fn new() -> Result<Self, Box<gilrs::Error>> {
         let gilrs = Gilrs::new()?;
-        let mut io = GamepadIo { gilrs, registry, pads: HashMap::new(), rumble: Vec::new() };
+        let mut io = GamepadIo { gilrs, pads: Pads::new(), rumble: Vec::new(), arrived: Vec::new() };
         // Seed pads that were already connected at startup (gilrs also queues
-        // Connected events for these on some platforms; connect_pad is
-        // idempotent so both paths are safe).
+        // Connected events for these on some platforms; connecting a pad
+        // already here does nothing, so both paths are safe).
         let ids: Vec<GamepadId> = io.gilrs.gamepads().map(|(id, _)| id).collect();
+        let mut arrived = Vec::new();
         for id in ids {
-            io.connect_pad(id);
+            io.connect_pad(id, &mut arrived);
         }
+        io.arrived = arrived;
         Ok(io)
     }
 
-    /// Drain pending gilrs events into translated [`Out`]s, blocking up to
-    /// `timeout` for the first one so the poll thread idles in the OS instead
-    /// of spinning. Events from pads muted via `/clockwork/gamepad/enable … 0` still
-    /// update the diff state (so re-enabling doesn't replay a stale edge) but
-    /// are not emitted.
+    /// Drain pending gilrs events into [`Out`]s, blocking up to `timeout` for
+    /// the first one so the poll thread idles in the OS instead of spinning.
+    /// The pads there at the start are told first, without waiting.
     pub fn poll(&mut self, timeout: Duration) -> Vec<Out> {
-        let mut out = Vec::new();
-        let mut next = self.gilrs.next_event_blocking(Some(timeout));
+        let mut out = std::mem::take(&mut self.arrived);
+        let mut next = if out.is_empty() { self.gilrs.next_event_blocking(Some(timeout)) } else { self.gilrs.next_event() };
         while let Some(ev) = next {
             self.translate(ev.id, ev.event, timetag_of(ev.time), &mut out);
             next = self.gilrs.next_event();
@@ -73,44 +67,33 @@ impl GamepadIo {
     fn translate(&mut self, id: GamepadId, ev: EventType, when: u64, out: &mut Vec<Out>) {
         match ev {
             EventType::Connected => {
-                if self.connect_pad(id) {
-                    out.push(Out::DevicesChanged);
-                }
+                self.connect_pad(id, out);
             }
             EventType::Disconnected => {
-                if let Some(pad) = self.pads.remove(&id) {
-                    self.rumble.retain(|s| s.handle != pad.handle);
-                    self.registry.lock().unwrap().disconnect(&pad.handle);
-                    out.push(Out::DevicesChanged);
+                if self.pads.disconnect(&id, when, out).is_some() {
+                    self.rumble.retain(|s| s.id != id);
                 }
             }
-            // Edge events carry no value: presses land at the held analog
-            // value (1.0 for a digital button that never saw a value event),
-            // releases at the swept-down value (0.0 from full).
+            // Edge events carry no value: the shared state lands them at the
+            // value the button holds (PadState::set_button_held).
             EventType::ButtonPressed(b, _) => {
                 if let Some(idx) = button_index(b) {
-                    self.state_event(id, when, out, |s| {
-                        let v = s.button_value(idx);
-                        s.set_button(idx, true, if v > 0.0 { v } else { 1.0 })
-                    });
+                    self.pads.read(&id, || when, out, |_, r| r.button_held(idx, true));
                 }
             }
             EventType::ButtonReleased(b, _) => {
                 if let Some(idx) = button_index(b) {
-                    self.state_event(id, when, out, |s| {
-                        let v = s.button_value(idx);
-                        s.set_button(idx, false, if v < 1.0 { v } else { 0.0 })
-                    });
+                    self.pads.read(&id, || when, out, |_, r| r.button_held(idx, false));
                 }
             }
             EventType::ButtonChanged(b, value, _) => {
                 if let Some(idx) = button_index(b) {
-                    self.state_event(id, when, out, |s| s.set_button_value(idx, value));
+                    self.pads.read(&id, || when, out, |_, r| r.button_value(idx, value));
                 }
             }
             EventType::AxisChanged(a, value, _) => {
                 if let Some(idx) = axis_index(a) {
-                    self.state_event(id, when, out, |s| s.set_axis(idx, value));
+                    self.pads.read(&id, || when, out, |_, r| r.axis(idx, value));
                 }
             }
             // Repeats are filter-generated (we install none); Dropped is
@@ -123,48 +106,20 @@ impl GamepadIo {
         }
     }
 
-    /// Run one PadState update for `id` and emit the resulting event if the
-    /// pad is connected, changed, and not muted.
-    fn state_event(
-        &mut self,
-        id: GamepadId,
-        when: u64,
-        out: &mut Vec<Out>,
-        f: impl FnOnce(&mut PadState) -> Option<PadEvent>,
-    ) {
-        let Some(pad) = self.pads.get_mut(&id) else { return };
-        let Some(ev) = f(&mut pad.state) else { return };
-        if !self.registry.lock().unwrap().enabled(&pad.handle) {
-            return; // muted: state updated, event suppressed
-        }
-        out.push(Out::from_pad_event(&pad.handle, ev, when));
-    }
-
-    /// Register a newly-connected pad: assign a stable deduped handle and add
-    /// a registry row. Returns false if the pad was already known.
-    fn connect_pad(&mut self, id: GamepadId) -> bool {
-        if self.pads.contains_key(&id) {
-            return false;
-        }
+    /// A newly-connected pad, under the name gilrs has for it. False if the
+    /// pad was already known, or has gone again.
+    fn connect_pad(&mut self, id: GamepadId, out: &mut Vec<Out>) -> bool {
         let Some(gamepad) = self.gilrs.connected_gamepad(id) else { return false };
-        let handle =
-            assign_handle(gamepad.name(), |h| self.pads.values().any(|p| p.handle == h));
-        self.registry.lock().unwrap().connect(&handle);
-        self.pads.insert(id, Pad { handle, state: PadState::new() });
-        true
+        let name = gamepad.name().to_string();
+        self.pads.connect(id, &name, (), out)
     }
 
     /// Start (or retrigger) rumble. Best-effort: pads without force feedback
     /// are skipped. `duration_ms <= 0` plays until `rumble_stop`.
     pub fn rumble(&mut self, pad: &str, strong: f32, weak: f32, duration_ms: i32) {
-        let targets: Vec<(GamepadId, String)> = self
-            .pads
-            .iter()
-            .filter(|(_, p)| pad == "*" || p.handle == pad)
-            .map(|(id, p)| (*id, p.handle.clone()))
-            .collect();
-        for (id, handle) in targets {
-            self.rumble.retain(|s| s.handle != handle); // drop = stop previous
+        let targets: Vec<GamepadId> = self.pads.named(pad).copied().collect();
+        for id in targets {
+            self.rumble.retain(|s| s.id != id); // drop = stop previous
             if !self.gilrs.connected_gamepad(id).map(|g| g.is_ff_supported()).unwrap_or(false) {
                 continue;
             }
@@ -189,15 +144,16 @@ impl GamepadIo {
                 if effect.play().is_ok() {
                     let deadline = (duration_ms > 0)
                         .then(|| Instant::now() + Duration::from_millis(duration_ms as u64));
-                    self.rumble.push(RumbleSlot { handle, effect, deadline });
+                    self.rumble.push(RumbleSlot { id, effect, deadline });
                 }
             }
         }
     }
 
     pub fn rumble_stop(&mut self, pad: &str) {
+        let ids: Vec<GamepadId> = self.pads.named(pad).copied().collect();
         self.rumble.retain(|s| {
-            let stop = pad == "*" || s.handle == pad;
+            let stop = ids.contains(&s.id);
             if stop {
                 let _ = s.effect.stop();
             }

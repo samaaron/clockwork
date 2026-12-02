@@ -215,6 +215,47 @@ maybe("MIDI: the engine's clock-out verbs are refused as not on the web", async 
   f.dispose();
 });
 
+maybe("gamepad: a verb is taken, answered and refused as a native engine does it", async () => {
+  const { f, delivered, ingested } = await front({ gamepad: true });
+const errors = () => delivered.filter((m) => m[0] === clockworkSys("error"));
+const pushes = () => ingested.filter((m) => m[0] === clockworkSys("gamepad/devices"));
+f.gamepad.poll();                      // the pad is found, and its arrival told
+const arrived = pushes().length;
+
+// A mute that names no pad is malformed. It mutes nothing: no devices are
+// told, and the pad is still heard.
+f.take(forwarded(encode(clockworkSys("gamepad/enable"), [])));
+assert.deepEqual(errors(), [[clockworkSys("error"), clockworkSys("gamepad/enable"), "malformed", kGeneration]]);
+assert.equal(pushes().length, arrived);
+assert.deepEqual(f.gamepad.deviceRows().map((row) => row[1]), [true]);
+  // What is no verb is refused as unknown, and a rumble with nothing in it as malformed.
+  f.take(forwarded(encode(clockworkSys("gamepad/bogus"), [])));
+  f.take(forwarded(encode(clockworkSys("gamepad/out/rumble"), [])));
+  assert.deepEqual(errors().slice(1), [
+    [clockworkSys("error"), clockworkSys("gamepad/bogus"), "unknown clockwork verb", kGeneration],
+    [clockworkSys("error"), clockworkSys("gamepad/out/rumble"), "malformed", kGeneration]]);
+
+  // devices/get is devices/list by another name.
+  const n = delivered.length;
+  f.take(forwarded(encode(clockworkSys("gamepad/devices/get"), [])));
+  assert.equal(delivered[n][0], clockworkSys("gamepad/devices.reply"));
+
+  // Asking to be told is answered with the devices every time, and
+  // acknowledged only when it carried something to acknowledge with.
+  f.take(forwarded(encode(clockworkSys("gamepad/notify/subscribe"), [7])));
+  f.take(forwarded(encode(clockworkSys("gamepad/notify/subscribe"), [])));
+  assert.deepEqual(delivered.slice(n + 1).map((m) => m[0]), [
+    clockworkSys("gamepad/devices.reply"), clockworkSys("gamepad/notify/subscribe.reply"),
+    clockworkSys("gamepad/devices.reply")]);
+  assert.equal(f.take(forwarded(encode(clockworkSys("gamepad/notify/unsubscribe"), []))), true);
+  assert.equal(delivered.length, n + 4);
+
+  // A refresh is a request for the list: the devices go into the engine.
+  f.take(forwarded(encode(clockworkSys("gamepad/refresh"), [])));
+  assert.equal(pushes().length, arrived + 1);
+  f.dispose();
+});
+
 maybe("gamepad: devices are listed, a press is heard once subscribed, rumble reaches the pad", async () => {
   const { f, delivered, ingested, pad } = await front({ gamepad: true });
   f.take(forwarded(encode(clockworkSys("gamepad/devices/list"), [])));
@@ -232,7 +273,8 @@ maybe("gamepad: devices are listed, a press is heard once subscribed, rumble rea
   const press = ingested.find((m) => m[0] === clockworkSys("gamepad/in/button"));
   assert.ok(press, "the press was not sent into the engine");
   assert.equal(press[1], handle);
-  assert.equal(press.length, 6);
+  assert.equal(press.length, 7);   // pad, button, pressed, value, edge, when
+  assert.equal(press[5], 1, "the press says it is a press");
   assert.equal(f.take(encode(clockworkSys("gamepad/in/button"), [handle, "a", 1, 1.0])), false);
 
   f.take(forwarded(encode(clockworkSys("gamepad/out/rumble"), [handle, 1, 0.5, 100])));

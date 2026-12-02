@@ -28,7 +28,6 @@
 
 use clockwork_fence::no_unwind;
 use std::ptr::NonNull;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use block2::RcBlock;
@@ -38,8 +37,8 @@ use objc2_game_controller::{
     GCExtendedGamepad,
 };
 
-use crate::io::{assign_handle, Out, Registry};
-use crate::state::PadState;
+use crate::io::Out;
+use crate::pads::Pads;
 
 // Minimal libdispatch surface for hopping one call onto the main queue (no
 // dispatch crate dependency for a single call site).
@@ -65,10 +64,11 @@ extern "C" fn enable_background_events(_ctx: *mut std::ffi::c_void) {
 /// every Nth tick (N × the ~4ms poll pace).
 const SYNC_EVERY: u32 = 25;
 
-struct Pad {
-    ctrl: Retained<GCController>,
-    handle: String,
-    state: PadState,
+/// What is kept with a pad: the controller, and its element handles.
+struct Elements {
+    /// Held so the controller's address, which the pad is keyed by, stays its
+    /// own for as long as the pad is here.
+    _ctrl: Retained<GCController>,
     // Element handles cached at connect (they are immutable for the life of
     // the connection), keyed by canonical state-table index — the per-tick
     // work is then just the isPressed()/value() reads, not re-resolving ~20
@@ -77,23 +77,17 @@ struct Pad {
     axes: Vec<(usize, Retained<GCControllerAxisInput>)>,
 }
 
-impl Pad {
-    fn ptr(&self) -> usize {
-        Retained::as_ptr(&self.ctrl) as usize
-    }
-}
-
 /// Owns the polled controller set. Same interface as the gilrs `GamepadIo`.
 pub struct GamepadIo {
-    registry: Arc<Mutex<Registry>>,
-    pads: Vec<Pad>,
+    /// Each pad by its controller's address.
+    pads: Pads<usize, Elements>,
     tick: u32,
 }
 
 impl GamepadIo {
     /// `Result` so the poll loop is the same code for both backends; this
     /// one has nothing that can fail.
-    pub fn new(registry: Arc<Mutex<Registry>>) -> Result<Self, std::convert::Infallible> {
+    pub fn new() -> Result<Self, std::convert::Infallible> {
         // The engine process is never the focused app, so without
         // setShouldMonitorBackgroundEvents the framework reports controllers
         // but withholds their input. The call must run on the main queue: on
@@ -109,13 +103,11 @@ impl GamepadIo {
         unsafe {
             dispatch_async_f(&_dispatch_main_q, std::ptr::null_mut(), enable_background_events);
         }
-        Ok(GamepadIo { registry, pads: Vec::new(), tick: 0 })
+        Ok(GamepadIo { pads: Pads::new(), tick: 0 })
     }
 
     /// Pace at `timeout`, then re-read every pad's cached elements through
-    /// the shared state diffing (with a periodic hotplug reconciliation).
-    /// Muted pads still update their diff state (so re-enabling doesn't
-    /// replay a stale edge) but emit nothing.
+    /// the shared pads (with a periodic hotplug reconciliation).
     pub fn poll(&mut self, timeout: Duration) -> Vec<Out> {
         std::thread::sleep(timeout);
         // `GCController::controllers()` (called from `sync_controllers`) returns
@@ -128,15 +120,23 @@ impl GamepadIo {
                 self.sync_controllers(&mut out);
             }
             self.tick = self.tick.wrapping_add(1);
-            for i in 0..self.pads.len() {
-                self.read_pad(i, &mut out);
-            }
+            // GameController keeps the elements' current values rather than
+            // handing over events, so the moment one was seen is when it is read.
+            self.pads.read_each(clockwork_osc::now_timetag, &mut out, |elements, readings| {
+                for (i, b) in &elements.buttons {
+                    // SAFETY: retained element handles, read on the poll thread only.
+                    readings.button(*i, unsafe { b.isPressed() }, unsafe { b.value() });
+                }
+                for (i, a) in &elements.axes {
+                    // SAFETY: as above.
+                    readings.axis(*i, unsafe { a.value() });
+                }
+            });
             out
         })
     }
 
-    /// Reconcile our pad list against `GCController.controllers()`. The
-    /// registry is only locked when something actually changed.
+    /// Reconcile the pads against `GCController.controllers()`.
     fn sync_controllers(&mut self, out: &mut Vec<Out>) {
         // SAFETY: a class method with no preconditions; the autorelease pool
         // around `poll` drains what it returns.
@@ -144,67 +144,26 @@ impl GamepadIo {
             unsafe { GCController::controllers() }.to_vec();
         let live: Vec<usize> = current.iter().map(|c| Retained::as_ptr(c) as usize).collect();
 
-        let removed: Vec<String> = self
-            .pads
-            .iter()
-            .filter(|p| !live.contains(&p.ptr()))
-            .map(|p| p.handle.clone())
-            .collect();
-        let added: Vec<Retained<GCController>> = current
-            .into_iter()
-            .filter(|c| {
-                let ptr = Retained::as_ptr(c) as usize;
-                !self.pads.iter().any(|p| p.ptr() == ptr)
-            })
-            .collect();
-        if removed.is_empty() && added.is_empty() {
-            return;
+        // Those that left first, so a re-plugged duplicate can reclaim its name.
+        let gone: Vec<usize> = self.pads.keys().copied().filter(|key| !live.contains(key)).collect();
+        if !gone.is_empty() {
+            let when = clockwork_osc::now_timetag();
+            for key in gone {
+                self.pads.disconnect(&key, when, out);
+            }
         }
 
-        // Disconnects first, so a re-plugged duplicate can reclaim its name.
-        let mut registry = self.registry.lock().unwrap();
-        self.pads.retain(|p| !removed.contains(&p.handle));
-        for handle in &removed {
-            registry.disconnect(handle);
-        }
-
-        for ctrl in added {
+        for ctrl in current {
+            let key = Retained::as_ptr(&ctrl) as usize;
+            if self.pads.contains(&key) {
+                continue;
+            }
             // SAFETY: `ctrl` is a retained controller.
             let raw = unsafe { ctrl.vendorName() }
                 .map(|n| n.to_string())
                 .unwrap_or_else(|| "controller".to_string());
-            let handle = assign_handle(&raw, |h| self.pads.iter().any(|p| p.handle == h));
             let (buttons, axes) = cache_elements(&ctrl);
-            registry.connect(&handle);
-            self.pads.push(Pad { ctrl, handle, state: PadState::new(), buttons, axes });
-        }
-        drop(registry);
-
-        out.push(Out::DevicesChanged);
-    }
-
-    /// Read one pad's cached elements into its diff state, emitting changes.
-    fn read_pad(&mut self, idx: usize, out: &mut Vec<Out>) {
-        let Pad { handle, state, buttons, axes, .. } = &mut self.pads[idx];
-
-        let mut events = Vec::new();
-        for (i, b) in buttons.iter() {
-            // SAFETY: retained element handles, read on the poll thread only.
-            events.extend(state.set_button(*i, unsafe { b.isPressed() }, unsafe { b.value() }));
-        }
-        for (i, a) in axes.iter() {
-            // SAFETY: as above.
-            events.extend(state.set_axis(*i, unsafe { a.value() }));
-        }
-
-        if events.is_empty() || !self.registry.lock().unwrap().enabled(handle) {
-            return; // muted: state updated, events suppressed
-        }
-        // GameController keeps the elements' current values rather than
-        // handing over events, so the moment one was seen is when it is read.
-        let when = clockwork_osc::now_timetag();
-        for ev in events {
-            out.push(Out::from_pad_event(handle, ev, when));
+            self.pads.connect(key, &raw, Elements { _ctrl: ctrl, buttons, axes }, out);
         }
     }
 

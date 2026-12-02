@@ -11,6 +11,8 @@
 use clockwork_osc::{clockwork_sys, Refusal, Timetag};
 use clockwork_osc::wire::{self, Args, Message, Unwritable, Writer};
 
+use crate::state::Edge;
+
 /// A decoded client/VM request.
 #[derive(Clone, Debug, PartialEq)]
 pub enum OutCommand {
@@ -82,30 +84,32 @@ fn at(w: &mut Writer<'_>, when: u64) -> Result<(), Unwritable> {
     Ok(())
 }
 
-/// `/clockwork/gamepad/in/button <pad:s> <button:s> <pressed:i> <value:f> [when:t]` —
-/// value is 0..=1 (analog triggers sweep; digital buttons jump 0/1); `when` is
-/// the moment it was seen, an OSC timetag (see clockwork-midi's `encode_in_at`).
-pub fn write_button<'b>(buf: &'b mut [u8], pad: &str, button: &str, pressed: bool, value: f32, when: u64) -> Result<&'b [u8], Unwritable> {
+/// `/clockwork/gamepad/in/button <pad:s> <button:s> <pressed:i> <value:f> <edge:i> [when:t]` —
+/// value is 0..=1 (analog triggers sweep; digital buttons jump 0/1); edge is 1
+/// for the press, -1 for the release and 0 for a change of value with the
+/// button held or let go as it was ([`Edge`]); `when` is the moment it was
+/// seen, an OSC timetag (see clockwork-midi's `encode_in_at`).
+pub fn write_button<'b>(buf: &'b mut [u8], pad: &str, button: &str, pressed: bool, value: f32, edge: Edge, when: u64) -> Result<&'b [u8], Unwritable> {
     wire::message(buf, BUTTON, |w| {
-        w.str(pad)?.str(button)?.int(pressed as i32)?.float(value)?;
+        w.str(pad)?.str(button)?.int(pressed as i32)?.float(value)?.int(edge.wire())?;
         at(w, when)
     })
 }
 const BUTTON: &str = clockwork_sys!("gamepad/in/button");
 
 /// [`write_button`] with no moment on it.
-pub fn encode_button(pad: &str, button: &str, pressed: bool, value: f32) -> Result<Vec<u8>, Unwritable> {
-    encode_button_at(pad, button, pressed, value, 0)
+pub fn encode_button(pad: &str, button: &str, pressed: bool, value: f32, edge: Edge) -> Result<Vec<u8>, Unwritable> {
+    encode_button_at(pad, button, pressed, value, edge, 0)
 }
 
 /// [`write_button`], as a `Vec`.
-pub fn encode_button_at(pad: &str, button: &str, pressed: bool, value: f32, when: u64) -> Result<Vec<u8>, Unwritable> {
-    wire::to_vec(button_room(pad, button), |buf| write_button(buf, pad, button, pressed, value, when))
+pub fn encode_button_at(pad: &str, button: &str, pressed: bool, value: f32, edge: Edge, when: u64) -> Result<Vec<u8>, Unwritable> {
+    wire::to_vec(button_room(pad, button), |buf| write_button(buf, pad, button, pressed, value, edge, when))
 }
 
 /// The room [`write_button`] takes at most, whatever the moment on it.
 pub fn button_room(pad: &str, button: &str) -> usize {
-    wire::room(BUTTON, 5, wire::text_room(pad) + wire::text_room(button) + 4 + 4 + 8)
+    wire::room(BUTTON, 6, wire::text_room(pad) + wire::text_room(button) + 4 + 4 + 4 + 8)
 }
 
 /// `/clockwork/gamepad/in/axis <pad:s> <axis:s> <value:f> [when:t]` — value is
@@ -176,8 +180,8 @@ mod tests {
 
     #[test]
     fn an_event_carries_the_moment_it_was_seen_as_a_trailing_timetag() {
-        let plain = encode_button("pad", "a", true, 1.0).unwrap();
-        let at = encode_button_at("pad", "a", true, 1.0, 77).unwrap();
+        let plain = encode_button("pad", "a", true, 1.0, Edge::Press).unwrap();
+        let at = encode_button_at("pad", "a", true, 1.0, Edge::Press, 77).unwrap();
         let (plain, at) = (args(&plain), args(&at));
         assert_eq!(at.len(), plain.len() + 1);
         assert_eq!(&at[..plain.len()], &plain[..]);
@@ -250,9 +254,14 @@ mod tests {
 
     #[test]
     fn encodes_inbound_events() {
-        let b = encode_button("pad", "south", true, 1.0).unwrap();
+        let b = encode_button("pad", "south", true, 1.0, Edge::Press).unwrap();
         assert_eq!(Message::parse(&b).unwrap().address(), clockwork_sys!("gamepad/in/button"));
-        assert_eq!(args(&b), [Arg::Str("pad"), Arg::Str("south"), Arg::Int(1), Arg::Float(1.0)]);
+        assert_eq!(args(&b), [Arg::Str("pad"), Arg::Str("south"), Arg::Int(1), Arg::Float(1.0), Arg::Int(1)]);
+        // the edge is said after the value: -1 the release, 0 a change of value alone
+        let up = encode_button("pad", "south", false, 0.0, Edge::Release).unwrap();
+        assert_eq!(args(&up), [Arg::Str("pad"), Arg::Str("south"), Arg::Int(0), Arg::Float(0.0), Arg::Int(-1)]);
+        let sweep = encode_button("pad", "left_trigger", true, 0.5, Edge::Change).unwrap();
+        assert_eq!(args(&sweep), [Arg::Str("pad"), Arg::Str("left_trigger"), Arg::Int(1), Arg::Float(0.5), Arg::Int(0)]);
 
         let a = encode_axis("pad", "left_x", -0.5).unwrap();
         assert_eq!(Message::parse(&a).unwrap().address(), clockwork_sys!("gamepad/in/axis"));
@@ -276,13 +285,13 @@ mod tests {
     fn every_message_is_made_in_exactly_the_room_it_takes() {
         for name in ["", "a", "pad", "an_xbox_controller_2"] {
             for when in [0, 77] {
-                let button = encode_button_at(name, "south", true, 1.0, when).unwrap();
-                assert!(write_button(&mut vec![0; button.len() - 1], name, "south", true, 1.0, when).is_err());
+                let button = encode_button_at(name, "south", true, 1.0, Edge::Press, when).unwrap();
+                assert!(write_button(&mut vec![0; button.len() - 1], name, "south", true, 1.0, Edge::Press, when).is_err());
                 let axis = encode_axis_at(name, "left_x", 0.5, when).unwrap();
                 assert!(write_axis(&mut vec![0; axis.len() - 1], name, "left_x", 0.5, when).is_err());
                 // An event with no moment is made in room for one: eight bytes go unused.
                 let spare = if when == 0 { 8 } else { 0 };
-                assert_eq!(wire::room(BUTTON, 5, wire::text_room(name) + wire::text_room("south") + 16), button.len() + spare);
+                assert_eq!(wire::room(BUTTON, 6, wire::text_room(name) + wire::text_room("south") + 20), button.len() + spare);
                 assert_eq!(wire::room(AXIS, 4, wire::text_room(name) + wire::text_room("left_x") + 12), axis.len() + spare);
             }
             let rows: Vec<(String, bool)> = (0..5).map(|i| (format!("{name}{i}"), i % 2 == 0)).collect();
@@ -295,7 +304,7 @@ mod tests {
 
     #[test]
     fn a_name_that_cannot_be_written_is_refused() {
-        assert_eq!(encode_button("p\0ad", "a", true, 1.0), Err(Unwritable::Nul));
+        assert_eq!(encode_button("p\0ad", "a", true, 1.0, Edge::Press), Err(Unwritable::Nul));
         assert_eq!(encode_devices(&[("p\0ad".into(), true)]), Err(Unwritable::Nul));
     }
 }

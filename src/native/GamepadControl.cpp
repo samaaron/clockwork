@@ -45,26 +45,27 @@ bool GamepadControl::handleGamepadCommand(const DrainCallCtx& meta, const uint8_
     // Hold the token for synchronous emitCb REPLYs during this call (see header).
     mReplyToken = token;
 
-    // The client's switch for the kind (lanes.h), turned here: these verbs
-    // reach the control thread by the control ring. The address is the
-    // leading, NUL-terminated OSC string.
+    // The client's switch for the kind (lanes.h), turned here for a verb that
+    // reached the control pass by the control ring a client writes; one the
+    // audio thread handed over had it turned there (clockwork_wants_route), and
+    // this changes nothing. The address is the leading, NUL-terminated OSC
+    // string.
     const char* addr = reinterpret_cast<const char*>(data);
-    if (std::strcmp(addr, CLOCKWORK_SYS("gamepad/notify/subscribe")) == 0) {
-        if (mEgress && mEgress->want(CLOCKWORK_WANTS_GAMEPAD, true) && mGamepad)
-            clockwork_gamepad_emit_devices(mGamepad);  // the devices there now, when it newly asks
-        ackSubscribeIfTokened(mEgress, token, data, size,
-                              CLOCKWORK_SYS("gamepad/notify/subscribe.reply"));
-        return true;
-    }
-    if (std::strcmp(addr, CLOCKWORK_SYS("gamepad/notify/unsubscribe")) == 0) {
-        if (mEgress) mEgress->want(CLOCKWORK_WANTS_GAMEPAD, false);
-        return true;
-    }
+    const bool subscribe = std::strcmp(addr, CLOCKWORK_SYS("gamepad/notify/subscribe")) == 0;
+    if (mEgress && (subscribe || std::strcmp(addr, CLOCKWORK_SYS("gamepad/notify/unsubscribe")) == 0))
+        mEgress->want(CLOCKWORK_WANTS_GAMEPAD, subscribe);
 
-    // Everything else is the subsystem's to take or refuse.
-    if (!mGamepad) return true;
-    if (const char* refusal = clockwork_gamepad_handle_osc(mGamepad, data, size); refusal && mEgress)
-        mEgress->refuse(token, data, size, refusal);
+    // What the verb comes to is the subsystem's to say, the subscribe verbs
+    // among them: asking to be told is answered with the devices there are
+    // now, every time it is asked, as on the web (rust/clockwork-gamepad,
+    // Registry::answer). Anything that is no verb it refuses.
+    if (mGamepad)
+        if (const char* refusal = clockwork_gamepad_handle_osc(mGamepad, data, size); refusal && mEgress)
+            mEgress->refuse(token, data, size, refusal);
+    // The acknowledgement after the devices, so a client that waits on it has
+    // them when it comes.
+    if (subscribe)
+        ackSubscribeIfTokened(mEgress, token, data, size, CLOCKWORK_SYS("gamepad/notify/subscribe.reply"));
     return true;
 }
 

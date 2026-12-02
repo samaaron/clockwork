@@ -11,18 +11,23 @@
 //! * a **wasm-bindgen module** loaded by the main-thread clockwork JS, where
 //!   the web Gamepad API lives.
 //!
-//! The pure logic here — the `/clockwork/gamepad/*` [`schema`], the canonical
-//! button/axis names and per-pad diffing in [`state`] — is shared across both
-//! targets, so an event for the same physical input is identical on web and
-//! native. Only the IO/FFI shells are platform-specific.
+//! The logic here is shared across both targets: the `/clockwork/gamepad/*`
+//! [`schema`], the canonical button/axis names and per-pad diffing in
+//! [`state`], the pads there are with the events they make ([`pads`],
+//! [`io`]), and the browser's pads as a page tells them ([`web`]). So an event
+//! for the same physical input is identical on web and native, and a backend
+//! only reads hardware.
 
+pub mod io;
+pub mod pads;
 pub mod schema;
 pub mod state;
+pub mod web;
 
 pub use schema::{
     decode_out, encode_axis, encode_button, encode_devices, encode_devices_reply, OutCommand,
 };
-pub use state::{axis_name, button_name, PadEvent, PadState, AXES, BUTTONS};
+pub use state::{axis_name, button_name, Edge, PadEvent, PadState, AXES, BUTTONS};
 
 // Name normalisation is shared with clockwork-midi.
 pub use clockwork_osc::normalize;
@@ -32,8 +37,6 @@ pub use clockwork_osc::normalize;
 // pads, so gilrs's IOKit backend never sees their input there). The web boundary
 // exposes the same shared core to JS via wasm-bindgen; Gamepad API I/O is done
 // in JS.
-#[cfg(not(target_arch = "wasm32"))]
-pub mod io;
 #[cfg(all(not(target_arch = "wasm32"), not(target_os = "macos")))]
 pub mod device;
 #[cfg(target_os = "macos")]

@@ -1,27 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-Clockwork-Commercial
 // Copyright (c) 2025 Sam Aaron
-//! Diagnostic: print device connects/disconnects and every translated event,
-//! through the same backend the engine uses (gilrs, or GCController on
+//! Diagnostic: print every pad arriving and leaving and every translated
+//! event, through the same backend the engine uses (gilrs, or GCController on
 //! macOS). Run with: cargo run -p clockwork-gamepad --example capture
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use clockwork_gamepad::backend::GamepadIo;
-use clockwork_gamepad::io::Registry;
 
 fn main() {
-    let registry = Arc::new(Mutex::new(Registry::default()));
-    let reg = registry.clone();
     std::thread::spawn(move || {
-        let mut io = GamepadIo::new(reg).expect("gamepad backend init");
+        let mut io = GamepadIo::new().expect("gamepad backend init");
         println!("polling — press buttons (ctrl-c to quit)…");
         loop {
             for out in io.poll(Duration::from_millis(4)) {
-                if let clockwork_gamepad::io::Out::DevicesChanged = out {
-                    println!("devices: {:?}", registry.lock().unwrap().snapshot());
-                } else {
-                    println!("{out:?}");
-                }
+                println!("{out:?}");
             }
         }
     });

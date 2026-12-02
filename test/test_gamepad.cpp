@@ -14,6 +14,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "EngineFixture.h"
+#include "GamepadCases.h"
 #include "OscTestUtils.h"
 
 #ifdef CLOCKWORK_GAMEPAD
@@ -35,6 +36,13 @@ TEST_CASE("/clockwork/gamepad/notify/subscribe pushes a devices snapshot", "[gam
     fx.send(osc_test::message("/clockwork/gamepad/notify/subscribe"));
 
     OscReply r;
+    CHECK(fx.waitForReply("/clockwork/gamepad/devices.reply", r));
+
+    // And again when it asks again: a client whose acknowledgement was lost,
+    // or that came back, is told what is there as the first time
+    // (test_embed_gamepad.cpp holds an attached engine to the same).
+    fx.clearReplies();
+    fx.send(osc_test::message("/clockwork/gamepad/notify/subscribe"));
     CHECK(fx.waitForReply("/clockwork/gamepad/devices.reply", r));
 }
 
@@ -74,6 +82,50 @@ TEST_CASE("/gamepad rumble + enable dispatch is robust with no pads", "[gamepad]
     fx.send(osc_test::message("/clockwork/gamepad/devices/list"));
     OscReply r;
     CHECK(fx.waitForReply("/clockwork/gamepad/devices.reply", r));
+}
+
+// ── A pad, end to end ───────────────────────────────────────────────────────
+// The cases every kind of engine is held to (GamepadCases.h), on a booted
+// one: its own threads answer, so each step waits on what it is to hear.
+
+namespace {
+
+struct BootedClient : gamepad_cases::Client {
+    EngineFixture& fx;
+    explicit BootedClient(EngineFixture& f) : fx(f) { fx.clearReplies(); }
+    void send(const osc_test::Packet& packet) override { fx.send(packet); }
+    gamepad_cases::Heard heardUntil(const std::function<bool(const gamepad_cases::Heard&)>& enough) override {
+        const auto gather = [this] {
+            gamepad_cases::Heard all;
+            for (const auto& reply : fx.allReplies()) all.push_back(reply.parsed());
+            return all;
+        };
+        fx.pollUntil([&] { return enough(gather()); });
+        gamepad_cases::Heard all = gather();
+        fx.clearReplies();
+        return all;
+    }
+};
+
+} // namespace
+
+TEST_CASE("gamepad: a client is told a pad arriving, each thing it does with its moment, and its leaving",
+          "[gamepad][scripted]") {
+    EngineFixture fx;
+    BootedClient client(fx);
+    gamepad_cases::aPadIsToldAsItArrivesPlaysAndLeaves(client, "scripted_booted_plays");
+}
+
+TEST_CASE("gamepad: a pad its client muted is not heard until it is unmuted", "[gamepad][scripted]") {
+    EngineFixture fx;
+    BootedClient client(fx);
+    gamepad_cases::aMutedPadIsNotHeardUntilItIsUnmuted(client, "scripted_booted_muted", "scripted_booted_heard");
+}
+
+TEST_CASE("gamepad: a client that has not asked is told nothing of a pad", "[gamepad][scripted]") {
+    EngineFixture fx;
+    BootedClient client(fx);
+    gamepad_cases::aClientThatHasNotAskedIsToldNothing(client, "scripted_booted_unasked");
 }
 
 #endif // CLOCKWORK_GAMEPAD

@@ -1,50 +1,30 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-Clockwork-Commercial
 // Copyright (c) 2025-2026 Sam Aaron
-// GamepadManager — the web gamepad boundary (main thread). Owns Gamepad API I/O
-// (polling navigator.getGamepads()) and drives the shared Rust core (compiled
-// to wasm) for all protocol logic: per-pad diffing with the same deadzone,
-// quantisation and press hysteresis as native, canonical button/axis names,
-// /clockwork/gamepad/in/* OSC encoding, /clockwork/gamepad/out/* decoding, the
-// devices payloads, and name normalisation. This is the web counterpart of the
-// native GamepadControl + Rust subsystem — the /clockwork/gamepad/* OSC
-// contract is identical, down to the bytes of a reply.
+// GamepadManager — the web gamepad boundary (main thread). It does the two
+// things only a page can: it reads the Gamepad API (navigator.getGamepads()),
+// and it drives a pad's vibration actuator. Everything else is the Rust core's
+// (rust/clockwork-gamepad, compiled to wasm: WebPads), the same code a native
+// host runs: which pads there are and what each is called, the deadzone,
+// quantisation and press hysteresis, whether a button event is a press, a
+// release or a change, what a pad lets go of when it leaves, which pads are
+// muted, what each verb a client sends comes to, and the bytes of every
+// /clockwork/gamepad/* packet. So on each look this tells the core every pad
+// the browser lists, as it is; a verb it hands the core as it came; and
+// either way it sends on the packets the core hands back.
 //
 // The Gamepad API is poll-only and main-thread only, so this runs alongside
 // the Clockwork JS, not in the AudioWorklet. Polling uses setInterval, not
 // requestAnimationFrame: rAF throttles in background tabs, which would mute a
 // controller the moment the tab loses focus — wrong for a music engine. The
-// wasm diffing means the poll cadence never shows up on the wire; only real
-// changes do.
-//
-// PADS ARE ENABLED BY DEFAULT, as they are natively: /clockwork/gamepad/enable
-// mutes one (or "*", which also sets the default for pads that connect later).
+// core tells only what changed, so the poll cadence never shows up on the
+// wire.
 //
 // The Gamepad API is INJECTABLE (`getGamepads`, `events`): a test hands in a
 // fake with the same shape, and the whole manager runs under node against
 // the real wasm core. The default asks the browser.
 
 import { perfMsToTimetag } from "./timetag.js";
-import init, {
-  assign_handle,
-  gamepad_axis_osc_at,
-  gamepad_button_osc_at,
-  gamepad_devices_osc,
-  gamepad_devices_reply_osc,
-  gamepad_out_decode,
-  WasmPadState,
-} from "../../dist/gamepad/clockwork_gamepad.js";
-
-// The product's name out of the browser's id for a pad, as a native host's controller library reports it: Chrome
-// and Edge add "(STANDARD GAMEPAD Vendor: 045e Product: 0b13)", or "(XInput STANDARD GAMEPAD)", and Firefox and
-// Safari put the vendor and product first ("045e-0b13-"). Named from the id as it comes, the same pad's handle
-// would be a different address on web and native, and a long one (/gamepad:xbox_wireless_controller_(standard_…).
-export function productName(id) {
-  const name = String(id)
-    .replace(/\s*\([^()]*(?:STANDARD GAMEPAD|Vendor:)[^()]*\)\s*$/i, "")
-    .replace(/^[0-9a-f]{1,4}-[0-9a-f]{1,4}-/i, "")
-    .trim();
-  return name || String(id);
-}
+import init, { gamepad_out_decode, WebPads } from "../../dist/gamepad/clockwork_gamepad.js";
 
 export class GamepadManager {
   /**
@@ -76,15 +56,16 @@ export class GamepadManager {
     this._events = options.events ?? (typeof window !== "undefined" ? window : null);
     this._wasm = options.wasm;
     this._now = options.now ?? (() => performance.now());
+
     this._timer = null;
     this._timerEvery = null; // the interval the timer runs at now (_pace)
     this._running = false;
-    this._pads = new Map(); // Gamepad.index -> { id, handle, enabled, state: WasmPadState, ... }
-    this._defaultEnabled = true; // what a pad that connects later gets
+    this._core = null; // the pads, in the Rust core (WebPads): made by init()
+    this._readings = new Map(); // Gamepad.index -> the arrays a pad's readings are copied into, reused every look
+    this._rumbles = new Map(); // Gamepad.index -> a rumble that outlives one effect (_rumble, _renewRumbles)
     this._onEvent = null; // (Uint8Array osc) => void  — /clockwork/gamepad/in/* OSC packet
     this._onDevices = null; // (Uint8Array osc) => void  — /clockwork/gamepad/devices push
-    this._lastDevicesKey = null; // last emitted pad list, to suppress no-op pushes
-    this._onChange = () => this._refresh(false);
+    this._onChange = () => this.poll();
   }
 
   // Load the wasm core and start polling. Browsers only surface a pad after a
@@ -92,11 +73,11 @@ export class GamepadManager {
   // is normal; connect/disconnect events + polling pick pads up as they appear.
   async init() {
     await init(this._wasm !== undefined ? { module_or_path: this._wasm } : undefined);
+    this._core = new WebPads();
     this._events?.addEventListener("gamepadconnected", this._onChange);
     this._events?.addEventListener("gamepaddisconnected", this._onChange);
     this._running = true;
-    this._refresh(false);
-    this._pace();
+    this.poll();
     return this;
   }
 
@@ -108,7 +89,7 @@ export class GamepadManager {
   // that has no pad.
   _pace() {
     if (!this._running) return;
-    const every = this._pads.size ? this._pollIntervalMs : this._idlePollIntervalMs;
+    const every = this._core.is_empty() ? this._idlePollIntervalMs : this._pollIntervalMs;
     if (every === this._timerEvery) return;
     if (this._timer) clearInterval(this._timer);
     this._timerEvery = every;
@@ -122,176 +103,129 @@ export class GamepadManager {
     this._timerEvery = null;
     this._events?.removeEventListener("gamepadconnected", this._onChange);
     this._events?.removeEventListener("gamepaddisconnected", this._onChange);
-    this._pads.clear();
+    this._readings.clear();
+    this._rumbles.clear();
+    this._core?.free();
+    this._core = null;
   }
 
+  // A /clockwork/gamepad/in/* packet, as bytes: a button or an axis that changed.
   onEvent(cb) { this._onEvent = cb; }
-  // Structured inbound events: cb receives ["button", pad, name, pressed01,
-  // value] or ["axis", pad, name, value] with no OSC encode/decode round-trip.
-  // Takes precedence over onEvent when both are set.
   // A /clockwork/gamepad/devices push, as bytes: on a connect, disconnect or
   // enable change.
   onDevices(cb) { this._onDevices = cb; }
 
   // ── Devices ──────────────────────────────────────────────────────────────
 
-  // [[handle, enabled], ...] in registry order.
+  // [[handle, enabled], ...] in the order the pads arrived.
   deviceRows() {
-    return [...this._pads.values()].map((e) => [e.handle, e.enabled]);
+    const flat = this._core.rows();
+    const rows = [];
+    for (let i = 0; i < flat.length; i += 2) rows.push([flat[i], flat[i + 1]]);
+    return rows;
   }
 
-  // The /clockwork/gamepad/devices.reply packet for the current state.
-  devicesReply() {
-    const rows = this.deviceRows();
-    return gamepad_devices_reply_osc(rows.map((r) => r[0]), Uint8Array.from(rows, (r) => (r[1] ? 1 : 0)));
+  // ── Verbs ────────────────────────────────────────────────────────────────
+
+  // A verb a client sent ("/clockwork/gamepad/…", its OSC bytes). What it
+  // comes to is the core's to say, by the reader and the rule a native engine
+  // uses (WebPads.verb), so a page takes and refuses what a native host does.
+  // This only sends on what comes back: the devices to whoever asked for
+  // those, an answer to `reply`, a rumble to the pad's actuator. Returns why
+  // the verb was refused, in the words every host uses, or null when it was
+  // taken.
+  verb(oscBytes, reply) {
+    // Looked at first, so the pads are the ones the browser lists now: a
+    // handle names the pad that has it, never one that left its slot.
+    const pads = this._look();
+    const refused = this._send(this._core.verb(oscBytes), reply, pads);
+    this._pace();
+    return refused;
   }
 
-  _devicesPush() {
-    const rows = this.deviceRows();
-    return gamepad_devices_osc(rows.map((r) => r[0]), Uint8Array.from(rows, (r) => (r[1] ? 1 : 0)));
-  }
-
-  // Mute (or unmute) a pad's events — "*" for every pad, and then also the
-  // default for pads that connect later. Pushes /clockwork/gamepad/devices.
-  enable(pad, enabled) {
-    if (pad === "*") {
-      this._defaultEnabled = enabled;
-      for (const entry of this._pads.values()) entry.enabled = enabled;
-    } else {
-      for (const entry of this._pads.values()) {
-        if (entry.handle === pad) entry.enabled = enabled;
-      }
-    }
-    this._push(true);
-  }
-
-  // Re-enumerate and push /clockwork/gamepad/devices whether or not anything
-  // changed — a refresh is a request for the list.
-  refresh() {
-    this._refresh(true);
-  }
-
-  _refresh(force) {
-    const pads = this._getGamepads();
-    // Drop vanished/replaced pads first so their handles free up…
-    for (const [index, entry] of [...this._pads]) {
-      const pad = pads[index];
-      if (!pad || pad.id !== entry.id) this._pads.delete(index);
-    }
-    // …then register new arrivals. Handle assignment (normalise + _2/_3
-    // dedup) is the shared Rust rule, so a handle means the same device on
-    // web and native.
-    const taken = [...this._pads.values()].map((e) => e.handle);
-    for (const pad of pads) {
-      if (!pad || this._pads.has(pad.index)) continue;
-      const handle = assign_handle(productName(pad.id), taken);
-      taken.push(handle);
-      this._pads.set(pad.index, {
-        id: pad.id,
-        handle,
-        enabled: this._defaultEnabled,
-        state: new WasmPadState(pad.mapping === "standard"),
-        // Poll-snapshot buffers, reused every tick (element counts are fixed
-        // for the life of a pad) so polling doesn't churn the GC.
-        pressed: new Uint8Array(pad.buttons.length),
-        values: new Float64Array(pad.buttons.length),
-        axes: new Float64Array(pad.axes.length),
-      });
-    }
-    this._push(force);
-    this._pace();   // a pad there or not: read it fast, or only look now and then
-  }
-
-  // Browsers can fire connect/disconnect for transient transitions; only
-  // push when the pad list actually changed, mirroring the native
-  // "broadcast only on change" behaviour — unless asked outright.
-  _push(force) {
-    const key = JSON.stringify(this.deviceRows());
-    if (!force && key === this._lastDevicesKey) return;
-    this._lastDevicesKey = key;
-    if (this._onDevices) this._onDevices(this._devicesPush());
-  }
-
-  // One poll: what changed since the last one, as events. Runs on the
-  // interval; callable by hand, which is how a test drives it.
+  // One poll: what changed since the last one, sent on. Runs on the interval
+  // and on the browser's connect and disconnect events; callable by hand,
+  // which is how a test drives it.
   poll() {
+    this._renewRumbles(this._look());
+    this._pace();
+  }
+
+  // One look at the browser's pads: each one there is told to the core as it
+  // is now, a pad the look does not find has left, and what the core has to
+  // say of it all is sent on. Returns the browser's list.
+  _look() {
     const pads = this._getGamepads();
+    // The moment the look was made, on every event it finds (see
+    // MidiManager): as close to when a change happened as the API gets.
+    const when = perfMsToTimetag(this._now());
     for (const pad of pads) {
       if (!pad) continue;
-      let entry = this._pads.get(pad.index);
-      const buttons = pad.buttons;
-      const axes = pad.axes;
-      if (
-        !entry ||
-        entry.id !== pad.id ||
-        // Element counts are fixed for a connection, so a mismatch means the
-        // entry is stale; re-register rather than silently truncating (which
-        // would leave the extra inputs permanently dead).
-        buttons.length !== entry.pressed.length ||
-        axes.length !== entry.axes.length
-      ) {
-        this._pads.delete(pad.index);
-        this._refresh(false); // pad appeared (or slot/shape changed) between events
-        entry = this._pads.get(pad.index);
-        if (!entry) continue;
-      }
+      const { buttons, axes } = pad;
+      const r = this._readingsFor(pad.index, buttons.length, axes.length);
       for (let i = 0; i < buttons.length; i++) {
-        const b = buttons[i];
-        entry.pressed[i] = b.pressed ? 1 : 0;
-        entry.values[i] = b.value;
+        r.pressed[i] = buttons[i].pressed ? 1 : 0;
+        r.values[i] = buttons[i].value;
       }
-      for (let i = 0; i < axes.length; i++) entry.axes[i] = axes[i];
-      // No-change ticks (the overwhelmingly common case) return undefined —
-      // no per-tick array materialised. The diff runs even for a muted pad,
-      // so unmuting does not replay every change made while it was muted.
-      const events = entry.state.update(entry.pressed, entry.values, entry.axes);
-      if (events && entry.enabled) {
-        for (let i = 0; i < events.length; i += 4) {
-          this._emit(entry.handle, events[i], events[i + 1], events[i + 2], events[i + 3]);
-        }
-      }
-      this._refreshRumble(entry, pad);
+      for (let i = 0; i < axes.length; i++) r.axes[i] = axes[i];
+      this._core.pad(pad.index, String(pad.id), pad.mapping === "standard", r.pressed, r.values, r.axes, when);
     }
-    // A pad unplugged mid-poll surfaces as a null slot before the
-    // gamepaddisconnected event lands; sweep so the devices push is prompt.
-    for (const index of this._pads.keys()) {
-      if (!pads[index]) {
-        this._refresh(false);
-        break;
-      }
+    for (const index of this._readings.keys()) {
+      if (!pads[index]) this._readings.delete(index);
     }
+    this._send(this._core.end(when));
+    return pads;
   }
 
-  _emit(pad, kind, name, a, b) {
-    if (!this._onEvent) return;
-    // The moment the change was seen, as a trailing timetag (see
-    // MidiManager): the poll that saw it, which is as close as the API gets.
-    const when = perfMsToTimetag(this._now());
-    const osc =
-      kind === "button"
-        ? gamepad_button_osc_at(pad, name, a, b, when)
-        : gamepad_axis_osc_at(pad, name, a, when);
-    this._onEvent(osc);
+  // The arrays one pad's readings cross to the core in: made once for the
+  // pad in a slot and reused, so polling does not churn the GC.
+  _readingsFor(index, buttons, axes) {
+    let r = this._readings.get(index);
+    if (!r || r.pressed.length !== buttons || r.axes.length !== axes) {
+      r = { pressed: new Uint8Array(buttons), values: new Float64Array(buttons), axes: new Float64Array(axes) };
+      this._readings.set(index, r);
+    }
+    return r;
   }
 
-  // Drive rumble from a /clockwork/gamepad/out/* OSC packet (rumble / rumble_stop).
-  // Best-effort: pads without a vibrationActuator are skipped. The spec caps a
-  // single effect at 5 s, so a rumble outliving the cap (durationMs <= 0 =
-  // "until stop", or any longer duration) is renewed from the poll loop —
-  // matching the native until-stop semantics. Returns false for a packet
-  // that is not an out verb.
-  sendOut(oscBytes) {
+  // What the core has to send, one packet after another (WebPads): a byte for
+  // each one's kind, its length in four bytes, low byte first, then its
+  // bytes. An event (0) and the devices (1) go to whoever asked for the
+  // kind; an answer (2) to `reply`, who asked; a verb for a pad's actuator
+  // (3) to the pads the browser lists, `pads`. A refusal (4) is its reason
+  // as text, and is what comes back; null when nothing was refused.
+  _send(framed, reply, pads) {
+    if (!framed) return null;
+    const view = new DataView(framed.buffer, framed.byteOffset, framed.byteLength);
+    let refused = null;
+    for (let at = 0; at < framed.length;) {
+      const kind = framed[at];
+      const length = view.getUint32(at + 1, true);
+      const packet = framed.slice(at + 5, at + 5 + length);
+      at += 5 + length;
+      if (kind === 0) this._onEvent?.(packet);
+      else if (kind === 1) this._onDevices?.(packet);
+      else if (kind === 2) reply?.(packet);
+      else if (kind === 3) this._rumble(packet, pads);
+      else refused = new TextDecoder().decode(packet);
+    }
+    return refused;
+  }
+
+  // ── Rumble ───────────────────────────────────────────────────────────────
+
+  // Drive rumble from a /clockwork/gamepad/out/* OSC packet (rumble /
+  // rumble_stop), on the pads the browser lists now (`pads`, from the look
+  // the verb began with). Best-effort: pads without a vibrationActuator are
+  // skipped. The spec caps a single effect at 5 s, so a rumble outliving the
+  // cap (durationMs <= 0 = "until stop", or any longer duration) is renewed
+  // from the poll loop — matching the native until-stop semantics.
+  _rumble(oscBytes, pads) {
     const cmd = gamepad_out_decode(oscBytes);
-    if (!cmd) return false;
+    if (!cmd) return;
     const [verb, target] = cmd;
-    const pads = this._getGamepads();
-    for (const [index, entry] of this._pads) {
-      if (target !== "*" && entry.handle !== target) continue;
-      const pad = pads[index];
-      // The registry can be a poll-tick stale: a different pad may have
-      // reused the slot — never rumble hardware the handle doesn't name.
-      if (!pad || pad.id !== entry.id) continue;
-      const actuator = pad.vibrationActuator;
+    for (const index of this._core.named(target)) {
+      const actuator = pads[index]?.vibrationActuator;
       if (!actuator) continue;
       if (verb === "rumble") {
         const [, , strong, weak, durationMs] = cmd;
@@ -301,36 +235,39 @@ export class GamepadManager {
           weakMagnitude: weak,
           duration: durationMs > 0 ? Math.min(durationMs, 5000) : 5000,
         });
-        entry.rumble = {
+        this._rumbles.set(index, {
+          handle: this._core.handle(index),
           strong,
           weak,
           until: durationMs > 0 ? now + durationMs : Infinity,
           nextPlay: now + this._rumbleRefreshMs,
-        };
+        });
       } else if (verb === "rumble_stop") {
         if (actuator.reset) actuator.reset();
-        delete entry.rumble;
+        this._rumbles.delete(index);
       }
     }
-    return true;
   }
 
-  // Renew an active long-running rumble before the API's 5 s effect ceiling
-  // cuts it off. Called every poll tick for each live pad.
-  _refreshRumble(entry, pad) {
-    const r = entry.rumble;
-    if (!r) return;
-    const now = this._now();
-    if (now >= r.until) {
-      delete entry.rumble; // the final (remaining-duration) effect ends itself
-      return;
+  // Renew each long-running rumble before the API's 5 s effect ceiling cuts
+  // it off. Called after every look, with the browser's list from it.
+  _renewRumbles(pads) {
+    for (const [index, r] of this._rumbles) {
+      const pad = pads[index];
+      const now = this._now();
+      // The pad has left, its slot is another pad's now, or its time is up
+      // (the last effect, of what was left of its time, ends itself).
+      if (!pad || this._core.handle(index) !== r.handle || now >= r.until) {
+        this._rumbles.delete(index);
+        continue;
+      }
+      if (now < r.nextPlay) continue;
+      pad.vibrationActuator?.playEffect("dual-rumble", {
+        strongMagnitude: r.strong,
+        weakMagnitude: r.weak,
+        duration: Math.min(r.until - now, 5000),
+      });
+      r.nextPlay = now + this._rumbleRefreshMs;
     }
-    if (now < r.nextPlay) return;
-    pad.vibrationActuator?.playEffect("dual-rumble", {
-      strongMagnitude: r.strong,
-      weakMagnitude: r.weak,
-      duration: Math.min(r.until - now, 5000),
-    });
-    r.nextPlay = now + this._rumbleRefreshMs;
   }
 }

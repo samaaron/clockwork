@@ -99,6 +99,16 @@ subscribed to that subsystem, and hands it to the guest if the guest asked
 DSP, and only because it asked. A client subscribes the same way on both
 hosts; a guest that sets the flag never learns which host it is on.
 
+A game controller's events are made in one place for every host
+(`rust/clockwork-gamepad`, `pads.rs`), so a client keeps no state of its own
+to read them. A button's event says what it is: its `edge` is 1 for a press,
+-1 for a release and 0 for a change of value in a button that stays as it
+was. A controller that leaves lets go of everything it held, as events,
+before the devices say it has gone. And a client that asks to be told
+(`gamepad/notify/subscribe`) is answered with the devices there are now
+every time it asks, on every host, by the one rule that says what each
+gamepad verb does (`Registry::answer`, `io.rs`).
+
 ## Rendering on request
 
 An engine normally renders continuously, from an audio device, or from a
@@ -147,7 +157,8 @@ verb that never waited,
 the scheduled moment for one the scheduler fired
 (`clockwork_host_forward_route`, `clockwork_host_forward` in `lanes.h`). The
 client's front (`js/lib/host_front.js`) is the far end: it answers
-`midi/` and `gamepad/` through the managers, hands a timed send to the
+`midi/` and `gamepad/` through the managers (a gamepad verb by handing it
+to the same Rust a native engine answers it with), hands a timed send to the
 browser with its moment as the timestamp, and refuses anything else under
 the prefix by name — the same shape as the native gateway's far end, on the
 one thread the web has for it.

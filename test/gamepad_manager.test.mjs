@@ -5,11 +5,15 @@
  * the real Rust core (dist/gamepad, built by scripts/build-web-subsystems.sh)
  * and a fake Gamepad API (web_fakes.mjs).
  *
- * The contract is the native subsystem's: pads are enabled by default and a
- * muted one is diffed but not heard, a devices payload is what
- * rust/clockwork-gamepad encodes, a button or axis change is one event and
- * a no-change poll is none, and rumble reaches the actuator the handle
- * names. The Gamepad API is faked; the diffing and the names are not.
+ * The contract is the native subsystem's, and so is the code: the manager
+ * reads the Gamepad API and drives rumble, and the Rust core does the rest
+ * (rust/clockwork-gamepad src/web.rs, whose own tests cover it case by case,
+ * the naming of a pad from a browser's id among them). Here it is checked
+ * from the page's side: pads are enabled by default and a muted one is
+ * followed but not heard, a devices payload is what the core encodes, a
+ * button or axis change is one event and a no-change poll is none, a pad
+ * that leaves lets go of what it held, and rumble reaches the actuator the
+ * handle names. The Gamepad API is faked; the core is not.
  */
 import { test } from "node:test";
 import { testIf } from "./engine_boot.mjs";
@@ -18,7 +22,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { GamepadManager, productName } from "../js/lib/gamepad_manager.js";
+import { GamepadManager } from "../js/lib/gamepad_manager.js";
 import * as oscFast from "../js/lib/osc_fast.js";
 import { clockworkSys } from "../js/lib/clockwork_sys.js";
 import { FakeGamepads, fakeGamepad } from "./web_fakes.mjs";
@@ -49,18 +53,6 @@ async function booted() {
   return { m, api, pad, tick: (ms) => { now += ms; } };
 }
 
-test("a pad is named for its product, as a native host names it: what the browser adds is left off", () => {
-  for (const [id, name] of [
-    ["Xbox Wireless Controller (STANDARD GAMEPAD Vendor: 045e Product: 0b13)", "Xbox Wireless Controller"],   // Chrome, Edge
-    ["Xbox 360 Controller (XInput STANDARD GAMEPAD)", "Xbox 360 Controller"],                                 // Chrome on Windows
-    ["045e-0b13-Xbox Wireless Controller", "Xbox Wireless Controller"],                                       // Firefox
-    ["Controller (STANDARD GAMEPAD)", "Controller"],                                                          // Safari: no product given
-    ["Unknown Gamepad (Vendor: 2dc8 Product: 6006)", "Unknown Gamepad"],
-    ["8BitDo Pro 2", "8BitDo Pro 2"],
-    ["(STANDARD GAMEPAD)", "(STANDARD GAMEPAD)"],                                                             // nothing left: the id as it came
-  ]) assert.equal(productName(id), name, id);
-});
-
 maybe("a pad's handle is its product's name, the same address as natively", async () => {
   const { m } = await booted();   // "Xbox Wireless Controller (Vendor: 045e)"
   assert.equal(m.deviceRows()[0][0], "xbox_wireless_controller");
@@ -82,7 +74,11 @@ maybe("with no pad connected it only looks now and then; a pad makes it read fas
 
 maybe("devices are listed in the native wire form, enabled by default", async () => {
   const { m } = await booted();
-  const reply = decode(m.devicesReply());
+  // asked as a client asks, with the verb: the answer is for whoever asked
+  const replies = [];
+  assert.equal(m.verb(encode(clockworkSys("gamepad/devices/list"), []), (osc) => replies.push(decode(osc))), null);
+  assert.equal(replies.length, 1);
+  const reply = replies[0];
   assert.equal(reply[0], clockworkSys("gamepad/devices.reply"));
   assert.equal(reply[1], 1);
   assert.equal(typeof reply[2], "string");
@@ -107,14 +103,22 @@ maybe("a press is one button event; holding it is none; a release is one more", 
   assert.equal(events[0][1], handle);
   assert.equal(typeof events[0][2], "string");   // the canonical name
   assert.equal(events[0][3], 1);
-  // ...value, then the moment it was seen as a trailing timetag.
-  assert.equal(events[0].length, 6);
-  assert.equal(typeof events[0][5], "number");
+  // ...value, the edge (1: this is the press), then the moment it was seen as a trailing timetag.
+  assert.equal(events[0].length, 7);
+  assert.equal(events[0][5], 1, "the press says it is a press");
+  assert.equal(typeof events[0][6], "number");
 
   pad.buttons[0].pressed = false; pad.buttons[0].value = 0;
   m.poll();
   assert.equal(events.length, 2);
   assert.equal(events[1][3], 0);
+  assert.equal(events[1][5], -1, "the release says it is a release");
+
+  // a trigger sweeping below the press threshold of its own (the browser says pressed or not): a change, not an edge
+  pad.buttons[7].value = 0.25;
+  m.poll();
+  assert.equal(events.length, 3);
+  assert.deepEqual([events[2][3], events[2][5]], [0, 0], "a value moving with the button not pressed is a change");
   m.dispose();
 });
 
@@ -143,7 +147,7 @@ maybe("a muted pad is diffed but not heard, and the mute shows in the devices pu
   m.onDevices((osc) => pushes.push(decode(osc)));
   const [handle] = m.deviceRows()[0];
 
-  m.enable(handle, false);
+  m.verb(encode(clockworkSys("gamepad/enable"), [handle, 0]));
   assert.equal(pushes.length, 1);
   assert.equal(pushes[0][0], clockworkSys("gamepad/devices"));
   assert.equal(pushes[0][3], 0);
@@ -153,7 +157,7 @@ maybe("a muted pad is diffed but not heard, and the mute shows in the devices pu
   assert.deepEqual(events, [], "a muted pad was heard");
 
   // Unmuting does not replay what happened while muted: the diff ran.
-  m.enable(handle, true);
+  m.verb(encode(clockworkSys("gamepad/enable"), [handle, 1]));
   m.poll();
   assert.deepEqual(events, []);
   pad.buttons[0].pressed = false; pad.buttons[0].value = 0;
@@ -164,7 +168,7 @@ maybe("a muted pad is diffed but not heard, and the mute shows in the devices pu
 
 maybe("'*' mutes every pad and the ones that connect later", async () => {
   const { m, api } = await booted();
-  m.enable("*", false);
+  m.verb(encode(clockworkSys("gamepad/enable"), ["*", 0]));
   api.connect(fakeGamepad(1, "Second Pad"));
   assert.deepEqual(m.deviceRows().map((r) => r[1]), [false, false]);
   m.dispose();
@@ -188,8 +192,29 @@ maybe("connect and disconnect push the devices list, once each", async () => {
   assert.equal(pushes[1][1], 1);
 
   // A refresh is a request for the list: always a push.
-  m.refresh();
+  m.verb(encode(clockworkSys("gamepad/refresh"), []));
   assert.equal(pushes.length, 3);
+  m.dispose();
+});
+
+maybe("a pad unplugged with a button held releases it before the devices say it has gone", async () => {
+  const { m, api, pad } = await booted();
+  const said = [];
+  m.onEvent((osc) => said.push(decode(osc)));
+  m.onDevices((osc) => said.push(decode(osc)));
+  const [handle] = m.deviceRows()[0];
+  pad.buttons[0].pressed = true; pad.buttons[0].value = 1;
+  pad.axes[2] = 1;
+  m.poll();
+  said.length = 0;
+
+  api.disconnect(0);
+  assert.equal(said.length, 3, JSON.stringify(said));
+  // the button comes up: not pressed, at nothing, and said to be the release
+  assert.deepEqual(said[0].slice(0, 6), [clockworkSys("gamepad/in/button"), handle, "south", 0, 0, -1]);
+  // the stick returns to its centre
+  assert.deepEqual(said[1].slice(0, 4), [clockworkSys("gamepad/in/axis"), handle, "right_x", 0]);
+  assert.deepEqual(said[2], [clockworkSys("gamepad/devices"), 0]);
   m.dispose();
 });
 
@@ -209,7 +234,7 @@ maybe("rumble reaches the actuator the handle names, and is renewed past the 5 s
   api.connect(other);
   const [handle] = m.deviceRows()[0];
 
-  assert.equal(m.sendOut(encode(clockworkSys("gamepad/out/rumble"), [handle, 0.5, 0.25, 0])), true);
+  assert.equal(m.verb(encode(clockworkSys("gamepad/out/rumble"), [handle, 0.5, 0.25, 0])), null);
   assert.equal(pad.vibrationActuator.effects.length, 1);
   assert.deepEqual(pad.vibrationActuator.effects[0], {
     type: "dual-rumble", strongMagnitude: 0.5, weakMagnitude: 0.25, duration: 5000 });
@@ -220,20 +245,22 @@ maybe("rumble reaches the actuator the handle names, and is renewed past the 5 s
   m.poll();
   assert.equal(pad.vibrationActuator.effects.length, 2);
 
-  m.sendOut(encode(clockworkSys("gamepad/out/rumble_stop"), ["*"]));
+  m.verb(encode(clockworkSys("gamepad/out/rumble_stop"), ["*"]));
   assert.equal(pad.vibrationActuator.resets, 1);
   tick(5000);
   m.poll();
   assert.equal(pad.vibrationActuator.effects.length, 2, "a stopped rumble was renewed");
 
   // A bounded rumble ends itself.
-  m.sendOut(encode(clockworkSys("gamepad/out/rumble"), ["*", 1, 1, 200]));
+  m.verb(encode(clockworkSys("gamepad/out/rumble"), ["*", 1, 1, 200]));
   assert.equal(pad.vibrationActuator.effects[2].duration, 200);
   assert.equal(other.vibrationActuator.effects.length, 1);
   tick(300);
   m.poll();
   assert.equal(pad.vibrationActuator.effects.length, 3);
 
-  assert.equal(m.sendOut(encode(clockworkSys("gamepad/devices/list"), [])), false);
+  // refused in the words a native engine uses: a rumble that names no pad, and what is no verb
+  assert.equal(m.verb(encode(clockworkSys("gamepad/out/rumble"), [])), "malformed");
+  assert.equal(m.verb(encode(clockworkSys("gamepad/bogus"), [])), "unknown clockwork verb");
   m.dispose();
 });

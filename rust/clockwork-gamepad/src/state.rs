@@ -97,11 +97,34 @@ fn deadzone(v: f32) -> f32 {
     }
 }
 
+/// What a button event is to its button: the moment it goes down, the moment
+/// it comes up, or a change of value with the button held or let go as it was
+/// (a trigger sweeping). Said here, where the button's last state is kept, so
+/// no client keeps a record of its own to tell a press from a change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edge {
+    Press,
+    Release,
+    Change,
+}
+
+impl Edge {
+    /// As the `<edge:i>` of `/clockwork/gamepad/in/button`: 1 a press, -1 a
+    /// release, 0 a change.
+    pub fn wire(self) -> i32 {
+        match self {
+            Edge::Press => 1,
+            Edge::Release => -1,
+            Edge::Change => 0,
+        }
+    }
+}
+
 /// One emitted state change. `idx` keys [`BUTTONS`] / [`AXES`] (generic
 /// `button_<idx>` / `axis_<idx>` beyond the tables).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PadEvent {
-    Button { idx: usize, pressed: bool, value: f32 },
+    Button { idx: usize, pressed: bool, value: f32, edge: Edge },
     Axis { idx: usize, value: f32 },
 }
 
@@ -133,11 +156,17 @@ impl PadState {
             self.buttons.resize(idx + 1, (false, 0.0));
         }
         let v = quantize(value.clamp(0.0, 1.0));
-        if self.buttons[idx] == (pressed, v) {
+        let (was_pressed, was) = self.buttons[idx];
+        if (was_pressed, was) == (pressed, v) {
             return None;
         }
         self.buttons[idx] = (pressed, v);
-        Some(PadEvent::Button { idx, pressed, value: v })
+        let edge = match (was_pressed, pressed) {
+            (false, true) => Edge::Press,
+            (true, false) => Edge::Release,
+            _ => Edge::Change,
+        };
+        Some(PadEvent::Button { idx, pressed, value: v, edge })
     }
 
     /// Button reading from a value-only source (gilrs ButtonChanged): the
@@ -148,10 +177,35 @@ impl PadState {
         self.set_button(idx, pressed, value)
     }
 
-    /// Last value-state of a button (used by the native shell to keep analog
-    /// values across gilrs's separate pressed/released edge events).
-    pub fn button_value(&self, idx: usize) -> f32 {
-        self.buttons.get(idx).map(|b| b.1).unwrap_or(0.0)
+    /// Button reading from a source that says only that the button went down
+    /// or came up (gilrs ButtonPressed / ButtonReleased): it lands at the value
+    /// the button holds. A press at the value a trigger has swept to, or full
+    /// for a button that never said a value; a release at the value it has
+    /// swept down to, or nothing from full.
+    pub fn set_button_held(&mut self, idx: usize, pressed: bool) -> Option<PadEvent> {
+        let held = self.buttons.get(idx).map(|b| b.1).unwrap_or(0.0);
+        let value = match pressed {
+            true if held > 0.0 => held,
+            true => 1.0,
+            false if held < 1.0 => held,
+            false => 0.0,
+        };
+        self.set_button(idx, pressed, value)
+    }
+
+    /// Everything the pad holds, let go: each button that is down or part way
+    /// comes up to nothing and each stick returns to its centre, as the events
+    /// they make. For a pad that leaves, so that nothing it held stays held
+    /// with whoever was listening.
+    pub fn rest(&mut self) -> Vec<PadEvent> {
+        let mut events = Vec::new();
+        for idx in 0..self.buttons.len() {
+            events.extend(self.set_button(idx, false, 0.0));
+        }
+        for idx in 0..self.axes.len() {
+            events.extend(self.set_axis(idx, 0.0));
+        }
+        events
     }
 
     pub fn set_axis(&mut self, idx: usize, value: f32) -> Option<PadEvent> {
@@ -179,13 +233,67 @@ mod tests {
         let mut s = PadState::new();
         assert_eq!(
             s.set_button(0, true, 1.0),
-            Some(PadEvent::Button { idx: 0, pressed: true, value: 1.0 })
+            Some(PadEvent::Button { idx: 0, pressed: true, value: 1.0, edge: Edge::Press })
         );
         assert_eq!(s.set_button(0, true, 1.0), None); // repeat → silent
         assert_eq!(
             s.set_button(0, false, 0.0),
-            Some(PadEvent::Button { idx: 0, pressed: false, value: 0.0 })
+            Some(PadEvent::Button { idx: 0, pressed: false, value: 0.0, edge: Edge::Release })
         );
+    }
+
+    #[test]
+    fn a_button_event_says_whether_it_is_a_press_a_release_or_a_change() {
+        let mut s = PadState::new();
+        // a digital button: down, then up
+        assert_eq!(s.set_button(0, true, 1.0), Some(PadEvent::Button { idx: 0, pressed: true, value: 1.0, edge: Edge::Press }));
+        assert_eq!(s.set_button(0, false, 0.0), Some(PadEvent::Button { idx: 0, pressed: false, value: 0.0, edge: Edge::Release }));
+        // a trigger sweeping: only crossing the press and release thresholds is an edge
+        let edge = |ev: Option<PadEvent>| match ev {
+            Some(PadEvent::Button { edge, .. }) => edge,
+            other => panic!("expected a button event, got {other:?}"),
+        };
+        assert_eq!(edge(s.set_button_value(7, 0.4)), Edge::Change);
+        assert_eq!(edge(s.set_button_value(7, 0.7)), Edge::Press);
+        assert_eq!(edge(s.set_button_value(7, 0.5)), Edge::Change);
+        assert_eq!(edge(s.set_button_value(7, 0.1)), Edge::Release);
+        assert_eq!((Edge::Press.wire(), Edge::Release.wire(), Edge::Change.wire()), (1, -1, 0));
+    }
+
+    #[test]
+    fn an_edge_with_no_value_lands_at_the_value_the_button_holds() {
+        let mut s = PadState::new();
+        // a digital button that never said a value: full down, and back to nothing
+        assert_eq!(s.set_button_held(0, true), Some(PadEvent::Button { idx: 0, pressed: true, value: 1.0, edge: Edge::Press }));
+        assert_eq!(s.set_button_held(0, false), Some(PadEvent::Button { idx: 0, pressed: false, value: 0.0, edge: Edge::Release }));
+        // a trigger whose value already said it was pressed: the edge that follows adds nothing
+        assert!(s.set_button_value(7, 1.0).is_some());
+        assert_eq!(s.set_button_held(7, true), None);
+        let low = s.set_button_value(7, 0.2);
+        assert!(matches!(low, Some(PadEvent::Button { pressed: false, edge: Edge::Release, .. })), "{low:?}");
+        assert_eq!(s.set_button_held(7, false), None);
+    }
+
+    #[test]
+    fn a_pad_put_to_rest_lets_go_of_everything_it_held() {
+        let mut s = PadState::new();
+        s.set_button(0, true, 1.0);
+        s.set_button_value(7, 0.4);   // a trigger part way, not pressed
+        s.set_button(3, true, 1.0);
+        s.set_button(3, false, 0.0);  // pressed and let go: nothing held
+        s.set_axis(0, 1.0);
+        s.set_axis(1, 0.02);          // inside the deadzone: at rest already
+        assert_eq!(
+            s.rest(),
+            vec![
+                PadEvent::Button { idx: 0, pressed: false, value: 0.0, edge: Edge::Release },
+                PadEvent::Button { idx: 7, pressed: false, value: 0.0, edge: Edge::Change },
+                PadEvent::Axis { idx: 0, value: 0.0 },
+            ]
+        );
+        assert_eq!(s.rest(), vec![], "at rest already: nothing more to let go");
+        // and the next press is a press again
+        assert!(matches!(s.set_button(0, true, 1.0), Some(PadEvent::Button { edge: Edge::Press, .. })));
     }
 
     #[test]

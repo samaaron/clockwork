@@ -285,7 +285,8 @@ test("a gamepad press reaches the client, and rumble reaches the pad", async ({ 
   expect(r.press, "the press never reached the client").not.toBeNull();
   expect(r.press[1]).toBe(r.handle);
   expect(r.press[3]).toBe(1);
-  expect(r.press.length, "the press carried no timetag").toBe(6);
+  expect(r.press[5], "the press did not say it is a press").toBe(1);   // the edge
+  expect(r.press.length, "the press carried no timetag").toBe(7);       // pad, button, pressed, value, edge, when
   expect(r.heard[1], "the guest did not hear the press").toBe("/clockwork/gamepad/in/button");
   expect(r.rumbled, "rumble never reached the pad").toBe(true);
   expect(r.effect.strongMagnitude).toBe(1);

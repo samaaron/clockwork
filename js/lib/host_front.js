@@ -253,30 +253,17 @@ export class HostFront {
     }
   }
 
+  // What a gamepad verb comes to is the gamepad core's to say, here as it is
+  // natively (GamepadManager.verb): this sends its answers to the asker,
+  // refuses it in the core's words, and acknowledges a subscribe after the
+  // devices it was answered with, as the native boundary does
+  // (GamepadControl).
   _gamepadVerb(address, args, element) {
     const g = this._gamepad;
     if (!g) return this._refuse(address, REASON_NO_GAMEPAD);
-    const verb = address.slice(GAMEPAD_PREFIX.length);
-    const pad = typeof args[0] === "string" ? args[0] : "*";
-    switch (verb) {
-      case "devices/list":
-      case "devices/get":
-        return this._deliver(g.devicesReply());
-      case "enable":
-        return g.enable(pad, typeof args[1] === "number" && args[1] !== 0);
-      case "refresh":
-        return g.refresh();
-      case "notify/subscribe":
-        this._deliver(g.devicesReply());
-        return this._ack(clockworkSys("gamepad/notify/subscribe.reply"), args);
-      case "notify/unsubscribe":
-        return;
-      default:
-        if (verb.startsWith("out/")) {
-          if (!g.sendOut(element)) this._refuse(address, REASON_MALFORMED);
-          return;
-        }
-        return this._refuse(address, REASON_UNKNOWN);
-    }
+    const refused = g.verb(element, (reply) => this._deliver(reply));
+    if (refused) return this._refuse(address, refused);
+    if (address === clockworkSys("gamepad/notify/subscribe"))
+      this._ack(clockworkSys("gamepad/notify/subscribe.reply"), args);
   }
 }
