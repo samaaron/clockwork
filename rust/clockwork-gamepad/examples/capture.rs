@@ -9,7 +9,7 @@ use clockwork_gamepad::backend::GamepadIo;
 
 fn main() {
     std::thread::spawn(move || {
-        let mut io = GamepadIo::new().expect("gamepad backend init");
+        let mut io = GamepadIo::open().expect("gamepad backend init");
         println!("polling — press buttons (ctrl-c to quit)…");
         loop {
             for out in io.poll(Duration::from_millis(4)) {

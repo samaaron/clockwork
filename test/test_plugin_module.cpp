@@ -13,9 +13,11 @@
  */
 #include <catch2/catch_test_macros.hpp>
 
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <string>
+#include <thread>
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -186,4 +188,43 @@ TEST_CASE("plugin module: engines in two modules, each with a Clockwork of its o
     }
     std::error_code ignored;
     fs::remove(copy, ignored);
+}
+
+// ── Unloading a module whose engine took game controllers ──────────────────────
+
+// A host unloads a plugin's module once the plugin's instances are closed:
+// pluginval does between its tests, and a DAW may when the last instance goes.
+// Nothing the engine started may be running by then, since a thread still in
+// the module's code faults when it next runs. An engine with game controllers
+// used to leave three such threads on Windows: Clockwork's gamepad poll thread,
+// which ran for the life of the process, and two of the gamepad library's. The
+// host crashed 2 ms after the unload (pluginval, 3 December 2026).
+//
+// What this case can catch depends on the loader. Windows unmaps the module,
+// and there the case crashes without the fix. macOS keeps an image that has
+// thread-local variables mapped after dlclose, as this one has, so there the
+// case shows only that the engine opens and closes inside a module. On Linux
+// the gamepad library's hotplug thread stays (clockwork_embed.h), asleep in
+// the kernel until a controller is plugged in, so the case cannot show that
+// limit. That the poll thread has ended when the last engine closes is tested
+// on every platform in rust/clockwork-gamepad/src/ffi.rs.
+TEST_CASE("plugin module: a module can be unloaded after its engine with game controllers is closed",
+          "[plugin][module][gamepad]") {
+    const fs::path copy = copyOf(CLOCKWORK_TEST_PLUGIN);
+    int made = -100;
+    {
+        Module module(copy, false);
+        REQUIRE(module.handle != nullptr);
+        const auto engine = reinterpret_cast<int (*)()>(module.find("clockwork_test_plugin_gamepad_engine"));
+        REQUIRE(engine != nullptr);
+        made = engine();
+    }   // the module is closed here, and unloaded where the loader does that
+    std::error_code ignored;
+    fs::remove(copy, ignored);
+    if (made == 0) SKIP("this build has no gamepad subsystem");
+    REQUIRE(made == 1);
+    // A thread left behind runs again when its sleep ends: the gamepad poll
+    // thread's longest was 250 ms. Past that, with nothing faulting, none is left.
+    std::this_thread::sleep_for(std::chrono::milliseconds(600));
+    SUCCEED("the process is still running after the module was unloaded");
 }

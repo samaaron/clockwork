@@ -1551,7 +1551,9 @@ void ClockworkEngine::shutdown() {
     // Tear down the gamepad subsystem before mEgress for the same reason:
     // clockwork_gamepad_destroy deregisters the host callback (synchronising on the
     // emission lock), so no gamepad callback can fire into mEgress after this
-    // returns. The subsystem's poll thread itself is process-global and parks.
+    // returns. The subsystem's poll thread is the process's: the last engine
+    // to shut down stops it and waits for it to end, so that a host which has
+    // closed its engines can unload the module (rust/clockwork-gamepad ffi.rs).
 #ifdef CLOCKWORK_GAMEPAD
     mGamepadControl.shutdown();
 #endif

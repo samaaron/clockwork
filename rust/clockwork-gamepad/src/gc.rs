@@ -85,9 +85,9 @@ pub struct GamepadIo {
 }
 
 impl GamepadIo {
-    /// `Result` so the poll loop is the same code for both backends; this
+    /// `Result` so the poll loop is the same code for every backend; this
     /// one has nothing that can fail.
-    pub fn new() -> Result<Self, std::convert::Infallible> {
+    pub fn open() -> Result<Self, std::convert::Infallible> {
         // The engine process is never the focused app, so without
         // setShouldMonitorBackgroundEvents the framework reports controllers
         // but withholds their input. The call must run on the main queue: on
@@ -105,6 +105,10 @@ impl GamepadIo {
         }
         Ok(GamepadIo { pads: Pads::new(), tick: 0 })
     }
+
+    /// The poll thread is stopping. Nothing here outlives it: the controllers
+    /// kept are released as this is dropped.
+    pub fn close(self) {}
 
     /// Pace at `timeout`, then re-read every pad's cached elements through
     /// the shared pads (with a periodic hotplug reconciliation).

@@ -5,7 +5,8 @@
  * be (clockwork_plugin_module, src/clockwork_plugin.h): one entry point, and
  * Clockwork inside, hidden. test_plugin_module.cpp loads two copies of it
  * into one process. The entry points after the first are for its case of two
- * modules' engines in one clock group.
+ * modules' engines in one clock group, and for its case of a module unloaded
+ * after an engine that took game controllers.
  */
 #include "clockwork_plugin.h"
 #include "clockwork_core.h"
@@ -103,4 +104,29 @@ CLOCKWORK_PLUGIN_ENTRY void clockwork_test_plugin_group_close(void* engine) {
     if (!e) return;
     clockwork_embed_close(e->embed);
     delete e;
+}
+
+// An engine that takes game controllers (CLOCKWORK_EMBED_GAMEPAD): attached,
+// rendered once and closed. 1 when all of that worked, 0 in a build with no
+// gamepad subsystem, negative for the step that failed. test_plugin_module.cpp
+// then unloads this module, so nothing this started may still be running.
+CLOCKWORK_PLUGIN_ENTRY int clockwork_test_plugin_gamepad_engine(void) {
+#ifndef CLOCKWORK_GAMEPAD
+    return 0;
+#else
+    ClockworkEmbedConfig cfg {};
+    cfg.struct_bytes      = sizeof cfg;
+    cfg.sample_rate       = 48000;
+    cfg.output_channels   = 2;
+    cfg.max_render_frames = kMostFrames;
+    cfg.flags             = CLOCKWORK_EMBED_GAMEPAD;
+    ClockworkStatus st = CLOCKWORK_OK;
+    ClockworkEmbed* embed = clockwork_embed_attach(&cfg, &st);
+    if (!embed) return -1;
+    std::vector<float> l(kMostFrames), r(kMostFrames);
+    float* out[] = { l.data(), r.data() };
+    const bool rendered = clockwork_embed_render(embed, out, 2, nullptr, 0, 128) == 128;
+    clockwork_embed_close(embed);
+    return rendered ? 1 : -2;
+#endif
 }

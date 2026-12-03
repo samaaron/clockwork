@@ -9,6 +9,7 @@
 //! renames a live one). All of this runs on the FFI shell's poll thread —
 //! gilrs itself never touches the audio thread.
 
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use gilrs::ff::{BaseEffect, BaseEffectType, Effect, EffectBuilder, Replay, Ticks};
@@ -33,12 +34,27 @@ pub struct GamepadIo {
     arrived: Vec<Out>,
 }
 
+/// The context the last poll thread left when it stopped, for the next one.
+/// gilrs starts a hotplug thread of its own with no way to stop it, so a
+/// context dropped and made again would leave that thread and its file
+/// descriptors behind every time. So one is made per process, and it is
+/// handed from each poll thread to the next.
+static PARKED: Mutex<Option<GamepadIo>> = Mutex::new(None);
+
 impl GamepadIo {
-    /// The error is boxed: `gilrs::Error` is a large enum, and the one
-    /// caller only checks for it.
-    pub fn new() -> Result<Self, Box<gilrs::Error>> {
-        let gilrs = Gilrs::new()?;
-        let mut io = GamepadIo { gilrs, pads: Pads::new(), rumble: Vec::new(), arrived: Vec::new() };
+    /// The context for a poll thread that is starting: the one the last
+    /// left, or a new one. The error is boxed: `gilrs::Error` is a large
+    /// enum, and the one caller only checks for it.
+    pub fn open() -> Result<Self, Box<gilrs::Error>> {
+        let mut io = match PARKED.lock().unwrap().take() {
+            Some(mut io) => {
+                // What happened while no poll thread ran is not news: the
+                // pads here now are told below.
+                while io.gilrs.next_event().is_some() {}
+                io
+            }
+            None => GamepadIo { gilrs: Gilrs::new()?, pads: Pads::new(), rumble: Vec::new(), arrived: Vec::new() },
+        };
         // Seed pads that were already connected at startup (gilrs also queues
         // Connected events for these on some platforms; connecting a pad
         // already here does nothing, so both paths are safe).
@@ -49,6 +65,16 @@ impl GamepadIo {
         }
         io.arrived = arrived;
         Ok(io)
+    }
+
+    /// The poll thread is stopping: rumble stops, the pads are forgotten
+    /// (the next poll thread tells the ones there are then), and the
+    /// context is kept for it.
+    pub fn close(mut self) {
+        self.rumble_stop("*");
+        self.pads = Pads::new();
+        self.arrived.clear();
+        *PARKED.lock().unwrap() = Some(self);
     }
 
     /// Drain pending gilrs events into [`Out`]s, blocking up to `timeout` for

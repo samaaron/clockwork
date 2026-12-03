@@ -157,7 +157,15 @@ ClockworkStatus clockwork_embed_device(const ClockworkEmbed* h, ClockworkEmbedDe
  * at attach. Everything else an attached engine is asked stays where it was:
  * the clock, what a client asks to be told and a host's MIDI are answered in
  * the render, in order with the audio. Without it an attached engine refuses
- * gamepad verbs, as one in a build with no gamepad subsystem does with it. */
+ * gamepad verbs, as one in a build with no gamepad subsystem does with it.
+ *
+ * The controllers are read on one thread for every engine in the process. It
+ * starts with the first engine that takes them, and closing the last such
+ * engine stops it and waits for it to end. On Windows and macOS nothing of
+ * the gamepad subsystem is running after that, so a host that has closed its
+ * engines can unload the module. On Linux the gamepad library (gilrs) keeps a
+ * hotplug thread that cannot be stopped, so a module that has taken game
+ * controllers there must stay loaded. */
 #define CLOCKWORK_EMBED_GAMEPAD 2u
 
 /* attach, with a control side (CLOCKWORK_EMBED_GAMEPAD): the host runs the
