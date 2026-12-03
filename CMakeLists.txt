@@ -634,6 +634,9 @@ set(CLOCKWORK_CORE_SOURCES
 # the ring reader. Neither mentions JUCE or ClockworkEngine.
 set(CLOCKWORK_NATIVE_SOURCES
     ${NATIVE_SRC}/OscEgress.cpp
+    # The control pass's drain of the control ring: a booted engine's and an
+    # attached one's alike.
+    ${NATIVE_SRC}/ControlRing.cpp
     ${WORKERS_SRC}/RingReader.cpp
     # A core's memory straight from the system, zeroed by giving pages back
     # (src/os_pages.h).

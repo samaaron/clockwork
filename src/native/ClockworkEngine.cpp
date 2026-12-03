@@ -27,6 +27,7 @@
 #include "OscBuilder.h"
 #include "osc/OscOutboundPacketStream.h"
 #include "RingBufferWriter.h"
+#include "ControlRing.h"
 #include "IngressCallCtx.h"
 #include "params/params.h"
 #include "workers/thread_name.h"
@@ -1301,50 +1302,28 @@ void ClockworkEngine::initEngine(const Config& cfg) {
     // immediate verb's time is now and it belongs to no block, so it has no
     // envelope. The NRT ring drain above carries the other kind: a control
     // verb fired by the scheduler on the audio thread.
-    {
-        uint8_t* const arena = clockwork::arena_base(mCore);
-        const clockwork::Layout& L = clockwork::layout_of(mCore);
-        auto* ctl   = reinterpret_cast<ControlRingCursors*>(arena + L.control_ring_start);
-        // A verb's answers pass through two rings that refuse a frame with
-        // no room: the engine's NRT egress ring, and, for a
-        // peer, that peer's reply ring (ShmTransport). Nothing paces the
-        // verbs in the control ring, so a run of verbs whose answers are
-        // larger than they are can fill the first, and a peer that reads
-        // slowly can fill the second; either way the answers (and the log
-        // line reporting the loss) are dropped. So a verb stays in the
-        // control ring while either ring lacks room for its answers
-        // (ring_drain.h, Retain), and the read that makes the room wakes the
-        // pass that handles it: the egress drain (clockwork_egress_nrt_room),
-        // or the peer's (peerAnswerRoom). A peer's room counts the answers
-        // still in the egress ring, which reach its reply ring next pass.
-        // The room required for one verb's answers is 16 KB where the ring
-        // has it; a smaller ring (a small profile) requires all it has, so a
-        // verb then waits for an empty ring, which every pass drains to.
-        static_assert(clockwork::answerRoom(clockwork::kMaxNrtRingBytes) + clockwork::kMaxNrtRingBytes
-                          < SHM_PEER_REP_RING_SIZE,
-                      "a peer's verb waits for its answers' room plus a full egress ring, "
-                      "so a reply ring smaller than that would hold it forever");
-        const uint32_t answerRoom = clockwork::answerRoom(L.profile.nrt_out_ring_bytes);
-        mNrtGateway.addDrain(
-            arena + L.control_ring_start + CONTROL_RING_HEADER_SIZE,
-            CONTROL_RING_SIZE - CONTROL_RING_HEADER_SIZE, &ctl->head, &ctl->tail,
-            RingReader::OnMessageVerdict(
-            [this, answerRoom](uint32_t token, const uint8_t* d, uint32_t n, uint32_t) {
-                if (!clockwork_egress_nrt_room(mCore, answerRoom)) return ClockworkDrainVerdict::Retain;
-                // With a peer plane, the client is its peer and the answers
-                // go on to its reply ring: they wait for room there too. A
-                // plane nobody reads has the room.
-                if (auto* plane = mPeerPlane.load(std::memory_order_acquire))
-                    if (!peerAnswerRoom(mCore, plane, answerRoom))
-                        return ClockworkDrainVerdict::Retain;
-                DrainCallCtx cc{ token, {}, {} };
-                noteInFlightCommand(d, n);
-                mControlRoutes.ingest(d, n, &cc);
-                mInFlightCommand[0] = '\0';
-                return ClockworkDrainVerdict::Consume;
-            }),
-            {});
-    }
+    // The drain is every engine's (ControlRing.h): a verb waits in the ring
+    // for room for its answers in the NRT egress ring. Here the answers may go
+    // on to a second ring that refuses a frame with no room, a peer's reply
+    // ring (ShmTransport), which a peer that reads slowly can fill: so with a
+    // peer plane, where the client is its peer, a verb waits for room there
+    // too, and the peer's read makes it and wakes the pass (peerAnswerRoom). A
+    // peer's room counts the answers still in the egress ring, which reach its
+    // reply ring next pass. A plane nobody reads has the room.
+    static_assert(clockwork::answerRoom(clockwork::kMaxNrtRingBytes) + clockwork::kMaxNrtRingBytes
+                      < SHM_PEER_REP_RING_SIZE,
+                  "a peer's verb waits for its answers' room plus a full egress ring, "
+                  "so a reply ring smaller than that would hold it forever");
+    clockwork::drainControlRing(mNrtGateway, mCore,
+        [this](const DrainCallCtx& cc, const uint8_t* d, uint32_t n) {
+            noteInFlightCommand(d, n);
+            mControlRoutes.ingest(d, n, &cc);
+            mInFlightCommand[0] = '\0';
+        },
+        [this](uint32_t answerRoom) {
+            auto* plane = mPeerPlane.load(std::memory_order_acquire);
+            return plane && !peerAnswerRoom(mCore, plane, answerRoom);
+        });
 
     // MIDI clock out's periodic producer: every follower's pulses due within the
     // horizon, recorded once per pass. HERE rather than on ClockworkClock's session
