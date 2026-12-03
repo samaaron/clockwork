@@ -25,9 +25,9 @@
 #include "clock/clock_math.h"
 #include "core_state.h"
 #include "embed/ClockGroup.h"
+#include "TestBarrier.h"
 #include <algorithm>
 #include <atomic>
-#include <barrier>
 #include <memory>
 #include <thread>
 #include <cmath>
@@ -1637,7 +1637,7 @@ TEST_CASE("embed: engines of a clock group rendered at once, each on its own thr
     const int joinsAt[kEngines] = { 0, 0, 40, 41, 250 };
     const double origins[kEngines] = { 1000.0, 5000.25, 9000.5, 13000.75, 17000.0 };
     std::unique_ptr<Grouped> engines[kEngines];
-    std::barrier go(kEngines + 1), done(kEngines + 1);
+    test_barrier::Barrier go(kEngines + 1), done(kEngines + 1);
     std::atomic<int> cycle { 0 };
     std::atomic<bool> finished { false };
     std::atomic<int> refused { 0 };

@@ -34,13 +34,13 @@
  */
 #include "LanesFixture.h"
 #include "OscTestUtils.h"
+#include "TestBarrier.h"
 #include "lanes/lanes.h"
 #include "metrics_schema.h"
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <atomic>
-#include <condition_variable>
 #include <coroutine>
 #include <cstddef>
 #include <cstdint>
@@ -50,7 +50,6 @@
 #include <exception>
 #include <fstream>
 #include <memory>
-#include <mutex>
 #include <random>
 #include <sstream>
 #include <string>
@@ -62,41 +61,7 @@ namespace {
 
 using lanes_test::Lane;
 
-// A barrier whose ordering ThreadSanitizer sees. libc++'s std::barrier runs
-// its arrival tree inside libc++.dylib, which no sanitizer build instruments,
-// so what it orders reads as a race; a mutex and a condition variable are
-// intercepted wherever they are.
-class Barrier {
-public:
-    explicit Barrier(size_t parties) : parties_(parties) {}
-    void arrive_and_wait() {
-        std::unique_lock<std::mutex> lk(m_);
-        const size_t phase = phase_;
-        if (++arrived_ == parties_) {
-            arrived_ = 0;
-            ++phase_;
-            cv_.notify_all();
-            return;
-        }
-        cv_.wait(lk, [&] { return phase_ != phase; });
-    }
-    // Arrive for this phase and leave: one party fewer from the next.
-    void arrive_and_drop() {
-        const std::lock_guard<std::mutex> lk(m_);
-        --parties_;
-        if (arrived_ == parties_) {
-            arrived_ = 0;
-            ++phase_;
-            cv_.notify_all();
-        }
-    }
-private:
-    std::mutex m_;
-    std::condition_variable cv_;
-    size_t parties_;
-    size_t arrived_ = 0;
-    size_t phase_ = 0;
-};
+using test_barrier::Barrier;
 
 // The guest's bulk memory on a lane beside others: enough for every
 // scenario's pool, a sixty-fourth of the desktop's figure.
