@@ -51,6 +51,7 @@ double TimeSource::settledResidual() const {
 
 double TimeSource::updateAudioThreadNTP(double samplePosition, double sampleRate, double wallNtp) {
     const double sampleOffsetSec = samplePosition / sampleRate;
+    mCountRate = sampleRate;
     const double global = globalOffsetSeconds();
 
     // Freewheel: pure sample-derived NTP, no wall-clock drift IIR. The headless
@@ -146,13 +147,15 @@ void TimeSource::resetAudioThreadTime(double samplePosition, double sampleRate, 
     // no wall clock in it at all: the first start puts frame 0 at the origin,
     // and every later one goes on from where the rendering ended (`renderedFrames`
     // on the old count), so a restart's frame 0 is the next instant, never the
-    // origin again — time going back would hold everything scheduled.
+    // origin again — time going back would hold everything scheduled. Those
+    // frames are time at the rate they were rendered at, which a host that
+    // has changed its rate is no longer at.
     const uint64_t originBits = mFreewheelOriginBits.load(std::memory_order_relaxed);
     double newBaseNTP = 0.0;
     if (mFreewheelClock.load(std::memory_order_relaxed) && originBits != 0) {
         newBaseNTP = mFreewheelAnchored.exchange(true, std::memory_order_relaxed)
             ? bitsToDouble(mBaseNTPBits.load(std::memory_order_relaxed))
-                  + renderedFrames / sampleRate - sampleOffsetSec
+                  + renderedFrames / (mCountRate > 0.0 ? mCountRate : sampleRate) - sampleOffsetSec
             : bitsToDouble(originBits);
     } else {
         newBaseNTP = wall(wallNtp) - sampleOffsetSec;

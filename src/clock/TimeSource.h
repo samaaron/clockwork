@@ -172,6 +172,9 @@ private:
     uint32_t              mSettleCount{clockwork::kAnchorSettleBlocks};
     double                mTakeUpSec{0.0};
     double                mLastSamplePos{0.0};
+    // The rate of the count of frames the clock was last given a block of:
+    // what the frames rendered on it were rendered at. Audio thread only.
+    double                mCountRate{0.0};
     // IIR-smoothed audio-thread NTP. Bit-pattern in uint64 because
     // std::atomic<double> isn't lock-free everywhere.
     std::atomic<uint64_t> mBaseNTPBits{0};

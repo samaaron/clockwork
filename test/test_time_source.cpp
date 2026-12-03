@@ -357,6 +357,29 @@ TEST_CASE("TimeSource: freewheel ignores the wall clock entirely",
     }
 }
 
+// A host that changes its sample rate starts its count of frames again. The
+// frames a clock counted before are time at the rate they were rendered at:
+// divided by the new rate, ten minutes at 48 kHz became nearly eleven at
+// 44.1 kHz, and the clock was 53 s ahead of everything scheduled against it.
+TEST_CASE("TimeSource: a clock that counts frames goes on from the time it reached when its rate changes",
+          "[TimeSource]") {
+    TimeSource ts;
+    ts.setFreewheelClock(true, 1000.0);
+    ts.resetAudioThreadTime(0.0, 48000.0, 0.0);
+    double ntp = 0.0;
+    for (double frame = 0.0; frame < 48000.0; frame += 64.0) ntp = ts.updateAudioThreadNTP(frame, 48000.0, 0.0);
+    REQUIRE(ntp == Approx(1000.0 + (48000.0 - 64.0) / 48000.0).margin(1e-9));
+
+    // Its audio starts again at 44.1 kHz with the count at 0: the 48000 frames rendered were one second.
+    ts.resetAudioThreadTime(0.0, 44100.0, 0.0, 48000.0);
+    CHECK(ts.updateAudioThreadNTP(0.0, 44100.0, 0.0) == Approx(1001.0).margin(1e-9));
+    CHECK(ts.updateAudioThreadNTP(44100.0, 44100.0, 0.0) == Approx(1002.0).margin(1e-9));
+
+    // And at the same rate, as before.
+    ts.resetAudioThreadTime(0.0, 44100.0, 0.0, 88200.0);
+    CHECK(ts.updateAudioThreadNTP(0.0, 44100.0, 0.0) == Approx(1003.0).margin(1e-9));
+}
+
 TEST_CASE("TimeSource: the drift line stays quiet while an anchor settles, and is "
           "said once it has", "[TimeSource][DriftLog]") {
     ClockRig rig;
