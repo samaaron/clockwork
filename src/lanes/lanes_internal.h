@@ -23,6 +23,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include "../clockwork_core.h"
 
@@ -61,6 +62,35 @@ void clockwork_egress_nrt_want_room(ClockworkCore* core);
    (clockwork_ring_give_back): wakes the control pass if it holds work for
    room in the ring (clockwork_control_wake). */
 void clockwork_egress_nrt_room_made(ClockworkCore* core);
+
+/* One verb onto the control ring (lanes.h), whether or not the engine serves
+   it: for the audio thread of an engine whose control pass drains the ring
+   and takes what the audio thread hands it (embed/EmbedControl.h). The
+   writer every ring has (RingBufferWriter): a ring with no room refuses, and
+   nothing here blocks or allocates. It wakes nobody: the audio thread wakes
+   its pass once, at the end of its render. False when the ring has no room,
+   or before the engine's memory is laid out. */
+bool clockwork_control_ring_write(ClockworkCore* core, const uint8_t* osc, uint32_t len, uint32_t token);
+
+/* The control side of a host that ticks the engine itself and answers some
+   verbs off the audio thread (an attached engine that asked for a subsystem
+   which needs one: embed/EmbedControl.h). A /clockwork/ verb the audio thread
+   does not answer is OFFERED to it, on the audio thread, before it is
+   refused or forwarded to a host's front (clockwork_host_forward_route):
+   true when the verb is the control side's, which has then put it on the
+   control ring for its pass, or counted it dropped; false for a verb that is not, which
+   goes on as it would have. The liveness verbs are never offered: the audio
+   thread answers them whoever is listening. `offer` never blocks, allocates
+   or locks.
+
+   One pointer, so the audio thread always calls a function with its own
+   context. Set before the first tick and cleared (NULL) after the last; the
+   struct outlives both. */
+typedef struct ClockworkControlSide {
+    bool (*offer)(void* ctx, const void* call_ctx, const uint8_t* osc, size_t len);
+    void* ctx;
+} ClockworkControlSide;
+void clockwork_control_side(ClockworkCore* core, const ClockworkControlSide* side);
 
 /* Block until the engine has said something since `*seen` — a block that
    wrote the RT egress ring, an NRT egress write, or clockwork_egress_wake —

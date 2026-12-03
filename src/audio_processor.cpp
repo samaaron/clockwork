@@ -93,6 +93,10 @@ void clockwork_host_forward(ClockworkCore* core, int on) {
     r->host_forward.store(on != 0, std::memory_order_release);
     install_host_emitter(core, *r, on != 0);
 }
+void clockwork_control_side(ClockworkCore* core, const ClockworkControlSide* side) {
+    if (clockwork::Routing* r = clockwork::routing(core))
+        r->control_side.store(side, std::memory_order_release);
+}
 int clockwork_host_forwards(ClockworkCore* core) {
     const clockwork::Routing* r = clockwork::routing(core);
     return r && r->host_forward.load(std::memory_order_acquire) ? 1 : 0;
@@ -4288,10 +4292,17 @@ bool clockwork_sched_flush_route(void* routeCtx, const void* callCtx,
 // The liveness verbs are answered here regardless: proving this thread is
 // alive is half of what they are for, and a host that has gone away must not
 // take ping with it.
+//
+// A host that ticks the engine itself may have a control side as well or
+// instead (Routing::control_side): a pass of its own, off this thread, for the
+// verbs of a subsystem it asked for. It is offered each verb first and takes
+// only its own, so everything else about such a host is as it was.
 bool clockwork_host_forward_route(void* routeCtx, const void* callCtx,
                                   const uint8_t* data, std::size_t len) {
     clockwork::CoreState* const st = clockwork::state(static_cast<ClockworkCore*>(routeCtx));
-    if (!st || !st->routing.host_forward.load(std::memory_order_acquire))
+    const ClockworkControlSide* const side = st ? st->routing.control_side.load(std::memory_order_acquire) : nullptr;
+    const bool forwards = st && st->routing.host_forward.load(std::memory_order_acquire);
+    if (!side && !forwards)
         return clockwork_clockwork_sys_route(routeCtx, callCtx, data, len);
 
     auto* cc = static_cast<const DrainCallCtx*>(callCtx);
@@ -4300,12 +4311,21 @@ bool clockwork_host_forward_route(void* routeCtx, const void* callCtx,
     const auto* clockState = base
         ? reinterpret_cast<const ClockworkClockState*>(base + CLOCK_STATE_START)
         : nullptr;
-    switch (handle_clockwork_sys_rt(data, static_cast<uint32_t>(len),
-                [st, token](const uint8_t* d, uint32_t n) { emit_osc_out(*st, token, d, n); },
+    const auto reply = [st, token](const uint8_t* d, uint32_t n) { emit_osc_out(*st, token, d, n); };
+    switch (handle_clockwork_sys_rt(data, static_cast<uint32_t>(len), reply,
                 clockState, arenaInstanceGeneration(base))) {
         case ClockworkSysRt::NotClaimed:  return false;
         case ClockworkSysRt::Answered:    return true;
         case ClockworkSysRt::UnknownVerb: break;
+    }
+
+    // A control side takes its own verbs across to its pass. What is not its
+    // own is the front's, or nobody's: refused here, as with no control side.
+    if (side && side->offer(side->ctx, callCtx, data, len)) return true;
+    if (!forwards) {
+        clockwork_sys_refuse(data, static_cast<uint32_t>(len), CLOCKWORK_REFUSED_UNKNOWN,
+                             arenaInstanceGeneration(base), reply);
+        return true;
     }
 
     const RingPart verb{ data, static_cast<uint32_t>(len) };

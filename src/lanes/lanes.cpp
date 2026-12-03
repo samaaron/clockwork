@@ -118,6 +118,23 @@ static void refuse_no_instance(ClockworkCore* core, const uint8_t* base, const u
         });
 }
 
+// One verb onto the control ring of the arena at `base`. False when the ring
+// has no room for it.
+static bool control_ring_write(ClockworkCore* core, uint8_t* base, const uint8_t* osc, uint32_t len, uint32_t token) {
+    const uint32_t control = clockwork::layout_of(core).control_ring_start;
+    auto* ctl = reinterpret_cast<ControlRingCursors*>(base + control);
+    return RingBufferWriter::write(
+        base + control + CONTROL_RING_HEADER_SIZE,
+        CONTROL_RING_SIZE - CONTROL_RING_HEADER_SIZE,
+        &ctl->head, &ctl->tail, &ctl->sequence, &ctl->write_lock,
+        osc, len, token);
+}
+
+bool clockwork_control_ring_write(ClockworkCore* core, const uint8_t* osc, uint32_t len, uint32_t token) {
+    uint8_t* const base = clockwork::laid_out_base(core);
+    return base && osc && len != 0 && control_ring_write(core, base, osc, len, token);
+}
+
 InRingWrite clockwork_ingress_write_status(ClockworkCore* core, const uint8_t* osc, uint32_t len, uint32_t token) {
     uint8_t* const base = clockwork::laid_out_base(core);
     if (!clockwork::ingress(core) || !base || !osc || len == 0)
@@ -129,13 +146,7 @@ InRingWrite clockwork_ingress_write_status(ClockworkCore* core, const uint8_t* o
     // reads from the same bytes, so a client in any process does the same.
     const uint32_t flags = cursors->status_flags.load(std::memory_order_acquire);
     if ((flags & STATUS_CONTROL_SERVED) && clockwork_sys_control_takes(osc, len)) {
-        const uint32_t control = clockwork::layout_of(core).control_ring_start;
-        auto* ctl = reinterpret_cast<ControlRingCursors*>(base + control);
-        if (!RingBufferWriter::write(
-                base + control + CONTROL_RING_HEADER_SIZE,
-                CONTROL_RING_SIZE - CONTROL_RING_HEADER_SIZE,
-                &ctl->head, &ctl->tail, &ctl->sequence, &ctl->write_lock,
-                osc, len, token))
+        if (!control_ring_write(core, base, osc, len, token))
             return InRingWrite::Full;
         clockwork_control_wake(core);
         return InRingWrite::Written;

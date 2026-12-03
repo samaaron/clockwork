@@ -1207,7 +1207,9 @@ if(CLOCKWORK_MIDI)
     endif()
 endif()
 if(CLOCKWORK_GAMEPAD)
-    target_sources(clockwork PRIVATE ${NATIVE_SRC}/GamepadControl.cpp)
+    target_sources(clockwork PRIVATE ${NATIVE_SRC}/GamepadControl.cpp
+        # The control side an attached engine has when it asks for game controllers.
+        ${CLOCKWORK_SRC}/embed/EmbedControl.cpp)
     target_include_directories(clockwork PUBLIC ${CLOCKWORK_RUST_DIR}/clockwork-gamepad/cpp)
     target_compile_definitions(clockwork PUBLIC CLOCKWORK_GAMEPAD=1)
     if(APPLE)

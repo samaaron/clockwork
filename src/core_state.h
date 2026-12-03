@@ -104,6 +104,8 @@ class ClockworkClock;
 class LinkAudioHost;
 class MidiClockOut;
 
+struct ClockworkControlSide;   // lanes_internal.h
+
 namespace clockwork {
 
 // Writing both egress rings, draining them in this process, and telling a
@@ -182,6 +184,10 @@ struct Routing {
     // forwarded to the host rather than refused
     // (clockwork_host_forward_route): the host's to set.
     std::atomic<bool> host_forward{kHostForwardsByDefault};
+    // The control side of a host that ticks the engine itself, when it has
+    // one (lanes_internal.h, clockwork_control_side): offered each verb the
+    // audio thread does not answer, before host_forward decides the rest.
+    std::atomic<const ClockworkControlSide*> control_side{nullptr};
     // The RT egress as a reply channel, for the audio-thread clock routes
     // of a host whose clock is the engine's (CLOCKWORK_WORKLET_CLOCK).
     ReplyChannel rt_reply;

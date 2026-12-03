@@ -176,6 +176,14 @@ ClockworkEmbed* clockwork_embed_attach(const ClockworkEmbedConfig* config, Clock
         return nullptr;
     }
     h->ownsClient = true;
+    // The client reads the NRT-out ring as well as the audio thread's
+    // (clockwork_client_poll), so a line written off the ticking thread goes
+    // there, and the audio thread's ring keeps its one writer.
+    if (clockwork::CoreState* st = clockwork::state(core))
+        st->egress.nrt_drained.store(true, std::memory_order_relaxed);
+#ifdef CLOCKWORK_GAMEPAD
+    h->control = EmbedControl::make(core, config->flags);
+#endif
     // This host's audio starts now: the next block re-anchors the clock.
     audioStarts(h);
     fail(status, CLOCKWORK_OK);
@@ -191,7 +199,14 @@ ClockworkStatus clockwork_embed_reconfigure(ClockworkEmbed* h, const ClockworkEm
     // Audio coming back to the engine that is up (docs/RESTARTS.md): the
     // instance carries on, is told, or is built again. The lanes and the
     // guest's options are the ones it was attached with.
+    // The control pass stands still while the core is built again.
+#ifdef CLOCKWORK_GAMEPAD
+    if (h->control) h->control->pause();
+#endif
     initCore(h, config);
+#ifdef CLOCKWORK_GAMEPAD
+    if (h->control) h->control->resume();
+#endif
     if (!fit(h, config)) return CLOCKWORK_E_NOMEM;
     // This host's audio starts again now: the next block re-anchors the clock.
     audioStarts(h);
@@ -364,6 +379,10 @@ uint32_t clockwork_embed_render(ClockworkEmbed* h,
         h->outCount -= chunk;
         done += chunk;
     }
+#ifdef CLOCKWORK_GAMEPAD
+    // What the ticks handed the control side, it takes now.
+    if (h->control) h->control->rendered();
+#endif
     h->lastRender = done;
     return done;
 }
@@ -416,9 +435,26 @@ ClockworkStatus clockwork_embed_midi_stats(const ClockworkEmbed* h, ClockworkEmb
     return CLOCKWORK_OK;
 }
 
+uint32_t clockwork_embed_control_pass(ClockworkEmbed* h) {
+#ifdef CLOCKWORK_GAMEPAD
+    if (h && h->control) return h->control->pass() ? 1u : 0u;
+#endif
+    (void)h;
+    return 0;
+}
+
 void clockwork_embed_close(ClockworkEmbed* h) {
     if (!h) return;
-    if (h->ownsClient && h->client) clockwork_client_close(h->client);
+#ifdef CLOCKWORK_GAMEPAD
+    // The control side before the client and the core its answers go to.
+    h->control.reset();
+#endif
+    if (h->ownsClient && h->client) {
+        // Nobody reads the NRT-out ring from here on.
+        if (clockwork::CoreState* st = clockwork::state(h->core))
+            st->egress.nrt_drained.store(false, std::memory_order_relaxed);
+        clockwork_client_close(h->client);
+    }
     if (h->closeEngine) h->closeEngine(h->engine);
     clockwork_core_close(h->core);
     delete h;

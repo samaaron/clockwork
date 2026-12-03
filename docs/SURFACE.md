@@ -147,6 +147,19 @@ process sets `Config::hostDrivesControl` and calls
 starts no thread for it — the same way `Config::hostDrainsEgress` makes the
 host the consumer of the egress rings.
 
+An engine its host ticks (`clockwork_embed_attach`) answers on the audio
+thread, inside the render: the clock, what a client asks to be told, a
+host's MIDI. It has no control pass unless it asks for a subsystem that needs
+one, which game controllers do (`CLOCKWORK_EMBED_GAMEPAD`). Then it has the
+same pass, draining the same control ring by the same drain
+(`native/ControlRing.h`), with one difference: it does not SERVE the ring.
+Its client's verbs all ride the in ring, in order with one another, and the
+audio thread puts on the control ring the ones the pass has a handler for
+(`embed/EmbedControl.h`); every other verb is answered or refused in the
+render, as it is with no pass. The engine starts a thread for the pass at
+attach, or the host runs it (`CLOCKWORK_EMBED_HOST_CONTROL`,
+`clockwork_embed_control_pass`), as a booted engine's host may.
+
 On the web there is no pass to run: the worklet has no NRT thread, and no
 device to answer a MIDI or gamepad verb with — Web MIDI and the Gamepad API
 exist on the main thread only. So the audio thread FORWARDS every verb it

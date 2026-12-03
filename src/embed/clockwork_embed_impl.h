@@ -6,6 +6,9 @@
 #include "clockwork_core.h"
 #include "clockwork_embed.h"
 #include "clock/host_transport.h"   // HostWord
+#ifdef CLOCKWORK_GAMEPAD
+#include "embed/EmbedControl.h"
+#endif
 #include <array>
 #include <cstdint>
 #include <memory>
@@ -54,6 +57,13 @@ struct ClockworkEmbed {
     // The attach path's core, made and closed by this handle. A booted
     // handle's core is its engine's.
     ClockworkCore* core = nullptr;
+
+#ifdef CLOCKWORK_GAMEPAD
+    // The attach path's control side, when it asked for a subsystem that
+    // needs one (CLOCKWORK_EMBED_GAMEPAD); null otherwise, and on a booted
+    // handle, whose engine has its own.
+    std::unique_ptr<EmbedControl> control;
+#endif
 
     // The attach path's bulk lanes (docs/MEMORY.md), the assets area then the
     // returns area in one allocation, untouched until a client writes them;

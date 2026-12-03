@@ -124,6 +124,24 @@ ClockworkStatus clockwork_embed_device(const ClockworkEmbed* h, ClockworkEmbedDe
  * on DirectSound a second stream on its own clock beside the output's. */
 #define CLOCKWORK_EMBED_NO_INPUT 1u
 
+/* attach: game controllers. A booted engine answers /clockwork/gamepad/ and
+ * tells its client what the machine's controllers do, on its control pass.
+ * With this an attached engine does the same, by the same code: the audio
+ * thread hands the control side the gamepad verbs it cannot answer itself,
+ * and they are answered off the audio thread, on a thread the engine starts
+ * at attach. Everything else an attached engine is asked stays where it was:
+ * the clock, what a client asks to be told and a host's MIDI are answered in
+ * the render, in order with the audio. Without it an attached engine refuses
+ * gamepad verbs, as one in a build with no gamepad subsystem does with it. */
+#define CLOCKWORK_EMBED_GAMEPAD 2u
+
+/* attach, with a control side (CLOCKWORK_EMBED_GAMEPAD): the host runs the
+ * control pass itself, with clockwork_embed_control_pass, and the engine
+ * starts no thread for it. For a host that owns its threads, and for one that
+ * renders from the frame count (time_origin_ntp), where what is answered
+ * when must not depend on a thread's timing. */
+#define CLOCKWORK_EMBED_HOST_CONTROL 4u
+
 /* Bring an engine up on the audio device and let it tick itself. NULL with
  * `status` on refusal: E_ABSENT when this build has no device layer, E_PERM
  * where a process holds one engine and has it, E_ARG for a config it cannot
@@ -234,6 +252,16 @@ ClockworkStatus clockwork_embed_midi_in(ClockworkEmbed* h, const uint8_t* bytes,
 uint32_t        clockwork_embed_midi_out(ClockworkEmbed* h, ClockworkEmbedMidi* events, uint32_t capacity);
 /* E_ARG for a booted handle or a struct too small to fill. */
 ClockworkStatus clockwork_embed_midi_stats(const ClockworkEmbed* h, ClockworkEmbedMidiStats* stats);
+
+/* ONE pass of an attached engine's control side, on the calling thread, for a
+ * host that runs it (CLOCKWORK_EMBED_HOST_CONTROL): every verb the audio
+ * thread has handed over since the last pass, answered. One thread at a time,
+ * never the one that renders, and not while clockwork_embed_reconfigure or
+ * clockwork_embed_close runs. Never blocks: a pass with nothing to do returns
+ * at once. 1 when a pass ran; 0 when there is none to run: a booted handle
+ * (its engine runs its own), an engine with no control side, or one whose
+ * own thread runs the pass. */
+uint32_t clockwork_embed_control_pass(ClockworkEmbed* h);
 
 /* Release: a booted engine closes its device and shuts down; an attached
  * one detaches. The client is closed with it. */
