@@ -272,6 +272,7 @@ jobs:
       # script runs locally before a push.
       - name: Install ffmpeg
         if: matrix.platform == 'linux-x64'
+        timeout-minutes: 10
         run: sudo apt-get install -y ffmpeg
       - name: Every sample Sonic Pi ships, the whole way round
         if: matrix.platform == 'linux-x64'
