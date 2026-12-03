@@ -21,6 +21,7 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <unistd.h>
 #endif
 
 namespace {
@@ -55,9 +56,19 @@ struct Module {
 };
 
 // A second copy of the module under another name, so the loader maps a
-// second image rather than handing the first back.
+// second image rather than handing the first back. The name is this
+// process's own. The cases here are run as processes of their own, side by
+// side (ctest), and with one name between them a case wrote its copy over
+// the copy another had loaded: Windows refuses that, and elsewhere it
+// changes a module under the process running it.
 fs::path copyOf(const fs::path& module) {
-    const fs::path copy = fs::temp_directory_path() / ("clockwork_test_plugin_copy" + module.extension().string());
+#if defined(_WIN32)
+    const unsigned long process = GetCurrentProcessId();
+#else
+    const unsigned long process = static_cast<unsigned long>(getpid());
+#endif
+    const fs::path copy = fs::temp_directory_path()
+        / ("clockwork_test_plugin_copy_" + std::to_string(process) + module.extension().string());
     fs::copy_file(module, copy, fs::copy_options::overwrite_existing);
     return copy;
 }
