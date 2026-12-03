@@ -270,10 +270,19 @@ jobs:
       # ffmpeg and compared, played through the pumped engine, written back
       # out and read by both. One platform is enough for files; the same
       # script runs locally before a push.
+      # A mirror can stall mid-download and hold the job until its own limit.
+      # Each try gets three minutes; what one try fetched stays in apt's cache
+      # for the next, and a try cut off while unpacking is finished first.
       - name: Install ffmpeg
         if: matrix.platform == 'linux-x64'
         timeout-minutes: 10
-        run: sudo apt-get install -y ffmpeg
+        run: |
+          for try in 1 2 3; do
+            sudo timeout 180 apt-get install -y ffmpeg && exit 0
+            echo "::warning::apt-get install ffmpeg: try $try did not finish"
+            sudo dpkg --configure -a
+          done
+          exit 1
       - name: Every sample Sonic Pi ships, the whole way round
         if: matrix.platform == 'linux-x64'
         run: scripts/check-samples.sh
