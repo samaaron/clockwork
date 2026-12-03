@@ -100,7 +100,8 @@ test("the crates follow the platform", () => {
   assert.ok(!names("macos-arm64").has("gilrs"), "macOS uses the GameController framework, not gilrs");
   assert.ok(names("macos-arm64").has("coremidi"), "macOS: coremidi");
   assert.ok(names("windows-x64").has("windows-sys"), "windows: windows-sys");
-  assert.ok(names("windows-x64").has("rusty-xinput"), "windows: xinput");
+  assert.ok(!names("windows-x64").has("gilrs") && !names("windows-x64").has("rusty-xinput"),
+    "Windows reads XInput directly, through windows-sys: neither gilrs nor its xinput crate");
   assert.ok(!names("linux-x64").has("windows-sys"), "linux without windows-sys");
   assert.ok(names("web").has("wasm-bindgen"), "web: wasm-bindgen");
   assert.ok(!names("web").has("alsa") && !names("web").has("coremidi"), "web without a native MIDI backend");

@@ -70,6 +70,7 @@ shared | clockwork_audio_file.cpp: (anonymous namespace)::gDecodeLimit | the cli
 shared | ClockworkEngine.cpp: (anonymous namespace)::g_defaultDrivers | the default drivers a test installs to keep every engine off real audio
 shared | ClockworkEngine.cpp: (anonymous namespace)::g_defaultDriversMutex | the default drivers a test installs to keep every engine off real audio
 shared | clockwork_gamepad::ffi::GLOBAL | the gamepad poller; its events fan out to every core
+shared only=linux | clockwork_gamepad::device::PARKED | the gilrs context a stopped poll thread leaves for the next: gilrs keeps a hotplug thread that cannot be stopped, so the process makes one context and never drops it
 test | clockwork_gamepad::ffi::SCRIPTED | the scripted pads a test plays (clockwork_gamepad_scripted_*); what they do fans out to every core, as a device's pads do
 shared | mem_region.cpp: clockwork::mem::(anonymous namespace)::g_arena | the memory provider over the process's memory; its first-fit allocator to be the TLSF
 shared | mem_region.cpp: clockwork::mem::(anonymous namespace)::g_arena_size | the memory provider over the process's memory; its first-fit allocator to be the TLSF
