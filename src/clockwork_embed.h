@@ -94,6 +94,31 @@ typedef struct ClockworkEmbedConfig {
                                     * any render speed. Use it for offline rendering and tests.
                                     * clockwork_embed_reconfigure does not reset it: the clock
                                     * continues from its current value. */
+    uint64_t    clock_group;       /* attach only. 0: this engine keeps its own clock and timeline.
+                                    * Otherwise the engines attached in this process with the same
+                                    * number keep ONE clock and start from ONE timeline, as the
+                                    * instances of a plugin in a DAW want: they then hear the same
+                                    * words from the host for the same frames, so their timelines
+                                    * stay the same, and they agree to the sample whether or not
+                                    * the host plays.
+                                    *
+                                    * The clock is a count of frames from an epoch: the first
+                                    * engine's to render, from the latest origin among the engines
+                                    * attached by then, so that no engine's time goes back. An
+                                    * engine that joins is put on that count, at the frame the
+                                    * others are at in the cycle it is first rendered in, and takes
+                                    * their timeline as it then is. Every engine's time for a frame
+                                    * is then the same number, and their blocks start on the same
+                                    * frames. To find its cycle a joining engine's first render is
+                                    * silence, and so are the frames of its second before the
+                                    * count's next block. It does the same again when it has not
+                                    * been rendered while the others were. From attach until then
+                                    * its time is the others' as it was at attach, standing still,
+                                    * so its own time_origin_ntp is used only while the group's
+                                    * count has not started.
+                                    *
+                                    * A grouped engine counts frames, as with time_origin_ntp, and
+                                    * with no origin given takes the wall clock at attach. */
 } ClockworkEmbedConfig;
 
 /* What a booted engine is actually running on: the driver and device that
@@ -180,6 +205,25 @@ uint32_t clockwork_embed_block_size(const ClockworkEmbed* h);
  * silence out and ignored in. Audio-thread safe: no allocation, no lock.
  * Returns the frames rendered, which is `frames` unless the handle was
  * booted (a device host renders itself) — then 0. */
+/* The host's own time for the next render's first frame, in seconds on any
+ * clock that every engine in the clock group is given readings of: the stamp
+ * a host hands a plugin with each block, where it hands one. An engine uses
+ * it only to tell which of the host's audio cycles a render is in, when it
+ * joins its group's clock. Not said, the engine reads the system's monotonic
+ * clock as the render is called, which finds the cycle in a host that calls
+ * its engines for a cycle one straight after another. E_ARG for a stamp that
+ * is not a time (below 0, or not a number). The audio thread's. */
+ClockworkStatus clockwork_embed_stamp(ClockworkEmbed* h, double seconds);
+
+/* Frame-count mode (time_origin_ntp, clock_group): the engine's time for the
+ * frame `frames` after the next one this host will be handed. 0 is that next
+ * frame; the size of a render is the time the render ends at. It is the
+ * engine's own clock, read and not worked out again by the host: an engine
+ * that joins a clock group is put on the group's count of frames, which is
+ * not the frames its own host has been handed. 0 for an engine that follows
+ * the wall clock, and for no handle. */
+double clockwork_embed_time(const ClockworkEmbed* h, uint32_t frames);
+
 uint32_t clockwork_embed_render(ClockworkEmbed* h,
                                 float* const* out, uint32_t out_channels,
                                 const float* const* in, uint32_t in_channels,

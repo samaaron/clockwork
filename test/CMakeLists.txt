@@ -387,7 +387,8 @@ clockwork_discover_tests(clockwork_tests)
 # so takes Catch2's own main rather than test_main.cpp, which does.
 if(CLOCKWORK_PLUGIN_MODULES)
     add_library(clockwork_test_plugin MODULE plugin_module.cpp)
-    clockwork_plugin_module(clockwork_test_plugin ENTRY clockwork_test_plugin_entry)
+    clockwork_plugin_module(clockwork_test_plugin ENTRY clockwork_test_plugin_entry
+        clockwork_test_plugin_group_attach clockwork_test_plugin_group_render clockwork_test_plugin_group_close)
     add_executable(clockwork_plugin_module_tests test_plugin_module.cpp)
     target_link_libraries(clockwork_plugin_module_tests PRIVATE Catch2::Catch2WithMain ${CMAKE_DL_LIBS})
     target_compile_definitions(clockwork_plugin_module_tests PRIVATE

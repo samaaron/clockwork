@@ -107,6 +107,222 @@ void audioStarts(ClockworkEmbed* h) {
     clockwork_audio_starts(h->core, h->fromFrames ? 0.0 : ntpNow(), h->fromFrames ? 0.0 : monoNow());
 }
 
+// ── A clock group (clockwork_embed.h, clock_group) ──────────────────────────────
+//
+// The engines of a group keep one clock: a count of frames from an epoch. The
+// time of frame p is epoch + p / rate, and every engine works it out from the
+// same epoch, the same rate and the same p, so it is the same number in each,
+// to the last bit. That is needed, not only neat: a guest that starts a sound
+// at the block holding its time starts it a block apart in two engines whose
+// times for a block boundary differ in the last bit of a double.
+//
+// The first engine to render starts the count, from its own origin. An engine
+// that joins is given the group's epoch as its origin and the group's count as
+// its own, which takes knowing which of the host's cycles its render is in:
+//
+//   - With each render an engine has a stamp: the host's time for it
+//     (clockwork_embed_stamp), or the monotonic clock as the render is called.
+//     The engines rendered in one cycle have stamps close together, and a
+//     cycle's are a cycle's length from the next's.
+//   - The first engine to render in a cycle begins it in the group
+//     (ClockGroup::begin): its stamp, and where its first frame is in the
+//     count.
+//   - An engine that joins notes one render, in silence, and is placed at the
+//     next. By then the group holds a cycle begun since the one that was
+//     latest when it noted, unless nobody else is being rendered. That cycle
+//     is the noted render's or the placing render's, whichever was called
+//     nearer its stamp, and that is where the engine is in the count.
+//
+// One render is not enough: an engine called first in its cycle finds the
+// cycle before as the latest, and how long ago that was called says nothing
+// certain when a host's cycles come unevenly.
+//
+// A placed engine starts its blocks where the group's are: the frames of the
+// render it is placed at that come before a block boundary of the count are
+// silence. So the engines tick the same blocks, at the same times.
+//
+// An engine joins again when the others have rendered cycles it was not asked
+// for. Each engine also gives the group its timeline when it moves, and an
+// engine that joins takes it. The audio thread's, all of it.
+
+using Joining = ClockworkEmbed::Joining;
+using GroupBlock = clockwork::ClockGroup::Block;
+
+// The renders an engine sits out, waiting for the count another engine has said it is starting, before it renders
+// on its own.
+constexpr uint32_t kRefusedRenders = 4;
+
+// The engine's count at the next frame its host will be handed.
+uint64_t servedOf(const ClockworkEmbed* h) { return h->rendered - h->outCount; }
+
+// Whether `block` is a cycle of the count this engine keeps.
+bool sameCount(const ClockworkEmbed* h, const GroupBlock& block) { return block.counts(h->origin, h->sampleRate); }
+
+// The engine's clock counts from `origin`. A clock that has run is anchored
+// afresh at its next block; one that has not is anchored at its first anyway.
+void setOrigin(ClockworkEmbed* h, double origin) {
+    h->origin = origin;
+    if (ClockworkClock* clock = clockwork::clock_of(h->core)) clock->setFreewheelClock(true, origin);
+    if (h->ticked) audioStarts(h);
+}
+
+// The engine's count becomes the group's: the next frame its host is handed
+// is frame `at` of the count from `epoch`. The frames before the count's next
+// block boundary are silence, already rendered, so the engine's blocks start
+// where the group's do.
+void place(ClockworkEmbed* h, double epoch, uint64_t at) {
+    const uint64_t was = servedOf(h);
+    const uint32_t pad = static_cast<uint32_t>((h->block - at % h->block) % h->block);
+    Ring outRing { h->outRing.data(), h->outChannels, h->capacity };
+    for (uint32_t c = 0; c < h->outChannels; ++c) std::memset(outRing.channel(c), 0, sizeof(float) * pad);
+    h->outHead = 0;
+    h->outCount = pad;
+    h->inHead = h->inCount = 0;
+    h->rendered = at + pad;
+    // What the host said for a frame of the old count, it said for the same frame of this render.
+    for (ClockworkEmbed::Said& said : h->said)
+        if (said.said) said.word.frame = said.word.frame - was + at;
+    h->origin = epoch;
+    if (ClockworkClock* clock = clockwork::clock_of(h->core)) clock->setFreewheelClock(true, epoch);
+    audioStarts(h);
+}
+
+// The engine's timeline becomes the group's, and its client is told as of any
+// move of it.
+void takeTimeline(ClockworkEmbed* h) {
+    clockwork::ClockGroup::Grid grid;
+    ClockworkClock* clock = clockwork::clock_of(h->core);
+    ClockworkClockState* state = clock ? clock->state() : nullptr;
+    if (!state || !h->group->timeline(grid) || !clockwork_timeline_meter_valid(grid.num, grid.den)) return;
+    state->setTempo(grid.bpm, grid.origin);
+    state->setTransport(grid.playing, grid.playingAt);
+    state->setMeter(grid.num, grid.den);
+    if (clockwork::CoreClock* cc = clockwork::core_clock(h->core))
+        cc->host_moved |= clockwork::kHostMovedTempo | clockwork::kHostMovedGrid | clockwork::kHostMovedTransport;
+    h->gaveTimeline   = true;
+    h->gaveGeneration = readClockworkClock(state).generation;
+    h->gavePlaying    = grid.playing;
+    h->gaveNum        = grid.num;
+    h->gaveDen        = grid.den;
+}
+
+// The engine's timeline, given to the group when it has moved since it was
+// last given.
+void giveTimeline(ClockworkEmbed* h) {
+    ClockworkClock* clock = clockwork::clock_of(h->core);
+    if (!clock || !clock->state()) return;
+    const ClockworkClockSnapshot now = readClockworkClock(clock->state());
+    if (h->gaveTimeline && now.generation == h->gaveGeneration && now.is_playing == h->gavePlaying
+        && now.meter_num == h->gaveNum && now.meter_den == h->gaveDen)
+        return;
+    h->group->setTimeline({ now.bpm, now.beat_origin_ntp, now.is_playing_at_ntp, now.is_playing, now.meter_num, now.meter_den });
+    h->gaveTimeline   = true;
+    h->gaveGeneration = now.generation;
+    h->gavePlaying    = now.is_playing;
+    h->gaveNum        = now.meter_num;
+    h->gaveDen        = now.meter_den;
+}
+
+// Begin, in the group, the cycle whose first frame is `position` of this
+// engine's count, unless an engine has.
+void beginCycle(ClockworkEmbed* h, double stamp, uint64_t position, uint32_t frames) {
+    GroupBlock latest;
+    const bool any = h->group->latest(latest);
+    if (any && sameCount(h, latest) && position < latest.position + (latest.frames + 1u) / 2u) return;
+    h->group->begin({ any ? latest.index + 1 : 0, stamp, position, frames, h->origin, h->sampleRate });
+}
+
+// Before a render of `frames`: whether the engine is on its group's clock and
+// renders. False: the render is silence (silent), and the engine is placed at
+// a later one.
+bool onGroupClock(ClockworkEmbed* h, uint32_t frames) {
+    clockwork::ClockGroup& group = *h->group;
+    const double rate = h->sampleRate;
+    const double stamp = h->stamped ? h->stamp : monoNow();
+    h->stamped = false;   // a stamp is for one render
+    const uint64_t served = servedOf(h);
+    GroupBlock latest;
+    // Cycles counted at another rate are no clock this engine can keep: a host that changes its rate starts again.
+    const bool running = group.latest(latest) && latest.rate == rate;
+
+    if (h->joining == Joining::In) {
+        // Another engine has started the count again, or the others have rendered cycles this engine was not
+        // asked for, so its count is behind theirs.
+        const bool left = running && (!sameCount(h, latest) || latest.position > served + frames + frames / 2u);
+        if (!left) {
+            beginCycle(h, stamp, served, frames);
+            return true;
+        }
+        h->joining = Joining::Out;
+    }
+
+    if (h->joining == Joining::Out) {
+        if (!running) {
+            // No clock is running at this rate. This engine's count is the group's if it is the first to say so;
+            // if another said so in this same cycle, its cycle is found at the next render. The count starts from
+            // the latest origin among the engines attached, so none of them goes back to join it.
+            if (!h->ticked && group.start() > h->origin) setOrigin(h, group.start());
+            GroupBlock other;
+            const bool any = group.latest(other);
+            if (!group.begin({ any ? other.index + 1 : 0, stamp, served, frames, h->origin, rate })) {
+                // Another engine said so first, and its cycle is there at the next render. If it never is, the
+                // record is not one an engine can start a count in (it is memory other processes can write): this
+                // engine then renders on its own count and stops waiting.
+                if (++h->refused < kRefusedRenders) return false;
+            }
+            h->refused = 0;
+            h->joining = Joining::In;
+            return true;
+        }
+        h->noted = { stamp, frames, served, latest };
+        h->joining = Joining::Noted;
+        return false;
+    }
+
+    // Noted. Where the noted render's first frame is in the group's count, and the cycle that says so:
+    const GroupBlock was = h->noted.latest;
+    GroupBlock by = was;
+    uint64_t notedAt = 0;
+    const bool begunSince = running && latest.index > was.index;
+    if (begunSince) {
+        // A cycle has been begun since. It is the noted render's or this one's: whichever was called nearer to it.
+        by = latest;
+        const bool noteds = std::abs(h->noted.stamp - latest.stamp) <= std::abs(stamp - latest.stamp);
+        notedAt = noteds || latest.position < h->noted.frames ? latest.position : latest.position - h->noted.frames;
+    } else {
+        // None has: the others are not being rendered. The noted render was in the latest cycle if it was called
+        // straight after it began, and otherwise as many cycles on as the host's clock says.
+        const double since = h->noted.stamp - was.stamp;
+        const double cycles = since < 0.25 * was.seconds() ? 0.0 : std::max(1.0, std::round(since / was.seconds()));
+        notedAt = was.position + static_cast<uint64_t>(cycles) * was.frames;
+    }
+    uint64_t at = notedAt + (served - h->noted.served);   // this render's first frame
+    if (!begunSince && !group.begin({ was.index + 1, stamp, at, frames, was.epoch, rate })) {
+        // Another engine began the next cycle as this one was about to: this render is in it.
+        if (group.latest(latest) && latest.rate == rate && latest.index > was.index) {
+            by = latest;
+            at = latest.position;
+        }
+    }
+    place(h, by.epoch, at);
+    takeTimeline(h);
+    h->joining = Joining::In;
+    beginCycle(h, stamp, at, frames);
+    return true;
+}
+
+// A render the engine sits out: silence, and its count moves on by it. What
+// was rendered and not yet served is dropped.
+void silent(ClockworkEmbed* h, float* const* out, uint32_t out_channels, uint32_t frames) {
+    for (uint32_t c = 0; c < out_channels; ++c)
+        if (out && out[c]) std::memset(out[c], 0, sizeof(float) * frames);
+    const uint64_t served = servedOf(h);
+    h->outHead = h->outCount = 0;
+    h->inHead = h->inCount = 0;
+    h->rendered = served + frames;
+    h->lastRender = frames;
+}
+
 } // namespace
 
 extern "C" {
@@ -142,11 +358,34 @@ ClockworkEmbed* clockwork_embed_attach(const ClockworkEmbedConfig* config, Clock
     // Frame-count mode: switch the core's clock to freewheel from the given
     // origin. Done once, at attach. setFreewheelClock resets the clock to the
     // origin, so reconfigure must not call it again.
-    if (config->time_origin_ntp != 0.0) {
+    // An engine in a clock group counts frames too, from the wall clock now
+    // when it was given no origin.
+    const double origin = config->time_origin_ntp != 0.0 ? config->time_origin_ntp
+                        : config->clock_group != 0u ? ntpNow() : 0.0;
+    if (origin != 0.0) {
         if (ClockworkClock* clock = clockwork::clock_of(core)) {
-            clock->setFreewheelClock(true, config->time_origin_ntp);
+            clock->setFreewheelClock(true, origin);
             h->fromFrames = true;
+            h->origin = origin;
         }
+    }
+    if (config->clock_group != 0u && h->fromFrames) {
+        try {
+            h->group = clockwork::ClockGroup::of(config->clock_group);
+        } catch (const std::bad_alloc&) {
+            clockwork_core_close(core);
+            delete h;
+            fail(status, CLOCKWORK_E_NOMEM);
+            return nullptr;
+        }
+        // A clock is running: this engine starts from the others' time, not its own origin, and is put on their
+        // clock exactly at its second render. Its time then only ever moves on, by however long it was not
+        // rendered.
+        GroupBlock latest;
+        if (h->group->latest(latest) && latest.rate == config->sample_rate)
+            setOrigin(h, latest.epoch + static_cast<double>(latest.position + latest.frames) / latest.rate);
+        else
+            h->group->attached(h->origin);
     }
     if (!fit(h, config)) {
         clockwork_core_close(core);
@@ -203,11 +442,16 @@ ClockworkStatus clockwork_embed_reconfigure(ClockworkEmbed* h, const ClockworkEm
 #ifdef CLOCKWORK_GAMEPAD
     if (h->control) h->control->pause();
 #endif
+    // A clock that counts frames goes on from where the rendering ended, on a count that starts again.
+    const double carried = h->origin + static_cast<double>(h->rendered) / h->sampleRate;
     initCore(h, config);
 #ifdef CLOCKWORK_GAMEPAD
     if (h->control) h->control->resume();
 #endif
     if (!fit(h, config)) return CLOCKWORK_E_NOMEM;
+    if (h->fromFrames && h->ticked) h->origin = carried;
+    // Its count has started again: it finds its place in the group's at its next renders.
+    if (h->group) h->joining = ClockworkEmbed::Joining::Out;
     // This host's audio starts again now: the next block re-anchors the clock.
     audioStarts(h);
     return CLOCKWORK_OK;
@@ -220,6 +464,16 @@ ClockworkStatus clockwork_embed_device(const ClockworkEmbed* h, ClockworkEmbedDe
     if (bytes < sizeof(ClockworkEmbedDevice)) return CLOCKWORK_E_ARG;
     if (!h || h->kind != ClockworkEmbed::Kind::Booted || !h->deviceInfo) return CLOCKWORK_E_ARG;
     return h->deviceInfo(h->engine, out);
+}
+ClockworkStatus clockwork_embed_stamp(ClockworkEmbed* h, double seconds) {
+    if (!h || h->kind != ClockworkEmbed::Kind::Attached || !(seconds >= 0.0) || !std::isfinite(seconds)) return CLOCKWORK_E_ARG;
+    h->stamp = seconds;
+    h->stamped = true;
+    return CLOCKWORK_OK;
+}
+double clockwork_embed_time(const ClockworkEmbed* h, uint32_t frames) {
+    if (!h || h->kind != ClockworkEmbed::Kind::Attached || !h->fromFrames) return 0.0;
+    return h->origin + static_cast<double>(servedOf(h) + frames) / h->sampleRate;
 }
 double   clockwork_embed_sample_rate(const ClockworkEmbed* h) { return h ? h->sampleRate : 0.0; }
 uint32_t clockwork_embed_block_size(const ClockworkEmbed* h) { return h ? h->block : 0u; }
@@ -300,6 +554,10 @@ uint32_t clockwork_embed_render(ClockworkEmbed* h,
                                 const float* const* in, uint32_t in_channels,
                                 uint32_t frames) {
     if (!h || h->kind != ClockworkEmbed::Kind::Attached || frames == 0) return 0;
+    if (h->group && !onGroupClock(h, frames)) {
+        silent(h, out, out_channels, frames);
+        return frames;
+    }
     const uint32_t block = h->block, cap = h->capacity;
     Ring outRing { h->outRing.data(), h->outChannels, cap };
     Ring inRing  { h->inRing.data(),  h->inChannels ? h->inChannels : 1, cap };
@@ -352,6 +610,7 @@ uint32_t clockwork_embed_render(ClockworkEmbed* h,
             const ClockworkTick tick = clockwork_tick(h->core, &time, h->outChannels, h->inChannels);
             keepMidiOut(h);
             h->rendered += block;
+            h->ticked = true;
 
             // Silence for a block the core did not render (lanes.h).
             const float* bus = tick == CLOCKWORK_TICK_RENDERED ? clockwork_audio_out(h->core) : nullptr;
@@ -383,6 +642,7 @@ uint32_t clockwork_embed_render(ClockworkEmbed* h,
     // What the ticks handed the control side, it takes now.
     if (h->control) h->control->rendered();
 #endif
+    if (h->group) giveTimeline(h);
     h->lastRender = done;
     return done;
 }

@@ -24,8 +24,14 @@
 #include "clock/ClockworkClock.h"
 #include "clock/clock_math.h"
 #include "core_state.h"
+#include "embed/ClockGroup.h"
 #include <algorithm>
+#include <atomic>
+#include <barrier>
+#include <memory>
+#include <thread>
 #include <cmath>
+#include <limits>
 #include <numeric>
 #include <cstring>
 #include <string>
@@ -1281,3 +1287,489 @@ TEST_CASE("embed: without time_origin_ntp the clock follows the wall clock", "[e
     // Any current wall-clock time in NTP seconds is above 3e9.
     CHECK(sampleClock(e.h).dac_ntp > 3.0e9);
 }
+
+// ── clock_group: the engines one host made keep one clock and start from one timeline ───
+
+namespace {
+uint64_t newGroup() {
+    static uint64_t next = 0x47000000u;
+    return ++next;
+}
+
+// An engine in a clock group, and the frames its host has been handed.
+struct Grouped {
+    ClockworkEmbed* h = nullptr;
+    uint64_t served = 0;
+    Grouped(uint64_t group, double origin) {
+        ClockworkEmbedConfig cfg = config();
+        cfg.time_origin_ntp = origin;
+        cfg.clock_group = group;
+        ClockworkStatus st = CLOCKWORK_OK;
+        h = clockwork_embed_attach(&cfg, &st);
+        REQUIRE(h);
+    }
+    ~Grouped() { close(); }
+    void close() {
+        if (h) clockwork_embed_close(h);
+        h = nullptr;
+    }
+    double rate() const { return clockwork_embed_sample_rate(h); }
+    // The engine's time for the next frame it will hand its host.
+    double time() const { return clockwork_embed_time(h, 0); }
+    // What that time is for an engine that counts the frames its own host was handed, from `origin`.
+    double timeFrom(double origin) const { return origin + static_cast<double>(served) / rate(); }
+    ClockworkClientClock clock() const {
+        ClockworkClientClock c {};
+        c.struct_bytes = sizeof c;
+        REQUIRE(clockwork_client_clock(clockwork_embed_client(h), &c) == CLOCKWORK_OK);
+        return c;
+    }
+};
+
+// A host. With each of its audio cycles it hands every engine a stamp, says the same of its transport to each, and
+// asks each for the same frames, the engines in the order given.
+struct GroupHost {
+    uint32_t frames = 64;
+    double bpm = 120.0;
+    int num = 4, den = 4;
+    bool playing = false;
+    double beat = 0.0;      // its song position, quarter notes
+    bool says = true;       // whether it says its transport at all
+    double stamp = 77.0;    // its own clock at its first cycle: seconds from anywhere
+    // How uneven its cycles are, and how far apart its calls in one: even and together, unless a case says.
+    double uneven = 0.0;    // a cycle starts up to this share of its length late
+    double apart = 0.0;     // seconds from one engine's call to the next in a cycle
+    int cycle = 0;
+    uint32_t seed = 12345;
+    double late() {
+        seed = seed * 1664525u + 1013904223u;
+        return uneven * static_cast<double>(seed >> 8) / static_cast<double>(1u << 24);
+    }
+    void run(std::initializer_list<Grouped*> engines, int cycles = 1) {
+        for (int k = 0; k < cycles; ++k, ++cycle) {
+            const double length = frames / lanes_test::kSampleRate;
+            const double at = stamp + cycle * length + late() * length;
+            int call = 0;
+            for (Grouped* e : engines) {
+                REQUIRE(clockwork_embed_stamp(e->h, at + apart * call++) == CLOCKWORK_OK);
+                if (says) {
+                    REQUIRE(clockwork_embed_tempo(e->h, bpm, 0) == CLOCKWORK_OK);
+                    REQUIRE(clockwork_embed_meter(e->h, num, den, 0) == CLOCKWORK_OK);
+                    REQUIRE(clockwork_embed_playing(e->h, playing ? 1 : 0, 0) == CLOCKWORK_OK);
+                    if (playing) REQUIRE(clockwork_embed_beat(e->h, beat, CLOCKWORK_BEAT_FORCE, 0) == CLOCKWORK_OK);
+                }
+                render(e->h, frames);
+                e->served += frames;
+            }
+            if (playing) beat += length * bpm / 60.0;
+        }
+    }
+};
+
+// Under a thousandth of a frame.
+constexpr double kSameTime = 1e-8;
+
+// The same number, not two that are close: a guest that starts a sound at the block holding its time starts it a
+// block apart in two engines whose times differ in their last bit.
+void sameTime(const Grouped& a, const Grouped& b) {
+    INFO("their times: " << a.time() << " and " << b.time() << ", apart by " << (a.time() - b.time()));
+    CHECK(a.time() == b.time());
+}
+// The time the host reads is the engine's own clock's: a whole number of frames, a block at most, on from the block
+// it last rendered.
+void timeIsTheClocks(const Grouped& e) {
+    const ClockworkClientSampleClock c = sampleClock(e.h);
+    const double on = (e.time() - c.dac_ntp) * e.rate();
+    INFO("the next frame is " << on << " frames on from the last block's first");
+    CHECK(on > 0.5);
+    CHECK(on < clockwork_embed_block_size(e.h) + 0.5);
+    // a time the size of the wall clock's is a double half a microsecond coarse: a fortieth of a frame
+    CHECK(std::abs(on - std::round(on)) < 0.05);
+}
+// They rendered the same block last, at the same time: their blocks start on the same frames.
+void sameBlocks(const Grouped& a, const Grouped& b) {
+    const ClockworkClientSampleClock x = sampleClock(a.h), y = sampleClock(b.h);
+    CHECK(x.engine_frames == y.engine_frames);
+    CHECK(x.dac_ntp == y.dac_ntp);
+}
+void sameTimeline(const Grouped& a, const Grouped& b) {
+    const ClockworkClientClock x = a.clock(), y = b.clock();
+    CHECK(x.bpm == y.bpm);
+    INFO("their beat origins: " << x.beat_origin_ntp << " and " << y.beat_origin_ntp);
+    CHECK(std::abs(x.beat_origin_ntp - y.beat_origin_ntp) < kSameTime);
+    CHECK(x.is_playing == y.is_playing);
+    CHECK(std::abs(x.is_playing_at_ntp - y.is_playing_at_ntp) < kSameTime);
+    CHECK(x.meter_num == y.meter_num);
+    CHECK(x.meter_den == y.meter_den);
+}
+} // namespace
+
+TEST_CASE("embed: an engine that joins a clock group has the others' time for the same cycle, whichever is rendered first",
+          "[embed][group]") {
+    // Wall-clock sized origins as well as small ones: a double there is half a microsecond coarse.
+    for (const uint32_t frames : { 64u, 100u, 32u, 128u, 512u }) {
+        for (const bool joinerFirst : { false, true }) {
+            INFO(frames << " frames a cycle, the joiner rendered " << (joinerFirst ? "first" : "second"));
+            const uint64_t group = newGroup();
+            Grouped a(group, frames == 128u ? 3973000000.0 : 1000.0);
+            GroupHost host;
+            host.frames = frames;
+            host.run({ &a }, 37);
+            Grouped b(group, 5000.25);   // made later, its own origin nowhere near
+            sameTime(a, b);              // it starts from the others' time, so its clock never goes back
+            if (joinerFirst) host.run({ &b, &a }, 6);
+            else host.run({ &a, &b }, 6);
+            sameTime(a, b);
+            sameBlocks(a, b);
+            timeIsTheClocks(a);
+            timeIsTheClocks(b);
+            CHECK(a.time() == a.timeFrom(frames == 128u ? 3973000000.0 : 1000.0));   // the first engine's clock is the group's, as it was
+            for (int cycle = 0; cycle < 400; ++cycle) {
+                host.run({ &a, &b });
+                sameTime(a, b);
+                sameBlocks(a, b);
+            }
+        }
+    }
+}
+
+TEST_CASE("embed: a host whose cycles come unevenly, its calls microseconds apart, still gives a joiner its cycle",
+          "[embed][group]") {
+    // As Ableton Live was measured: 32 frames a cycle, a cycle anything from half to one and a half times its
+    // length after the one before, the calls within one a few microseconds apart.
+    for (const uint32_t seed : { 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u }) {
+        for (const bool joinerFirst : { false, true }) {
+            INFO("seed " << seed << ", the joiner rendered " << (joinerFirst ? "first" : "second"));
+            const uint64_t group = newGroup();
+            Grouped a(group, 1000.0);
+            GroupHost host;
+            host.frames = 32;
+            host.uneven = 0.5;
+            host.apart = 3e-6;
+            host.seed = seed;
+            host.run({ &a }, 20 + static_cast<int>(seed));
+            Grouped b(group, 5000.25);
+            if (joinerFirst) host.run({ &b, &a }, 6);
+            else host.run({ &a, &b }, 6);
+            sameTime(a, b);
+        }
+    }
+}
+
+TEST_CASE("embed: engines of a clock group that start in the same cycle keep one clock", "[embed][group]") {
+    const uint64_t group = newGroup();
+    Grouped a(group, 1000.0), b(group, 5000.25), c(group, 9000.5);
+    GroupHost host;
+    host.run({ &a, &b, &c }, 4);
+    sameTime(a, b);
+    sameTime(a, c);
+    // The clock starts from the latest of their origins, so none of them goes back to join it.
+    CHECK(a.time() == a.timeFrom(9000.5));
+    timeIsTheClocks(a);
+    timeIsTheClocks(b);
+    sameBlocks(a, b);
+    sameBlocks(a, c);
+}
+
+TEST_CASE("embed: an engine that joins a clock group starts from the timeline that is there", "[embed][group][timeline]") {
+    const uint64_t group = newGroup();
+    Grouped a(group, 1000.0);
+    GroupHost host;
+    host.bpm = 137.0;
+    host.num = 3;
+    host.run({ &a }, 20);
+    host.playing = true;
+    host.beat = 5.25;
+    host.run({ &a }, 40);
+    host.playing = false;
+    host.run({ &a }, 30);
+    const ClockworkClientClock before = a.clock();
+
+    Grouped b(group, 7000.5);
+    SECTION("when its host says what the others' does") {
+        host.run({ &a, &b }, 6);
+    }
+    SECTION("when its host says nothing") {
+        host.says = false;
+        host.run({ &a, &b }, 6);
+    }
+    sameTimeline(a, b);
+    sameTime(a, b);
+    // and the engine that was there was not moved by the one that came
+    CHECK(a.clock().beat_origin_ntp == before.beat_origin_ntp);
+    CHECK(a.clock().bpm == 137.0);
+    CHECK(b.clock().meter_num == 3);
+}
+
+TEST_CASE("embed: the same words from their host leave the engines of a clock group with the same timeline",
+          "[embed][group][timeline]") {
+    const uint64_t group = newGroup();
+    Grouped a(group, 1000.0), b(group, 5000.25);
+    GroupHost host;
+    const auto together = [&](int cycles) {
+        host.run({ &a, &b }, cycles);
+        sameTime(a, b);
+        sameTimeline(a, b);
+    };
+    together(10);
+    host.bpm = 97.5;   // a tempo change while it is stopped
+    together(10);
+    host.playing = true;   // it starts, from the top
+    host.beat = 0.0;
+    together(25);
+    {
+        // while it plays, the beat is the host's own number
+        const ClockworkClientClock c = a.clock();
+        const double beat = (a.time() - c.beat_origin_ntp) * c.bpm / 60.0;
+        INFO("the timeline's beat " << beat << ", the host's " << host.beat);
+        CHECK(std::abs(beat - host.beat) < 1e-6);
+    }
+    host.beat = 64.5;   // its playhead jumps
+    together(25);
+    host.playing = false;
+    together(10);
+    host.bpm = 150.0;
+    together(10);
+    host.playing = true;
+    host.beat = 8.0;
+    together(10);
+}
+
+TEST_CASE("embed: an engine not rendered for a while has the others' time and timeline again when it is",
+          "[embed][group][timeline]") {
+    const uint64_t group = newGroup();
+    Grouped a(group, 1000.0), b(group, 5000.25);
+    GroupHost host;
+    host.run({ &a, &b }, 20);
+    sameTime(a, b);
+    host.run({ &a }, 700);   // the host renders only the first
+    host.bpm = 133.0;
+    host.run({ &a }, 300);
+    host.run({ &a, &b }, 6);
+    sameTime(a, b);
+    sameBlocks(a, b);
+    sameTimeline(a, b);
+    timeIsTheClocks(b);
+}
+
+TEST_CASE("embed: an engine leaving a clock group changes nothing for the rest, and a group all have left is over",
+          "[embed][group]") {
+    const uint64_t group = newGroup();
+    Grouped a(group, 1000.0), b(group, 5000.25);
+    GroupHost host;
+    host.run({ &a, &b }, 20);
+    const double before = b.time();
+    a.close();
+    host.run({ &b }, 50);
+    CHECK(std::abs(b.time() - (before + 50.0 * host.frames / b.rate())) < kSameTime);
+    Grouped c(group, 9000.5);
+    host.run({ &b, &c }, 6);
+    sameTime(b, c);
+    sameBlocks(b, c);
+    b.close();
+    c.close();
+    Grouped d(group, 1234.5);   // nobody is left: this one starts the group's clock again, from its own origin
+    host.run({ &d }, 5);
+    CHECK(d.time() == d.timeFrom(1234.5));
+}
+
+TEST_CASE("embed: engines in different clock groups, and in none, keep their own clocks", "[embed][group]") {
+    Grouped a(newGroup(), 1000.0), b(newGroup(), 5000.25), c(0, 9000.5);
+    GroupHost host;
+    host.run({ &a, &b, &c }, 20);
+    CHECK(a.time() == a.timeFrom(1000.0));
+    CHECK(b.time() == b.timeFrom(5000.25));
+    CHECK(c.time() == c.timeFrom(9000.5));
+    timeIsTheClocks(c);
+}
+
+TEST_CASE("embed: the time a host reads carries on through a reconfigure, as the engine's clock does",
+          "[embed][group][freewheel]") {
+    Grouped a(0, 1000.0);
+    GroupHost host;
+    host.frames = 100;   // not a multiple of the engine's block
+    host.run({ &a }, 48);
+    timeIsTheClocks(a);
+    const double first = a.time();
+    ClockworkEmbedConfig cfg = config();
+    cfg.time_origin_ntp = 1000.0;
+    REQUIRE(clockwork_embed_reconfigure(a.h, &cfg) == CLOCKWORK_OK);
+    a.served = 0;   // the host's count starts again
+    CHECK(a.time() >= first);
+    CHECK(a.time() < first + 0.01);
+    host.run({ &a }, 3);
+    timeIsTheClocks(a);
+    const double reached = a.time();
+
+    // And at another rate: the count starts again in the new rate's frames, from the time reached.
+    cfg.sample_rate = 44100.0;
+    REQUIRE(clockwork_embed_reconfigure(a.h, &cfg) == CLOCKWORK_OK);
+    a.served = 0;
+    INFO("the time reached " << reached << ", the time after " << a.time());
+    CHECK(a.time() >= reached);
+    CHECK(a.time() < reached + 0.01);
+    for (int cycle = 0; cycle < 3; ++cycle) {
+        render(a.h, 100);
+        a.served += 100;
+    }
+    timeIsTheClocks(a);
+}
+
+TEST_CASE("embed: a stamp that is not a time is refused", "[embed][group]") {
+    Grouped a(newGroup(), 1000.0);
+    CHECK(clockwork_embed_stamp(nullptr, 1.0) == CLOCKWORK_E_ARG);
+    CHECK(clockwork_embed_stamp(a.h, std::nan("")) == CLOCKWORK_E_ARG);
+    CHECK(clockwork_embed_stamp(a.h, -1.0) == CLOCKWORK_E_ARG);
+    CHECK(clockwork_embed_stamp(a.h, 12.5) == CLOCKWORK_OK);
+    CHECK(clockwork_embed_time(nullptr, 0) == 0.0);
+}
+
+// A DAW renders its instances on several threads at once. Each cycle here every engine is rendered on a thread of
+// its own, all let go together, so the engines write and read the record at the same moment: two start in the
+// same cycle, one joins a cycle after another, one much later. Whatever order the threads run in, the engines
+// have one time. Nothing here waits on a clock; under the thread sanitizer it is also the check of the record's
+// reads and writes without a lock.
+TEST_CASE("embed: engines of a clock group rendered at once, each on its own thread, keep one clock", "[embed][group]") {
+    const uint64_t group = newGroup();
+    constexpr int kEngines = 5;
+    constexpr int kCycles = 500;
+    constexpr uint32_t kFrames = 64;
+    const int joinsAt[kEngines] = { 0, 0, 40, 41, 250 };
+    const double origins[kEngines] = { 1000.0, 5000.25, 9000.5, 13000.75, 17000.0 };
+    std::unique_ptr<Grouped> engines[kEngines];
+    std::barrier go(kEngines + 1), done(kEngines + 1);
+    std::atomic<int> cycle { 0 };
+    std::atomic<bool> finished { false };
+    std::atomic<int> refused { 0 };
+    std::vector<std::thread> threads;
+    for (int i = 0; i < kEngines; ++i) {
+        threads.emplace_back([&, i] {
+            std::vector<float> l(kFrames), r(kFrames);
+            float* out[2] = { l.data(), r.data() };
+            for (;;) {
+                go.arrive_and_wait();
+                if (finished.load()) return;
+                if (Grouped* e = engines[i].get()) {
+                    const double stamp = 77.0 + cycle.load() * (kFrames / lanes_test::kSampleRate);
+                    if (clockwork_embed_stamp(e->h, stamp) != CLOCKWORK_OK
+                        || clockwork_embed_render(e->h, out, 2, nullptr, 0, kFrames) != kFrames)
+                        ++refused;
+                    e->served += kFrames;
+                }
+                done.arrive_and_wait();
+            }
+        });
+    }
+    int compared = 0, apart = 0;
+    for (int c = 0; c < kCycles; ++c) {
+        // An engine is made between cycles, as a host makes an instance off its audio threads.
+        for (int i = 0; i < kEngines; ++i)
+            if (joinsAt[i] == c) engines[i] = std::make_unique<Grouped>(group, origins[i]);
+        cycle.store(c);
+        go.arrive_and_wait();
+        done.arrive_and_wait();
+        // An engine is on the clock by its third render at the latest: one lost to another that started the count
+        // in the same cycle, one noted, one placed.
+        for (int i = 1; i < kEngines; ++i) {
+            if (!engines[i] || c < joinsAt[i] + 3) continue;
+            ++compared;
+            if (engines[i]->time() != engines[0]->time()) ++apart;
+        }
+    }
+    finished.store(true);
+    go.arrive_and_wait();
+    for (std::thread& t : threads) t.join();
+    CHECK(refused.load() == 0);
+    CHECK(compared > 1500);
+    CHECK(apart == 0);
+    for (int i = 1; i < kEngines; ++i) sameBlocks(*engines[0], *engines[i]);
+    // The count started from the later of the two origins that were there, so neither engine went back.
+    CHECK(engines[0]->time() == engines[0]->timeFrom(5000.25));
+}
+
+// Where shared memory cannot be had (a sandbox that refuses it), a group is the binary's own, and its engines
+// still keep one clock.
+TEST_CASE("embed: a clock group this binary keeps on its own gives its engines one clock all the same", "[embed][group]") {
+    clockwork::ClockGroup::shareBetweenBinaries(false);
+    {
+        const uint64_t group = newGroup();
+        CHECK_FALSE(clockwork::ClockGroup::of(group)->shared());
+        Grouped a(group, 1000.0);
+        GroupHost host;
+        host.run({ &a }, 37);
+        Grouped b(group, 5000.25);
+        host.run({ &b, &a }, 6);
+        sameTime(a, b);
+        sameBlocks(a, b);
+    }
+    clockwork::ClockGroup::shareBetweenBinaries(true);
+}
+
+// The record is memory any process of the user's can write. Whatever is written there, an engine uses it as
+// numbers and nothing else: one that reads a cycle or a timeline that cannot be one keeps its own clock and
+// timeline, and its time stays a time.
+TEST_CASE("embed: a clock group's record scribbled over leaves its engines rendering on a clock that is still a time",
+          "[embed][group]") {
+    const uint64_t group = newGroup();
+    Grouped a(group, 1000.0);
+    GroupHost host;
+    host.bpm = 137.0;
+    host.run({ &a }, 20);
+    REQUIRE(clockwork::ClockGroup::of(group)->shared());
+    detail_shm_segment::shm_handle record = detail_shm_segment::shm_open_existing(clockwork::ClockGroup::nameOf(group));
+    auto* bytes = static_cast<uint8_t*>(record.ptr);
+    const double wild[] = { std::nan(""), std::numeric_limits<double>::infinity(), -1.0, 1e300, 0.0 };
+    for (const double value : wild) {
+        INFO("every number in the record is " << value);
+        // Everything after the part an engine never reads on the audio thread (the first 32 bytes: made, lock,
+        // users, over, the process's start), with the counts of the readers' guards left even so they are read.
+        for (size_t at = 32; at + sizeof value <= 1024; at += sizeof value) std::memcpy(bytes + at, &value, sizeof value);
+        Grouped b(group, 5000.25);
+        host.run({ &a, &b }, 8);
+        CHECK(std::isfinite(a.time()));
+        CHECK(std::isfinite(b.time()));
+        CHECK(a.time() > 999.0);
+        CHECK(a.time() < 9100.0);
+        CHECK(b.time() > 999.0);
+        CHECK(b.time() < 9100.0);
+        CHECK(a.clock().bpm == 137.0);
+        CHECK(b.clock().bpm >= 1.0);
+        CHECK(std::isfinite(b.clock().beat_origin_ntp));
+    }
+    detail_shm_segment::shm_close(record);
+}
+
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+// A process's id is used again once it has ended, and on these systems shared memory outlives the process that
+// made it. What a dead process left under a group's name says another start time, or is not a group's record at
+// all: it is not taken for the group, and its lock, left held, is not waited for.
+TEST_CASE("embed: shared memory a dead process left under a clock group's name is replaced, not joined", "[embed][group]") {
+    const uint64_t group = newGroup();
+    const std::string name = clockwork::ClockGroup::nameOf(group);
+    detail_shm_segment::shm_remove(name);
+    detail_shm_segment::shm_handle left = detail_shm_segment::shm_create(name, 4096);
+    std::memset(left.ptr, 0xff, 4096);   // every count and time wild, its lock held
+    SECTION("a record with nothing of a group about it") {}
+    SECTION("a group's record, from a process that started at another time") {
+        const uint32_t magic = 0x43574301u;
+        std::memcpy(left.ptr, &magic, sizeof magic);
+    }
+    {
+        Grouped a(group, 1000.0);
+        REQUIRE(clockwork::ClockGroup::of(group)->shared());
+        GroupHost host;
+        host.run({ &a }, 20);
+        CHECK(a.time() == a.timeFrom(1000.0));   // its own clock: nothing was read from what was left
+        Grouped b(group, 5000.25);
+        host.run({ &a, &b }, 6);
+        sameTime(a, b);
+        // What is under the name now is the group's, not what was left.
+        detail_shm_segment::shm_handle now = detail_shm_segment::shm_open_existing(name);
+        CHECK(static_cast<const uint8_t*>(now.ptr)[64] != 0xff);
+        detail_shm_segment::shm_close(now);
+    }
+    detail_shm_segment::shm_close(left);
+    // And with every engine gone, the name is gone too.
+    CHECK_THROWS(detail_shm_segment::shm_open_existing(name));
+}
+#endif

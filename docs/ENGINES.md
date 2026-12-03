@@ -7,8 +7,9 @@ several threads, often one thread rendering many instances in turn. On iOS,
 every instance of an Audio Unit extension shares one extension process. The
 audio thread can be taken away at any moment (a mobile browser switching
 tabs), and the host sets the sample rate and the ticks. Clockwork is built
-for that host. An engine is a core. No core knows another exists. A host
-makes as many as it wants, and the same code runs on every target.
+for that host. An engine is a core. No core knows another exists; the one
+thing two can share is a clock, when their host asks for it. A host makes as
+many as it wants, and the same code runs on every target.
 
 ## The model
 
@@ -86,6 +87,7 @@ never unload the binary.
 |---|---|---|
 | the global allocator | one per crate graph | routes by the thread's entry |
 | the address map and the core registry | they are the lookup | — |
+| the clock groups a binary has open | they are the lookup | found by number by the engines that name one (Engines that keep one clock) |
 | the sink drain thread | one thread can drain every table | walks every live core's sinks |
 | MIDI's OS client | ALSA gives a process few clients | one counted client; every core hears every port |
 | the gamepad poller | one set of devices; gilrs cannot be created twice | fans events out to every core; never stops |
@@ -123,6 +125,68 @@ A plugin built on Clockwork exports its entry points and nothing else
 bind to each other's in one host. No panic crosses the C boundary: every
 `extern "C"` function in the Rust sources is wrapped in the fence
 (`rust/clockwork-fence`), and `scripts/check-ffi.sh` checks that.
+
+### Engines that keep one clock
+
+Each engine keeps its own clock and its own timeline. A DAW's instances of a
+plugin want one of each: a language runtime's `link` should wait for the same
+beat in every instance, whether or not the DAW plays. While it plays they
+agree, because each follows it. While it is stopped nothing ties them, and
+their clocks are apart by however long each instance took to start.
+
+Engines attached with the same `clock_group` (`ClockworkEmbedConfig`,
+`src/clockwork_embed.h`) keep one clock and start from one timeline. Nothing
+is copied between them from block to block. With one clock and one starting
+timeline, each hears the same words from its host for the same frames and
+does the same arithmetic on them (`src/clock/host_transport.h`).
+
+- **The clock is a count of frames from an epoch.** The time of frame p is
+  epoch + p / rate. Every engine works that out from the same epoch, rate
+  and p, so it is the same number in each, to the last bit. Equal to within
+  rounding is not enough: a guest that starts a sound at the block holding
+  its time, as scsynth does, starts it a block apart in two engines whose
+  times for a block boundary differ in the last bit.
+- **The first engine to render starts the count**, from the latest origin
+  among the engines attached by then, so that none goes back to join it.
+- **An engine that joins has to know which of the host's audio cycles its
+  render is in.** Each render has a stamp: the host's own time for it, where
+  the host gives one (`clockwork_embed_stamp`), and otherwise the monotonic
+  clock as the render is called. The first engine to render in a cycle
+  writes down its stamp and where the cycle is in the count. A joining
+  engine sits one render out, in silence, and is placed at its next: by then
+  a cycle has been written since, and it is that render's or the one before,
+  whichever was called nearer to it.
+- **A placed engine ticks the group's blocks.** The frames of the render it
+  is placed at that come before the count's next block boundary are silence.
+- **It takes the group's timeline as it is placed.** Each engine gives the
+  group its timeline when it moves.
+- **It joins again** when the others have rendered cycles it was not asked
+  for, and after a reconfigure.
+
+The record the engines keep between them (`src/embed/ClockGroup.h`) is named
+shared memory, because a plugin's formats are separate binaries, each with a
+Clockwork of its own, that a DAW loads into one process: an Audio Unit
+beside a VST3. The name is made from the process's id and the group's
+number. The record also says when its process started, so what a dead
+process left behind under an id used again is replaced, not joined. Where
+shared memory cannot be had (a sandbox that refuses it, the web, iOS) the
+record is the binary's own, and the engines of one binary still share it.
+`docs/THREATS.md` says what another process can do through it.
+
+A host reads its engine's time (`clockwork_embed_time`) and keeps no count
+of its own: a joined engine's count is the group's, not the frames its host
+has been handed.
+
+Measured in Ableton Live 12 (2026-12-03): it hands a plugin no stamp it can
+use while stopped, calls every instance for a cycle within microseconds of
+each other on different threads, and its cycles come anything from 0.3 to
+0.9 ms apart at 32 frames. Not measured: any other host. One that renders
+some tracks ahead of others, as REAPER does, calls its instances for one
+cycle at different times, and the time of the call then finds the wrong
+cycle.
+
+`test/test_embed.cpp` (`[group]`) holds all of this to the bit for engines
+in one binary, and `test/test_plugin_module.cpp` for engines in two.
 
 ### Targets
 

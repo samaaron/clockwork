@@ -13,6 +13,7 @@
  */
 #include <catch2/catch_test_macros.hpp>
 
+#include <cstdint>
 #include <filesystem>
 #include <string>
 
@@ -87,6 +88,90 @@ TEST_CASE("plugin module: two loaded in one process each run their own Clockwork
                 CHECK(m->find(name) == nullptr);
             }
         }
+    }
+    std::error_code ignored;
+    fs::remove(copy, ignored);
+}
+
+// ── Two modules' engines in one clock group ────────────────────────────────────
+
+namespace {
+// A module's entry points for an engine in a clock group (plugin_module.cpp).
+struct GroupSide {
+    void* (*attach)(uint64_t, double) = nullptr;
+    double (*render)(void*, double, uint32_t) = nullptr;
+    void (*close)(void*) = nullptr;
+    explicit GroupSide(const Module& m)
+        : attach(reinterpret_cast<void* (*)(uint64_t, double)>(m.find("clockwork_test_plugin_group_attach"))),
+          render(reinterpret_cast<double (*)(void*, double, uint32_t)>(m.find("clockwork_test_plugin_group_render"))),
+          close(reinterpret_cast<void (*)(void*)>(m.find("clockwork_test_plugin_group_close"))) {}
+    bool found() const { return attach && render && close; }
+};
+} // namespace
+
+// An Audio Unit and a VST3 of one plugin are two binaries, each with a
+// Clockwork of its own, loaded into one DAW. Their engines name one clock
+// group and have to keep one clock: the same time for the same frame, to the
+// last bit, as engines in one binary do (test_embed.cpp).
+TEST_CASE("plugin module: engines in two modules, each with a Clockwork of its own, keep one clock when they name one clock group",
+          "[plugin][module][group]") {
+    const fs::path path = CLOCKWORK_TEST_PLUGIN;
+    const fs::path copy = copyOf(path);
+    {
+        Module first(path, false), second(copy, false);
+        REQUIRE(first.handle != nullptr);
+        REQUIRE(second.handle != nullptr);
+        const GroupSide one(first), two(second);
+        REQUIRE(one.found());
+        REQUIRE(two.found());
+
+        const uint64_t group = 0x51500001u;
+        const uint32_t frames = 128;
+        const double length = frames / 48000.0;
+        double stamp = 300.0;   // the host's clock: every engine is handed the same stamp in a cycle
+        double timeA = 0.0, timeB = 0.0, timeC = 0.0;
+
+        void* a = one.attach(group, 1000.0);
+        REQUIRE(a != nullptr);
+        for (int cycle = 0; cycle < 40; ++cycle, stamp += length) timeA = one.render(a, stamp, frames);
+        CHECK(timeA == 1000.0 + 40.0 * frames / 48000.0);
+
+        void* b = two.attach(group, 5000.25);   // made later, in the other module, its own origin nowhere near
+        REQUIRE(b != nullptr);
+        for (int cycle = 0; cycle < 6; ++cycle, stamp += length) {
+            timeA = one.render(a, stamp, frames);
+            timeB = two.render(b, stamp, frames);
+        }
+        INFO("their times: " << timeA << " and " << timeB);
+        CHECK(timeA == timeB);
+        // rendered the other way round in a cycle, for many
+        int apart = 0;
+        for (int cycle = 0; cycle < 300; ++cycle, stamp += length) {
+            timeB = two.render(b, stamp, frames);
+            timeA = one.render(a, stamp, frames);
+            apart += timeA == timeB ? 0 : 1;
+        }
+        CHECK(apart == 0);
+
+        // One module's engine leaves, and another is made there: it joins the one still rendering.
+        one.close(a);
+        for (int cycle = 0; cycle < 10; ++cycle, stamp += length) timeB = two.render(b, stamp, frames);
+        void* c = one.attach(group, 9000.5);
+        REQUIRE(c != nullptr);
+        for (int cycle = 0; cycle < 6; ++cycle, stamp += length) {
+            timeB = two.render(b, stamp, frames);
+            timeC = one.render(c, stamp, frames);
+        }
+        INFO("their times: " << timeB << " and " << timeC);
+        CHECK(timeB == timeC);
+
+        // All have left: the group is over, and the next engine starts another from its own origin.
+        two.close(b);
+        one.close(c);
+        void* d = two.attach(group, 1234.5);
+        REQUIRE(d != nullptr);
+        CHECK(two.render(d, stamp, frames) == 1234.5 + static_cast<double>(frames) / 48000.0);
+        two.close(d);
     }
     std::error_code ignored;
     fs::remove(copy, ignored);

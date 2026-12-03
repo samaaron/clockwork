@@ -44,6 +44,9 @@ shared | clockwork_core::LAST_ID | the registry of cores: the last id handed out
 shared | clockwork_core::LIVE | the registry of cores: how many are live, so a process that holds one refuses a second
 shared | clockwork_core::HANDLES | the registry of cores: every handle made, newest first, for the walks over the live cores
 shared | clockwork_core::GUESTS | the registry of cores: how many hold a guest instance, against how many the guest says a process may hold
+shared | clockwork::ClockGroup::sGroups | the clock groups this binary has open, by number: engines in one process that name one group keep one clock (clockwork_embed.h, clock_group)
+shared | clockwork::ClockGroup::sMutex | the clock groups this binary has open: the lock an engine takes as it attaches and closes, never the audio thread's
+test | clockwork::ClockGroup::sSharing | whether a clock group opened from now on is shared with the process's other binaries: on, and only a test of the record a binary keeps on its own turns it off
 shared | clockwork_heap::map::MAP | the address map: which core's heap owns each chunk of memory, for a free from any thread (docs/ENGINES.md)
 shared | audio_processor.cpp: pool_check_wanted::wanted | CLOCKWORK_POOL_CHECK, read once by the process: a diagnostic every core follows
 shared | clockwork_heap::core_heap::OUTLIVED | cores that went with clockwork memory still in their own pool: the process's count, which the tests require at 0

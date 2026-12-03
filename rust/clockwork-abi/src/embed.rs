@@ -58,6 +58,10 @@ pub struct ClockworkEmbedConfig {
     /// the engine clock is `time_origin_ntp + frames_rendered / sample_rate`
     /// and the wall clock is not used.
     pub time_origin_ntp: f64,
+    /// Attach only. 0: this engine keeps its own clock and timeline.
+    /// Otherwise the engines attached in this process with the same number
+    /// keep one clock and start from one timeline (`clockwork_embed.h`).
+    pub clock_group: u64,
 }
 
 /// What a booted engine is running on — the driver and device that opened
@@ -181,6 +185,7 @@ impl ClockworkEmbedConfig {
             returns_bytes: 0,
             guest_config: core::ptr::null(),
             time_origin_ntp: 0.0,
+            clock_group: 0,
         }
     }
 }
@@ -212,6 +217,8 @@ unsafe extern "C" {
     pub fn clockwork_embed_meter(h: *mut ClockworkEmbed, num: i32, den: i32, frame: u32) -> ClockworkStatus;
     pub fn clockwork_embed_playing(h: *mut ClockworkEmbed, playing: core::ffi::c_int, frame: u32) -> ClockworkStatus;
     pub fn clockwork_embed_beat(h: *mut ClockworkEmbed, beat: f64, how: u32, frame: u32) -> ClockworkStatus;
+    pub fn clockwork_embed_stamp(h: *mut ClockworkEmbed, seconds: f64) -> ClockworkStatus;
+    pub fn clockwork_embed_time(h: *const ClockworkEmbed, frames: u32) -> f64;
     /// A host with MIDI of its own names its ports, one in and one out
     /// (null for none), once after attach and before the first render.
     /// E_ARG for a booted handle or a name no port could have.
