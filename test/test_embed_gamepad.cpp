@@ -26,9 +26,14 @@
 #include "OscTestUtils.h"
 #include "clockwork_embed.h"
 #include "clockwork_config.h"   // clockwork_log
-#include "core_state.h"
 #include "lanes/lanes.h"
+// Two cases read a native core's rings directly (core_state.h). A sandboxed core (src/sandbox) keeps its rings
+// inside module memory, so those two cases are compiled out for CLOCKWORK_SANDBOX and test_sandbox_embed.cpp
+// covers the same behaviour. All other cases run against both kinds of core.
+#if !CLOCKWORK_SANDBOX
+#include "core_state.h"
 #include "shared_memory.h"   // RingCursors
+#endif
 
 #include <chrono>
 #include <memory>
@@ -238,6 +243,7 @@ TEST_CASE("embed gamepad: the control side takes only what is its own; the clock
     CHECK(e.heard().empty());
 }
 
+#if !CLOCKWORK_SANDBOX
 TEST_CASE("embed gamepad: the audio thread hands a controller's verb to the control pass on the engine's own control ring",
           "[embed][gamepad][control-ring]") {
     // The ring every engine has for its control verbs (lanes.h, docs/RESTARTS.md): a booted engine's client writes
@@ -272,6 +278,7 @@ TEST_CASE("embed gamepad: the audio thread hands a controller's verb to the cont
     REQUIRE(reply != nullptr);
     CHECK(reply->token == 7u);
 }
+#endif
 
 TEST_CASE("embed gamepad: an engine that did not ask for controllers refuses their verbs in the render, as it always has",
           "[embed][gamepad]") {
@@ -289,6 +296,32 @@ TEST_CASE("embed gamepad: an engine that did not ask for controllers refuses the
     CHECK(refused->said.argString(1) == "unknown clockwork verb");
     // there is no control side to pass
     CHECK(clockwork_embed_control_pass(e.h) == 0);
+}
+
+TEST_CASE("embed gamepad: devices/list still gets a reply after clockwork_embed_reconfigure to another sample rate",
+          "[embed][gamepad]") {
+    // A plugin host calls clockwork_embed_reconfigure() when it changes sample rate. A new rate runs
+    // clockwork_init() again, and the control side set at attach must still receive gamepad requests.
+    Engine e(kHostRuns);
+    e.render();
+    e.heard();
+
+    ClockworkEmbedConfig c {};
+    c.struct_bytes      = sizeof c;
+    c.sample_rate       = lanes_test::kSampleRate * 2;
+    c.block_size        = lanes_test::kBufLength;
+    c.input_channels    = lanes_test::kInChannels;
+    c.output_channels   = lanes_test::kOutChannels;
+    c.max_render_frames = 1024;
+    c.flags             = kHostRuns;
+    REQUIRE(clockwork_embed_reconfigure(e.h, &c) == CLOCKWORK_OK);
+
+    e.send(osc_test::message("/clockwork/gamepad/devices/list"), 9);
+    const auto all = e.round();
+    INFO("heard: " << addresses(all));
+    const Heard* reply = find(all, "/clockwork/gamepad/devices.reply");
+    REQUIRE(reply != nullptr);
+    CHECK(reply->token == 9u);
 }
 
 TEST_CASE("embed gamepad: with a control thread of its own the engine answers without the host passing",
@@ -422,6 +455,7 @@ TEST_CASE("embed gamepad: a pad one engine muted is still heard by the other",
 // A line logged from a thread that is not the one ticking must not be written to the ring only the ticking thread
 // may write (RT-out, lock-free with one writer). An attached engine's client drains both rings, so such a line goes
 // to the other, locked one, as it does on a booted engine (test_ring_concurrency.cpp says the rule).
+#if !CLOCKWORK_SANDBOX
 TEST_CASE("embed: a line logged off the ticking thread goes to the locked ring, never the ticking thread's own",
           "[embed][log]") {
     ClockworkEmbedConfig c {};
@@ -446,3 +480,4 @@ TEST_CASE("embed: a line logged off the ticking thread goes to the locked ring, 
 
     clockwork_embed_close(h);
 }
+#endif

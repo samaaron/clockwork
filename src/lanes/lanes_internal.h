@@ -71,6 +71,18 @@ void clockwork_egress_nrt_room_made(ClockworkCore* core);
    its pass once, at the end of its render. False when the ring has no room,
    or before the engine's memory is laid out. */
 bool clockwork_control_ring_write(ClockworkCore* core, const uint8_t* osc, uint32_t len, uint32_t token);
+/* Adds `n` to PerformanceMetrics::messages_dropped: requests a control side
+   could not write to its control ring because the ring was full. Audio
+   thread. */
+void clockwork_control_count_dropped(ClockworkCore* core, uint32_t n);
+
+/* Returns why a sandboxed core's module trapped (src/sandbox), or NULL if it
+   has not trapped. Always NULL for a native core. Any thread. */
+const char* clockwork_core_fault(ClockworkCore* core);
+/* For tests: makes a sandboxed core's module trap during its next
+   clockwork_tick(), as a memory bug in the core or the guest could. Does
+   nothing for a native core. Any thread. */
+void clockwork_core_test_trap(ClockworkCore* core);
 
 /* The control side of a host that ticks the engine itself and answers some
    verbs off the audio thread (an attached engine that asked for a subsystem
@@ -105,6 +117,13 @@ int clockwork_egress_wait(ClockworkCore* core, uint32_t* seen, uint32_t timeout_
 /* Move the count and wake every waiter, as if the engine had said something:
    for a host ending a wait it parked (clockwork_client_wake). Any thread. */
 void clockwork_egress_wake(ClockworkCore* core);
+
+/* Sets whether a thread other than the audio thread is draining the NRT
+   egress ring. While `drained` is true, messages written off the
+   audio thread go to that ring under its lock. Otherwise they go to the
+   audio thread's ring. Call when that reader starts and stops, while the
+   audio thread is not rendering. */
+void clockwork_egress_nrt_drained(ClockworkCore* core, bool drained);
 
 /* Count `n` deliveries the transport could not make for a frame that left an
    egress ring (PerformanceMetrics::egress_frames_undelivered): whoever hands

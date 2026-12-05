@@ -315,6 +315,19 @@ ClockworkStatus clockwork_embed_midi_stats(const ClockworkEmbed* h, ClockworkEmb
  * own thread runs the pass. */
 uint32_t clockwork_embed_control_pass(ClockworkEmbed* h);
 
+/* Returns why the engine stopped, or NULL while it runs. A sandboxed engine
+ * (src/sandbox) stops when its module traps: an out-of-bounds memory access,
+ * a call stack overflow or an abort inside the core or the guest. From then
+ * on clockwork_embed_render() outputs silence and clockwork_client_send()
+ * returns CLOCKWORK_E_NO_INSTANCE. To recover, close the handle and attach a
+ * new engine. Always NULL for a native engine. Any thread. */
+const char* clockwork_embed_fault(const ClockworkEmbed* h);
+
+/* For tests: makes a sandboxed engine trap during its next block, as a
+ * memory bug in the core or the guest could. Does nothing for a native
+ * engine. Any thread. */
+void clockwork_embed_test_trap(ClockworkEmbed* h);
+
 /* Release: a booted engine closes its device and shuts down; an attached
  * one detaches. The client is closed with it. */
 void clockwork_embed_close(ClockworkEmbed* h);

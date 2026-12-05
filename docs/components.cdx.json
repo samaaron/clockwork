@@ -648,6 +648,126 @@
     },
     {
       "type": "library",
+      "bom-ref": "wabt",
+      "name": "WABT",
+      "version": "1.0.42",
+      "author": "WebAssembly Community Group",
+      "description": "The WebAssembly Binary Toolkit. Its wasm2c tool translates the sandbox module to C at build time (CLOCKWORK_SANDBOX_MODULE). That C and the wasm2c runtime (wasm2c/wasm-rt*) are compiled into the clockwork_sandboxed library (src/sandbox), together with the SIMD headers nested below.",
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "purl": "pkg:github/webassembly/wabt@1.0.42",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/WebAssembly/wabt.git"
+        }
+      ],
+      "pedigree": {
+        "notes": "No file is changed. src/sandbox/sandbox_wasm_rt_mem.c compiles wasm-rt-mem-impl.c with abort() defined as a trap, so a memory reservation that fails returns an error instead of ending the process. On MSVC for processors other than x86-64, src/sandbox/sandbox_compat.h defines _addcarry_u64, which the generated C calls and that compiler does not have."
+      },
+      "properties": [
+        {
+          "name": "clockwork:fetch",
+          "value": "WABT"
+        },
+        {
+          "name": "clockwork:modified",
+          "value": "no"
+        },
+        {
+          "name": "clockwork:upstream_commit",
+          "value": "ff0ef7e0009402740c805a9744c09b05be063e48"
+        },
+        {
+          "name": "clockwork:targets",
+          "value": "native"
+        },
+        {
+          "name": "clockwork:option",
+          "value": "CLOCKWORK_SANDBOX_MODULE"
+        },
+        {
+          "name": "clockwork:build-path",
+          "value": "build/sandbox-module/sandbox"
+        }
+      ],
+      "components": [
+        {
+          "type": "library",
+          "bom-ref": "simde",
+          "name": "SIMDe",
+          "version": "v0.8.2",
+          "author": "Evan Nemerson",
+          "description": "WABT's third_party/simde submodule. The generated C includes its wasm/simd128.h for the module's SIMD instructions.",
+          "licenses": [
+            {
+              "expression": "MIT"
+            }
+          ],
+          "purl": "pkg:github/simd-everywhere/simde@v0.8.2",
+          "externalReferences": [
+            {
+              "type": "vcs",
+              "url": "https://github.com/simd-everywhere/simde"
+            }
+          ],
+          "properties": [
+            {
+              "name": "clockwork:modified",
+              "value": "no"
+            },
+            {
+              "name": "clockwork:upstream_commit",
+              "value": "71fd833d9666141edcd1d3c109a80e228303d8d7"
+            },
+            {
+              "name": "clockwork:build-path",
+              "value": "build/sandbox-module/sandbox/simde"
+            }
+          ]
+        },
+        {
+          "type": "library",
+          "bom-ref": "picosha2",
+          "name": "PicoSHA2",
+          "version": "27fcf6979298949e8a462e16d09a0351c18fcaf2",
+          "author": "okdshin",
+          "description": "WABT's third_party/picosha2 submodule. Only the wasm2c tool uses it, on the build machine. No product contains it.",
+          "licenses": [
+            {
+              "expression": "MIT"
+            }
+          ],
+          "scope": "excluded",
+          "purl": "pkg:github/okdshin/PicoSHA2@27fcf6979298949e8a462e16d09a0351c18fcaf2",
+          "externalReferences": [
+            {
+              "type": "vcs",
+              "url": "https://github.com/okdshin/PicoSHA2"
+            }
+          ],
+          "properties": [
+            {
+              "name": "clockwork:modified",
+              "value": "no"
+            },
+            {
+              "name": "clockwork:upstream_commit",
+              "value": "27fcf6979298949e8a462e16d09a0351c18fcaf2"
+            },
+            {
+              "name": "clockwork:build-path",
+              "value": "build/sandbox-module/_deps/wabt-src/third_party/picosha2"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "catch2",
       "name": "Catch2",
       "version": "v3.5.2",

@@ -263,6 +263,42 @@ bool clockwork_host_tempo(ClockworkCore* core, double bpm, uint64_t frame);
 bool clockwork_host_meter(ClockworkCore* core, int32_t num, int32_t den, uint64_t frame);
 bool clockwork_host_playing(ClockworkCore* core, bool playing, uint64_t frame);
 bool clockwork_host_beat(ClockworkCore* core, double beat, uint32_t how, uint64_t frame);
+/* Returns whether num/den is a time signature clockwork_host_meter() accepts.
+ * For a host that stores the meter and applies it later, and has to report
+ * an invalid one to its caller immediately. Call on the audio thread, or
+ * while it is not rendering. */
+bool clockwork_host_meter_valid(ClockworkCore* core, int32_t num, int32_t den);
+
+/* Makes the core's clock count frames from `origin` (NTP seconds) instead of
+ * reading the wall clock: frame f plays at origin + f / rate. A plugin host
+ * or an offline renderer uses this so the same frames always get the same
+ * block times. Call while the audio thread is not rendering, or on the audio
+ * thread between ticks. The clock re-anchors at the next block. Does nothing
+ * for a core that is not live. */
+void clockwork_clock_counts_from(ClockworkCore* core, double origin);
+
+/* Reading and setting a core's timeline, for src/embed/ClockGroup.h, which
+ * keeps several cores on one timeline. Call both on the audio thread,
+ * between ticks.
+ *
+ * clockwork_clock_read() copies the timeline from the clock state that
+ * clients read (clockwork_clock_state.h) into `out`. `generation` changes
+ * whenever the timeline does. clockwork_clock_follow() sets the timeline
+ * from `to` (it ignores to->generation), and the next tick notifies clients
+ * as it does for any timeline change. Both return false and do nothing for a
+ * core that is not live. clockwork_clock_follow() also returns false for an
+ * invalid time signature. */
+typedef struct ClockworkHostTimeline {
+    double   bpm;
+    double   beat_origin_ntp;     /* NTP seconds of beat 0 */
+    double   is_playing_at_ntp;   /* NTP seconds the transport last changed */
+    int32_t  is_playing;
+    int32_t  meter_num;
+    int32_t  meter_den;
+    uint32_t generation;
+} ClockworkHostTimeline;
+bool clockwork_clock_read(ClockworkCore* core, ClockworkHostTimeline* out);
+bool clockwork_clock_follow(ClockworkCore* core, const ClockworkHostTimeline* to);
 
 /* A HOST'S OWN MIDI. A host may supply MIDI ports of its own: a DAW handing
  * a plugin its events, a board reading a UART. It names one in and one out

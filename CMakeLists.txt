@@ -523,16 +523,38 @@ if(EMSCRIPTEN)
         CLOCKWORK_AUDIO_NO_STDIO=1
         CLOCKWORK_IN_RING_SIZE=${CLOCKWORK_IN_RING_SIZE}
         CLOCKWORK_MEM_ARENA_SIZE=${CLOCKWORK_WEB_MEM_ARENA_SIZE}u)
+    # CLOCKWORK_SANDBOX_MODULE builds this same module for a native host that
+    # runs it in a memory sandbox (src/sandbox). wasm2c translates the module
+    # to C that range-checks every memory access against the module's own
+    # memory, so a memory bug in the core, its Rust crates or the guest cannot
+    # reach the host process. Unlike the web module, whose memory is shared
+    # with the page, this module is single-threaded with a private memory. A
+    # native host uses it the way a page without SharedArrayBuffer does: only
+    # the audio thread runs module code, and it copies every message in and
+    # out.
+    option(CLOCKWORK_SANDBOX_MODULE
+        "Build the module for a native host's memory sandbox, and write it out as C (needs a C++ compiler for this machine, to build wasm2c)" OFF)
+    # The sandbox module is built without -pthread. With an unshared memory
+    # wasm2c generates plain loads and stores, which the C compiler can
+    # optimise. With a shared memory every load and store would be a volatile
+    # atomic access. The cost: atomic operations in the module are plain
+    # accesses too, so no other thread may touch module memory while the audio
+    # thread is running module code. src/sandbox copies everything in and out
+    # on the audio thread.
+    set(_cw_web_threads -pthread)
+    if(CLOCKWORK_SANDBOX_MODULE)
+        set(_cw_web_threads "")
+    endif()
     # Every translation unit of the module — clockwork's, the DSP's, the C
     # under both — shares one heap with JavaScript and one set of codegen
     # flags. Directory-wide, so the DSP added below gets them too.
     add_compile_options(
-        -pthread -msimd128 -fwasm-exceptions
+        ${_cw_web_threads} -msimd128 -fwasm-exceptions
         -fno-math-errno -fsigned-zeros -fno-associative-math
         -Wno-nontrivial-memcall -Wno-extern-c-compat
         $<$<CONFIG:Release>:-O3>
         $<$<CONFIG:Release>:-flto>)
-    add_link_options(-pthread -fwasm-exceptions $<$<CONFIG:Release>:-O3> $<$<CONFIG:Release>:-flto>)
+    add_link_options(${_cw_web_threads} -fwasm-exceptions $<$<CONFIG:Release>:-O3> $<$<CONFIG:Release>:-flto>)
 endif()
 
 set(CLOCKWORK_COMPILE_DEFS
@@ -602,6 +624,8 @@ set(CLOCKWORK_CORE_SOURCES
     # than beside a consumer: the engine's own transports call it to deliver a
     # remote peer's traffic, so it is not optional and there is no second copy.
     ${CLOCKWORK_SRC}/clockwork_client.cpp
+    ${CLOCKWORK_SRC}/clockwork_status.cpp
+    ${CLOCKWORK_SRC}/clockwork_profile.cpp
     ${CLOCKWORK_SRC}/clockwork_asset_pool.cpp
     # The parameter table (docs/PARAMS.md): one region, three verbs, the guest's calls.
     ${CLOCKWORK_SRC}/params/params.cpp
@@ -1417,16 +1441,51 @@ if(EMSCRIPTEN)
     if(CLOCKWORK_WEB_EXTRA_EXPORTS)
         list(APPEND CLOCKWORK_WEB_EXPORTS ${CLOCKWORK_WEB_EXTRA_EXPORTS})
     endif()
+    # Extra exports for the sandbox module: functions a native host calls on
+    # the core where the web build goes through JavaScript instead (host
+    # transport and MIDI, the control ring, the profile). The callers are in
+    # src/sandbox.
+    if(CLOCKWORK_SANDBOX_MODULE)
+        list(APPEND CLOCKWORK_WEB_EXPORTS
+            _clockwork_core_close _clockwork_set_profile _clockwork_sample_rate
+            _clockwork_host_tempo _clockwork_host_meter _clockwork_host_meter_valid _clockwork_host_playing _clockwork_host_beat
+            _clockwork_clock_counts_from _clockwork_clock_read _clockwork_clock_follow _clockwork_egress_nrt_drained
+            _clockwork_host_midi_in _clockwork_host_midi_out _clockwork_host_midi_ports _clockwork_host_midi_stats
+            _clockwork_control_ring_write _clockwork_control_waker _clockwork_control_side
+            _clockwork_lanes_base _clockwork_arena_header
+            _clockwork_client_wait _clockwork_client_wake _clockwork_client_core
+            # how much memory the guest needs for an options string; called before memory is laid out
+            _dsp_memory_bytes _dsp_memory_bulk_bytes)
+    endif()
     list(JOIN CLOCKWORK_WEB_EXPORTS "\",\"" _exports_joined)
     set(_exports_file "${CMAKE_CURRENT_BINARY_DIR}/clockwork_web_exports.json")
-    file(WRITE "${_exports_file}" "[\"${_exports_joined}\"]\n")
+    # file(CONFIGURE) rewrites the exports file only when the list changes, and
+    # LINK_DEPENDS (below) relinks the module when it does. Without that, a
+    # changed list would leave an old module that links fine but lacks the
+    # new exports.
+    file(CONFIGURE OUTPUT "${_exports_file}" CONTENT "[\"${_exports_joined}\"]\n" @ONLY)
+
+    # The web module is written to the dist folder the page's bundle reads.
+    # The sandbox module is written to CLOCKWORK_SANDBOX_DIR in the build
+    # tree, next to the C generated from it.
+    set(_cw_module_name "${CLOCKWORK_WEB_MODULE_NAME}")
+    set(_cw_module_dir  "${CLOCKWORK_WEB_DIST_DIR}")
+    set(_cw_module_memory -Wl,--import-memory,--shared-memory,--allow-multiple-definition)
+    if(CLOCKWORK_SANDBOX_MODULE)
+        set(CLOCKWORK_SANDBOX_DIR "${CMAKE_BINARY_DIR}/sandbox" CACHE PATH
+            "Where the sandbox module and its C are written")
+        set(_cw_module_name clockwork_module)
+        set(_cw_module_dir  "${CLOCKWORK_SANDBOX_DIR}")
+        set(_cw_module_memory -Wl,--allow-multiple-definition)
+    endif()
 
     add_executable(clockwork_web ${CLOCKWORK_SRC}/web_module.cpp)
     set_target_properties(clockwork_web PROPERTIES
-        OUTPUT_NAME "${CLOCKWORK_WEB_MODULE_NAME}"
+        OUTPUT_NAME "${_cw_module_name}"
         SUFFIX ".wasm"
-        RUNTIME_OUTPUT_DIRECTORY "${CLOCKWORK_WEB_DIST_DIR}")
+        RUNTIME_OUTPUT_DIRECTORY "${_cw_module_dir}")
     target_link_libraries(clockwork_web PRIVATE clockwork_bundle)
+    set_property(TARGET clockwork_web APPEND PROPERTY LINK_DEPENDS "${_exports_file}")
     target_link_options(clockwork_web PRIVATE
         -sSTANDALONE_WASM
         -sNO_FILESYSTEM=1
@@ -1437,16 +1496,76 @@ if(EMSCRIPTEN)
         -sSTACK_SIZE=${CLOCKWORK_WEB_STACK_SIZE}
         "-sEXPORTED_FUNCTIONS=@${_exports_file}"
         --no-entry
-        -Wl,--import-memory,--shared-memory,--allow-multiple-definition
+        ${_cw_module_memory}
         -sASSERTIONS=${CLOCKWORK_WEB_ASSERTIONS}
         -sSAFE_HEAP=${CLOCKWORK_WEB_SAFE_HEAP}
         $<$<BOOL:${CLOCKWORK_WEB_KEEP_NAMES}>:--profiling-funcs>
-        $<$<BOOL:${CLOCKWORK_WEB_LINK_MAP}>:-Wl,--Map=${CLOCKWORK_WEB_DIST_DIR}/${CLOCKWORK_WEB_MODULE_NAME}.map>
+        $<$<BOOL:${CLOCKWORK_WEB_LINK_MAP}>:-Wl,--Map=${_cw_module_dir}/${_cw_module_name}.map>
         # src/guest_malloc.cpp: the program's allocator calls go through
         # clockwork, which counts the guest's. Allocations are untouched.
         $<$<BOOL:${CLOCKWORK_WEB_COUNT_GUEST_MALLOC}>:-Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=free>
         -sERROR_ON_UNDEFINED_SYMBOLS=1)
-    message(STATUS "web module: ${CLOCKWORK_WEB_DIST_DIR}/${CLOCKWORK_WEB_MODULE_NAME}.wasm")
+    message(STATUS "web module: ${_cw_module_dir}/${_cw_module_name}.wasm")
+
+    # Translate the sandbox module to C. wasm2c writes several files
+    # (--num-outputs) so they compile in parallel. The files needed to compile
+    # that C are copied into the same folder from the same WABT checkout: the
+    # wasm2c runtime (wasm-rt/) and the SIMD headers (simde/). A native build
+    # only needs that folder (its CLOCKWORK_SANDBOX_DIR), not Emscripten or
+    # WABT.
+    # --enable-threads is required because the Rust crates are compiled with
+    # atomics, so the module contains atomic instructions although it runs on
+    # one thread.
+    if(CLOCKWORK_SANDBOX_MODULE)
+        include(external/fetch-wabt.cmake)
+        clockwork_fetch_wabt()
+        # Write the module's memory layout to clockwork_module_layout.h for
+        # src/sandbox: the same numbers js/memory_layout.js gives the web build.
+        foreach(_which returns-offset returns-size assets-offset assets-size)
+            execute_process(COMMAND ${NODE_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/get_memory_config.js" ${_which}
+                            OUTPUT_VARIABLE _mem OUTPUT_STRIP_TRAILING_WHITESPACE RESULT_VARIABLE _mem_rc)
+            if(NOT _mem_rc EQUAL 0)
+                message(FATAL_ERROR "scripts/get_memory_config.js ${_which} failed")
+            endif()
+            string(REPLACE "-" "_" _name "${_which}")
+            set(_cw_layout_${_name} "${_mem}")
+        endforeach()
+        file(CONFIGURE OUTPUT "${CLOCKWORK_SANDBOX_DIR}/clockwork_module_layout.h" CONTENT
+"/* Generated by the sandbox module build: offsets and sizes of the regions in module memory (js/memory_layout.js). */
+#ifndef CLOCKWORK_MODULE_LAYOUT_H
+#define CLOCKWORK_MODULE_LAYOUT_H
+#define CLOCKWORK_MODULE_INITIAL_BYTES  ${CLOCKWORK_WEB_INITIAL_MEMORY}ull
+#define CLOCKWORK_MODULE_MAX_BYTES      ${CLOCKWORK_WEB_MAX_MEMORY}ull
+#define CLOCKWORK_MODULE_ARENA_BYTES    ${CLOCKWORK_WEB_MEM_ARENA_SIZE}u
+#define CLOCKWORK_MODULE_RETURNS_OFFSET ${_cw_layout_returns_offset}u
+#define CLOCKWORK_MODULE_RETURNS_BYTES  ${_cw_layout_returns_size}u
+#define CLOCKWORK_MODULE_ASSETS_OFFSET  ${_cw_layout_assets_offset}u
+#define CLOCKWORK_MODULE_ASSETS_BYTES   ${_cw_layout_assets_size}u
+#endif
+" @ONLY)
+        set(_cw_sandbox_c "${CLOCKWORK_SANDBOX_DIR}/clockwork_module.h")
+        add_custom_command(OUTPUT "${_cw_sandbox_c}"
+            COMMAND ${CMAKE_COMMAND} -E rm -rf "${CLOCKWORK_SANDBOX_DIR}/wasm-rt" "${CLOCKWORK_SANDBOX_DIR}/simde"
+            COMMAND "${CLOCKWORK_WASM2C}" "$<TARGET_FILE:clockwork_web>" --enable-threads
+                    --module-name=clockwork --num-outputs=8 -o "${CLOCKWORK_SANDBOX_DIR}/clockwork_module.c"
+            COMMAND ${CMAKE_COMMAND} -E copy_directory "${CLOCKWORK_WABT_SOURCE_DIR}/third_party/simde/simde" "${CLOCKWORK_SANDBOX_DIR}/simde"
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${CLOCKWORK_SANDBOX_DIR}/wasm-rt"
+            COMMAND ${CMAKE_COMMAND} -E copy
+                    "${CLOCKWORK_WABT_SOURCE_DIR}/wasm2c/wasm-rt.h"
+                    "${CLOCKWORK_WABT_SOURCE_DIR}/wasm2c/wasm-rt-impl.h"
+                    "${CLOCKWORK_WABT_SOURCE_DIR}/wasm2c/wasm-rt-impl.c"
+                    "${CLOCKWORK_WABT_SOURCE_DIR}/wasm2c/wasm-rt-impl-tableops.inc"
+                    "${CLOCKWORK_WABT_SOURCE_DIR}/wasm2c/wasm-rt-mem-impl.c"
+                    "${CLOCKWORK_WABT_SOURCE_DIR}/wasm2c/wasm-rt-mem-impl-helper.inc"
+                    "${CLOCKWORK_WABT_SOURCE_DIR}/wasm2c/wasm-rt-exceptions.h"
+                    "${CLOCKWORK_WABT_SOURCE_DIR}/wasm2c/wasm-rt-exceptions-impl.c"
+                    "${CLOCKWORK_SANDBOX_DIR}/wasm-rt/"
+            DEPENDS clockwork_web clockwork_wasm2c
+            COMMENT "The sandbox module as C (wasm2c)"
+            VERBATIM)
+        add_custom_target(clockwork_sandbox_module ALL DEPENDS "${_cw_sandbox_c}")
+        message(STATUS "sandbox module as C: ${CLOCKWORK_SANDBOX_DIR}")
+    endif()
 endif()
 
 # ── Windows version resource ─────────────────────────────────────────────────
@@ -1699,6 +1818,21 @@ endif()
 if(BUILD_TESTS AND CLOCKWORK_STANDALONE)
     enable_testing()
     add_subdirectory(test)
+endif()
+
+# ─── Clockwork, sandboxed ────────────────────────────────────────────────────
+# clockwork_sandboxed: a second library beside `clockwork`, for a host that
+# runs the core and the guest in a memory sandbox. The embed layer is native,
+# and the core and guest come from the sandbox module's C
+# (src/sandbox/CMakeLists.txt). It is built when CLOCKWORK_SANDBOX_DIR is set
+# to the folder with that C, which an Emscripten configure of this tree with
+# CLOCKWORK_SANDBOX_MODULE=ON writes.
+if(NOT EMSCRIPTEN)
+    set(CLOCKWORK_SANDBOX_DIR "" CACHE PATH
+        "The sandbox module's C (written by an Emscripten configure with CLOCKWORK_SANDBOX_MODULE=ON): builds clockwork_sandboxed from it")
+    if(CLOCKWORK_SANDBOX_DIR)
+        add_subdirectory(src/sandbox)
+    endif()
 endif()
 
 # ─── Warnings as errors, for Clockwork's own targets ─────────────────────────

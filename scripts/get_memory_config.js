@@ -208,6 +208,17 @@ try {
         // Accommodates large RT pools (up to 256MB) and large sample libraries.
         const maxTotalMemory = 2 * 1024 * 1024 * 1024; // 2GB
         console.log(maxTotalMemory);
+    } else if (arg === 'returns-offset') {
+        // Offsets and initial sizes of the returns and assets lanes, for a
+        // native host of the sandbox module (CLOCKWORK_SANDBOX_MODULE), which
+        // cannot import memory_layout.js.
+        console.log(memory.returnsOffset);
+    } else if (arg === 'returns-size') {
+        console.log(memory.returnsSize);
+    } else if (arg === 'assets-offset') {
+        console.log(memory.assetsOffset);
+    } else if (arg === 'assets-size') {
+        console.log(memory.assetsSize);
     } else {
         // Default: output initial memory
         console.log(totalMemory);

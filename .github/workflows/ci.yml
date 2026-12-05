@@ -822,3 +822,89 @@ jobs:
           name: playwright-report
           path: playwright-report
           if-no-files-found: ignore
+
+  # The engine in a memory sandbox (src/sandbox). sandbox-module builds the
+  # module with Emscripten and wasm2c translates it to C, once. Each sandbox
+  # job then compiles that C with its platform's compiler into
+  # clockwork_sandboxed and runs clockwork_sandbox_tests. A native build needs
+  # only the folder of C, so the artifact is all the sandbox jobs take from
+  # sandbox-module: they install no Emscripten and no WABT.
+  sandbox-module:
+    name: sandbox module (wasm2c)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22.x
+      - uses: emscripten-core/setup-emsdk@v16
+        with:
+          version: 4.0.21
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          # The nightly the web job pins: the module is the web module's
+          # sources, built without threads.
+          toolchain: nightly-2026-07-02
+          components: rust-src
+          targets: wasm32-unknown-emscripten
+      - name: Build the sandbox module
+        run: scripts/build-sandbox-module.sh build/sandbox-module
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sandbox-module
+          path: build/sandbox-module/sandbox
+          if-no-files-found: error
+
+  sandbox:
+    name: sandbox (${{ matrix.platform }})
+    needs: sandbox-module
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux-x64
+          - os: macos-latest
+            platform: macos-arm64
+          - os: windows-latest
+            platform: windows-x64
+          # MSVC for arm64 has no _addcarry_u64, which wasm2c's bounds checks
+          # call when the compiler is MSVC (src/sandbox/sandbox_compat.h).
+          - os: windows-11-arm
+            platform: windows-arm64
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake pkg-config \
+            libasound2-dev libudev-dev libjack-jackd2-dev \
+            libpipewire-0.3-dev
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: sandbox-module
+          path: sandbox-module
+
+      # The workspace path with forward slashes, so CMake reads it the same
+      # on Windows.
+      - name: Configure
+        shell: bash
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=ON -DCLOCKWORK_WERROR=ON \
+            -DCLOCKWORK_SANDBOX_DIR="${GITHUB_WORKSPACE//\\//}/sandbox-module"
+
+      - name: Build clockwork_sandbox_tests
+        run: cmake --build build --config Release --parallel 2 --target clockwork_sandbox_tests
+
+      - name: Test
+        shell: bash
+        timeout-minutes: 15
+        run: ctest --test-dir build -C Release --output-on-failure -R '^clockwork_sandbox_tests$' --timeout 600

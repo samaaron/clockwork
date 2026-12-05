@@ -75,8 +75,7 @@ bool EmbedControl::offer(void* ctx, const void* callCtx, const uint8_t* data, st
     // No room in the ring: dropped, counted, and said the first few times.
     // The sender gets no reply, as on a booted engine whose own hand-over is
     // full (ClockworkEngine::nrtForwardSink).
-    if (PerformanceMetrics* metrics = clockwork::metrics_in(clockwork::arena_base(self->mCore)))
-        metrics->messages_dropped.fetch_add(1, std::memory_order_relaxed);
+    clockwork_control_count_dropped(self->mCore, 1);
     if (self->mDroppedLog.say()) {
         std::size_t a = 0;
         while (a < len && a < 64 && data[a] != '\0') ++a;

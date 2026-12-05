@@ -130,6 +130,14 @@ static bool control_ring_write(ClockworkCore* core, uint8_t* base, const uint8_t
         osc, len, token);
 }
 
+const char* clockwork_core_fault(ClockworkCore*) { return nullptr; }
+void clockwork_core_test_trap(ClockworkCore*) {}
+
+void clockwork_control_count_dropped(ClockworkCore* core, uint32_t n) {
+    if (PerformanceMetrics* metrics = clockwork::metrics_in(clockwork::arena_base(core)))
+        metrics->messages_dropped.fetch_add(n, std::memory_order_relaxed);
+}
+
 bool clockwork_control_ring_write(ClockworkCore* core, const uint8_t* osc, uint32_t len, uint32_t token) {
     uint8_t* const base = clockwork::laid_out_base(core);
     return base && osc && len != 0 && control_ring_write(core, base, osc, len, token);
@@ -354,6 +362,10 @@ int clockwork_egress_wait(ClockworkCore* core, uint32_t* seen, uint32_t timeout_
     const int moved = clockwork_core_said_wait(core, *seen, timeout_ms);
     if (moved >= 0) *seen = clockwork_core_said_value(core);
     return moved;
+}
+
+void clockwork_egress_nrt_drained(ClockworkCore* core, bool drained) {
+    if (clockwork::CoreState* st = clockwork::state(core)) st->egress.nrt_drained.store(drained, std::memory_order_relaxed);
 }
 
 void clockwork_egress_wake(ClockworkCore* core) {

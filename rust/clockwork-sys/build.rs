@@ -133,7 +133,19 @@ fn main() {
     let link = cache.flag("CLOCKWORK_LINK");
     let comms = env::var_os("CARGO_FEATURE_COMMS").is_some();
 
-    let mut targets = vec!["clockwork".to_string(), dsp.clone()];
+    // Sandboxed build: CLOCKWORK_SANDBOX_DIR points at the sandbox module's C
+    // (src/sandbox/CMakeLists.txt). Build and link only the
+    // clockwork_sandboxed archive, which contains the native embed layer and
+    // the module. Don't link the native core, the guest, the device layer or
+    // the Rust crates that are compiled into the module. A host links the
+    // Rust crates it needs natively itself (audio decode, gamepad).
+    let sandboxed = !cache.get("CLOCKWORK_SANDBOX_DIR").is_empty();
+    println!("cargo:sandboxed={}", if sandboxed { 1 } else { 0 });
+    let mut targets = if sandboxed {
+        vec!["clockwork_sandboxed".to_string()]
+    } else {
+        vec!["clockwork".to_string(), dsp.clone()]
+    };
     if comms {
         targets.push("clockwork_comms".into());
     }
@@ -143,11 +155,15 @@ fn main() {
     // Each named by directory and stem so rustc finds `libX.a` or `X.lib`
     // itself. A multi-configuration generator puts them one level down,
     // under the configuration's name.
-    let mut libs = vec![
-        (bin.clone(), "clockwork"),
-        (bin.join(format!("dsp-{dsp}")), dsp.as_str()),
-    ];
-    if device {
+    let mut libs = if sandboxed {
+        vec![(bin.join("src/sandbox"), "clockwork_sandboxed")]
+    } else {
+        vec![
+            (bin.clone(), "clockwork"),
+            (bin.join(format!("dsp-{dsp}")), dsp.as_str()),
+        ]
+    };
+    if device && !sandboxed {
         libs.push((bin.join("smoothie"), "smoothie"));
     }
     if comms {

@@ -423,25 +423,7 @@ extern "C" {
     static constexpr bool kArenaBeforeCore = false;
 #endif
 
-    static void fill_profile(ClockworkProfile* out, const clockwork::Profile& p) {
-        if (!out || out->struct_bytes < sizeof(ClockworkProfile)) return;
-        out->struct_bytes       = sizeof(ClockworkProfile);
-        out->in_ring_bytes      = p.in_ring_bytes;
-        out->rt_out_ring_bytes  = p.rt_out_ring_bytes;
-        out->nrt_out_ring_bytes = p.nrt_out_ring_bytes;
-        out->scope_frames       = p.scope_frames;
-        out->scope_channels     = p.scope_channels;
-        out->tap_slots          = p.tap_slots;
-        out->track_tap_slots    = p.track_tap_slots;
-        out->tap_ring_frames    = p.tap_ring_frames;
-        out->window_bytes       = p.window_bytes;
-        out->persist_bytes      = p.persist_bytes;
-    }
-
-    void clockwork_profile_default(ClockworkProfile* out) {
-        fill_profile(out, clockwork::kDefaultProfile);   // default-layout-ok: what the call is for
-    }
-    void clockwork_profile_plugin(ClockworkProfile* out) { fill_profile(out, clockwork::kPluginProfile); }
+    // clockwork_profile_default and clockwork_profile_plugin are in clockwork_profile.cpp.
 
     // A host's profile as the layout reads it, or why it is not one.
     static const char* read_profile(const ClockworkProfile* profile, clockwork::Profile& p) {
@@ -1499,6 +1481,9 @@ extern "C" {
         said.frame = frame;
         return host_says(core, said);
     }
+    EMSCRIPTEN_KEEPALIVE bool clockwork_host_meter_valid(ClockworkCore*, int32_t num, int32_t den) {
+        return clockwork_timeline_meter_valid(num, den);
+    }
     EMSCRIPTEN_KEEPALIVE bool clockwork_host_playing(ClockworkCore* core, bool playing, uint64_t frame) {
         clockwork::HostWord said;
         said.kind = clockwork::HostWord::Playing;
@@ -1514,6 +1499,36 @@ extern "C" {
         said.how = how;
         said.frame = frame;
         return host_says(core, said);
+    }
+
+    // clockwork_clock_counts_from(), clockwork_clock_read() and clockwork_clock_follow() (lanes.h).
+    EMSCRIPTEN_KEEPALIVE void clockwork_clock_counts_from(ClockworkCore* core, double origin) {
+        if (ClockworkClock* clock = clockwork::clock_of(core)) clock->setFreewheelClock(true, origin);
+    }
+    EMSCRIPTEN_KEEPALIVE bool clockwork_clock_read(ClockworkCore* core, ClockworkHostTimeline* out) {
+        ClockworkClock* clock = clockwork::clock_of(core);
+        const ClockworkClockState* state = clock ? clock->state() : nullptr;
+        if (!state || !out) return false;
+        const ClockworkClockSnapshot now = readClockworkClock(state);
+        out->bpm = now.bpm;
+        out->beat_origin_ntp = now.beat_origin_ntp;
+        out->is_playing_at_ntp = now.is_playing_at_ntp;
+        out->is_playing = now.is_playing ? 1 : 0;
+        out->meter_num = now.meter_num;
+        out->meter_den = now.meter_den;
+        out->generation = now.generation;
+        return true;
+    }
+    EMSCRIPTEN_KEEPALIVE bool clockwork_clock_follow(ClockworkCore* core, const ClockworkHostTimeline* to) {
+        ClockworkClock* clock = clockwork::clock_of(core);
+        ClockworkClockState* state = clock ? clock->state() : nullptr;
+        if (!state || !to || !clockwork_timeline_meter_valid(to->meter_num, to->meter_den)) return false;
+        state->setTempo(to->bpm, to->beat_origin_ntp);
+        state->setTransport(to->is_playing != 0, to->is_playing_at_ntp);
+        state->setMeter(to->meter_num, to->meter_den);
+        if (clockwork::CoreClock* c = clockwork::core_clock(core))
+            c->host_moved |= clockwork::kHostMovedTempo | clockwork::kHostMovedGrid | clockwork::kHostMovedTransport;
+        return true;
     }
 
     // A host's own MIDI (lanes.h).

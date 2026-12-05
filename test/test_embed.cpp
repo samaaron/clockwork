@@ -116,6 +116,24 @@ TEST_CASE("embed: attach hands back a handle with the engine's geometry and a wo
                     0x5a5a, "/dummy/pong"));
 }
 
+// A native engine has no module to trap. clockwork_embed_fault() returns NULL, clockwork_embed_test_trap() does
+// nothing, and the engine still renders and replies after it.
+TEST_CASE("embed: on a native engine clockwork_embed_fault() is null and clockwork_embed_test_trap() does nothing", "[embed]") {
+    Handle e;
+    REQUIRE(e.h != nullptr);
+    CHECK(clockwork_embed_fault(e.h) == nullptr);
+    clockwork_embed_test_trap(e.h);
+    ClockworkClient* c = clockwork_embed_client(e.h);
+    const auto ping = osc_test::message("/dummy/ping");
+    REQUIRE(clockwork_client_send(c, ping.ptr(), ping.size(), 0x5b5b) == CLOCKWORK_OK);
+    std::vector<float> l(64), r(64);
+    float* out[2] = { l.data(), r.data() };
+    REQUIRE(clockwork_embed_render(e.h, out, 2, nullptr, 0, 64) == 64);
+    CHECK(clockwork_embed_fault(e.h) == nullptr);
+    CHECK(takeReply([c](ClockworkClientMessage* m, uint32_t max) { return clockwork_client_poll(c, m, max); },
+                    0x5b5b, "/dummy/pong"));
+}
+
 // Engines side by side in one process (docs/ENGINES.md.2): each
 // handle is an engine of its own, with its own memory, client and stream,
 // and closing one leaves the other running.

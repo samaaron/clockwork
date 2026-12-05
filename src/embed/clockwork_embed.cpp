@@ -4,9 +4,8 @@
 // The device boot is native/ClockworkEmbedDevice.cpp.
 #include "clockwork_embed_impl.h"
 #include "clock/host_transport.h" // HostWord, hostTempoValid
-#include "clock/ClockworkClock.h" // setFreewheelClock
-#include "core_state.h"           // clock_of
 #include "lanes/lanes.h"
+#include "lanes/lanes_internal.h" // clockwork_egress_nrt_drained
 #include "clockwork_config.h"   // clockwork_log
 #include "memory_profile.h"     // CLOCKWORK_EMBED_ASSETS_BYTES
 #include "shared_memory.h"      // GUEST_CONFIG_SIZE
@@ -162,7 +161,7 @@ bool sameCount(const ClockworkEmbed* h, const GroupBlock& block) { return block.
 // afresh at its next block; one that has not is anchored at its first anyway.
 void setOrigin(ClockworkEmbed* h, double origin) {
     h->origin = origin;
-    if (ClockworkClock* clock = clockwork::clock_of(h->core)) clock->setFreewheelClock(true, origin);
+    clockwork_clock_counts_from(h->core, origin);
     if (h->ticked) audioStarts(h);
 }
 
@@ -183,7 +182,7 @@ void place(ClockworkEmbed* h, double epoch, uint64_t at) {
     for (ClockworkEmbed::Said& said : h->said)
         if (said.said) said.word.frame = said.word.frame - was + at;
     h->origin = epoch;
-    if (ClockworkClock* clock = clockwork::clock_of(h->core)) clock->setFreewheelClock(true, epoch);
+    clockwork_clock_counts_from(h->core, epoch);
     audioStarts(h);
 }
 
@@ -191,16 +190,12 @@ void place(ClockworkEmbed* h, double epoch, uint64_t at) {
 // move of it.
 void takeTimeline(ClockworkEmbed* h) {
     clockwork::ClockGroup::Grid grid;
-    ClockworkClock* clock = clockwork::clock_of(h->core);
-    ClockworkClockState* state = clock ? clock->state() : nullptr;
-    if (!state || !h->group->timeline(grid) || !clockwork_timeline_meter_valid(grid.num, grid.den)) return;
-    state->setTempo(grid.bpm, grid.origin);
-    state->setTransport(grid.playing, grid.playingAt);
-    state->setMeter(grid.num, grid.den);
-    if (clockwork::CoreClock* cc = clockwork::core_clock(h->core))
-        cc->host_moved |= clockwork::kHostMovedTempo | clockwork::kHostMovedGrid | clockwork::kHostMovedTransport;
+    if (!h->group->timeline(grid)) return;
+    const ClockworkHostTimeline to { grid.bpm, grid.origin, grid.playingAt, grid.playing ? 1 : 0, grid.num, grid.den, 0 };
+    ClockworkHostTimeline now {};
+    if (!clockwork_clock_follow(h->core, &to) || !clockwork_clock_read(h->core, &now)) return;
     h->gaveTimeline   = true;
-    h->gaveGeneration = readClockworkClock(state).generation;
+    h->gaveGeneration = now.generation;
     h->gavePlaying    = grid.playing;
     h->gaveNum        = grid.num;
     h->gaveDen        = grid.den;
@@ -209,16 +204,16 @@ void takeTimeline(ClockworkEmbed* h) {
 // The engine's timeline, given to the group when it has moved since it was
 // last given.
 void giveTimeline(ClockworkEmbed* h) {
-    ClockworkClock* clock = clockwork::clock_of(h->core);
-    if (!clock || !clock->state()) return;
-    const ClockworkClockSnapshot now = readClockworkClock(clock->state());
-    if (h->gaveTimeline && now.generation == h->gaveGeneration && now.is_playing == h->gavePlaying
+    ClockworkHostTimeline now {};
+    if (!clockwork_clock_read(h->core, &now)) return;
+    const bool playing = now.is_playing != 0;
+    if (h->gaveTimeline && now.generation == h->gaveGeneration && playing == h->gavePlaying
         && now.meter_num == h->gaveNum && now.meter_den == h->gaveDen)
         return;
-    h->group->setTimeline({ now.bpm, now.beat_origin_ntp, now.is_playing_at_ntp, now.is_playing, now.meter_num, now.meter_den });
+    h->group->setTimeline({ now.bpm, now.beat_origin_ntp, now.is_playing_at_ntp, playing, now.meter_num, now.meter_den });
     h->gaveTimeline   = true;
     h->gaveGeneration = now.generation;
-    h->gavePlaying    = now.is_playing;
+    h->gavePlaying    = playing;
     h->gaveNum        = now.meter_num;
     h->gaveDen        = now.meter_den;
 }
@@ -355,19 +350,17 @@ ClockworkEmbed* clockwork_embed_attach(const ClockworkEmbedConfig* config, Clock
         return nullptr;
     }
     initCore(h, config);
-    // Frame-count mode: switch the core's clock to freewheel from the given
-    // origin. Done once, at attach. setFreewheelClock resets the clock to the
-    // origin, so reconfigure must not call it again.
+    // Frame-count mode: the core's clock counts frames from the given origin.
+    // Call clockwork_clock_counts_from() only here, at attach. It resets the
+    // clock to the origin, so reconfigure must not call it again.
     // An engine in a clock group counts frames too, from the wall clock now
     // when it was given no origin.
     const double origin = config->time_origin_ntp != 0.0 ? config->time_origin_ntp
                         : config->clock_group != 0u ? ntpNow() : 0.0;
     if (origin != 0.0) {
-        if (ClockworkClock* clock = clockwork::clock_of(core)) {
-            clock->setFreewheelClock(true, origin);
-            h->fromFrames = true;
-            h->origin = origin;
-        }
+        clockwork_clock_counts_from(core, origin);
+        h->fromFrames = true;
+        h->origin = origin;
     }
     if (config->clock_group != 0u && h->fromFrames) {
         try {
@@ -418,8 +411,7 @@ ClockworkEmbed* clockwork_embed_attach(const ClockworkEmbedConfig* config, Clock
     // The client reads the NRT-out ring as well as the audio thread's
     // (clockwork_client_poll), so a line written off the ticking thread goes
     // there, and the audio thread's ring keeps its one writer.
-    if (clockwork::CoreState* st = clockwork::state(core))
-        st->egress.nrt_drained.store(true, std::memory_order_relaxed);
+    clockwork_egress_nrt_drained(core, true);
 #ifdef CLOCKWORK_GAMEPAD
     h->control = EmbedControl::make(core, config->flags);
 #endif
@@ -495,7 +487,7 @@ ClockworkStatus clockwork_embed_tempo(ClockworkEmbed* h, double bpm, uint32_t fr
     return hostSays(h, word, frame);
 }
 ClockworkStatus clockwork_embed_meter(ClockworkEmbed* h, int32_t num, int32_t den, uint32_t frame) {
-    if (!clockwork_timeline_meter_valid(num, den)) return CLOCKWORK_E_ARG;
+    if (!h || !clockwork_host_meter_valid(h->core, num, den)) return CLOCKWORK_E_ARG;
     clockwork::HostWord word;
     word.kind = clockwork::HostWord::Meter;
     word.num = num;
@@ -703,6 +695,11 @@ uint32_t clockwork_embed_control_pass(ClockworkEmbed* h) {
     return 0;
 }
 
+const char* clockwork_embed_fault(const ClockworkEmbed* h) { return h ? clockwork_core_fault(h->core) : nullptr; }
+void clockwork_embed_test_trap(ClockworkEmbed* h) {
+    if (h) clockwork_core_test_trap(h->core);
+}
+
 void clockwork_embed_close(ClockworkEmbed* h) {
     if (!h) return;
 #ifdef CLOCKWORK_GAMEPAD
@@ -711,8 +708,7 @@ void clockwork_embed_close(ClockworkEmbed* h) {
 #endif
     if (h->ownsClient && h->client) {
         // Nobody reads the NRT-out ring from here on.
-        if (clockwork::CoreState* st = clockwork::state(h->core))
-            st->egress.nrt_drained.store(false, std::memory_order_relaxed);
+        clockwork_egress_nrt_drained(h->core, false);
         clockwork_client_close(h->client);
     }
     if (h->closeEngine) h->closeEngine(h->engine);
