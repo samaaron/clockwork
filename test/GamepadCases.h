@@ -258,12 +258,35 @@ inline void unsubscribe(Client& client) {
     REQUIRE(replied(all));
 }
 
+// Returns once the audio thread has handled everything written to the engine
+// before this call. It sends /dummy/ping, which the guest answers on the audio
+// thread, and waits for /dummy/pong. The audio thread reads its input in the
+// order written, so a pad event written earlier has been routed by then.
+inline void untilAudioThreadHasReadInput(Client& client) {
+    client.send(osc_test::message("/dummy/ping"));
+    const auto ponged = [](const Heard& h) {
+        for (const auto& one : h)
+            if (one.address == "/dummy/pong") return true;
+        return false;
+    };
+    const Heard all = client.heardUntil(ponged);
+    INFO("waiting for /dummy/pong, heard: " << addresses(all));
+    REQUIRE(ponged(all));
+}
+
 // A client that is not subscribed gets no event from a pad. Once it has
 // subscribed it gets the pad's next event, and not the one before.
+//
+// The pad's event is routed on the audio thread, and a full engine handles the
+// subscribe on its control thread. Nothing orders the two, so the case waits
+// until the audio thread has routed the first press before it subscribes.
+// Without the wait, a control thread that handles the subscribe before the
+// next audio block makes the engine broadcast the first press to the client.
 inline void aClientThatHasNotAskedIsToldNothing(Client& client, const char* name) {
     unsubscribe(client);
     Pad pad(name);
     pad.button(kSouth, true, kMoment + 1);
+    untilAudioThreadHasReadInput(client);
     subscribe(client);
     pad.button(kWest, true, kMoment + 2);
     const Heard all = untilButtons(client, pad.handle, 1);
