@@ -136,6 +136,10 @@ if(BUILD_TESTS AND TARGET Catch2::Catch2WithMain)
             target_link_libraries(clockwork_sandbox_tests PRIVATE
                 "-framework GameController" "-framework CoreFoundation" "-framework Foundation" objc
                 "-framework CoreMIDI" "-framework CoreAudio")
+        elseif(WIN32)
+            # The Windows libraries Rust's std needs, as the native library links them (CMakeLists.txt, the list
+            # from `rustc --print native-static-libs`).
+            target_link_libraries(clockwork_sandbox_tests PRIVATE ntdll userenv dbghelp)
         elseif(UNIX)
             target_link_libraries(clockwork_sandbox_tests PRIVATE udev asound)
         endif()

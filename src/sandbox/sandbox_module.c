@@ -83,7 +83,8 @@ u32 w2c_wasi__snapshot__preview1_environ_sizes_get(struct w2c_wasi__snapshot__pr
     memcpy(must(w->memory, bytes, 4), &none, 4);
     return 0;
 }
-u32 w2c_wasi__snapshot__preview1_environ_get(struct w2c_wasi__snapshot__preview1* w, u32 environ, u32 buf) { (void)w; (void)environ; (void)buf; return 0; }
+/* The parameter after `w` is not named `environ`: on Windows that name is a macro (stdlib.h). */
+u32 w2c_wasi__snapshot__preview1_environ_get(struct w2c_wasi__snapshot__preview1* w, u32 pointers, u32 buf) { (void)w; (void)pointers; (void)buf; return 0; }
 /* getcwd fails with ENOENT (-44). */
 u32 w2c_env_0x5F_syscall_getcwd(struct w2c_env* e, u32 buf, u32 size) { (void)e; (void)buf; (void)size; return (u32)-44; }
 /* No code keeps a pointer into the memory (see clockwork_sandbox_at), so growth needs no action. */
