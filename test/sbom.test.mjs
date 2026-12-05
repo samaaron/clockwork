@@ -12,7 +12,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -121,7 +121,7 @@ test("the web client's runtime npm packages, and no dev dependency", () => {
 // is looked up one way or another, nothing vendored is skipped, an advisory
 // fails the scan unless a VEX statement accepts it, a stale statement fails
 // it, and a fetched library's recorded commit must still be its tag.
-const { lookup, scan } = await import(script);
+const { fetchRetrying, lookup, scan } = await import(script);
 const files = TARGETS.map((t) => join(out, `clockwork-${t}.cdx.json`));
 const canary = join(root, "test", "fixtures", "sbom-canary.cdx.json");
 const quiet = { osv: async (qs) => qs.map(() => []), nvd: async () => [], tag: () => undefined, vex: { vulnerabilities: [] } };
@@ -184,10 +184,11 @@ test("an advisory fails the scan, and a VEX statement for that component accepts
   assert.deepEqual(open.problems, ["1 open advisories"]);
   assert.ok(open.lines.some((l) => l.startsWith("oscpack 1.1.0") && l.endsWith("1: OSV-2020-1372")));
 
-  const statement = { id: "OSV-2020-1372", affects: [{ ref: "oscpack" }], analysis: { state: "not_affected", justification: "code_not_present" } };
-  const accepted = await scan(files, { ...quiet, osv, tag: recorded, vex: { vulnerabilities: [statement] } });
+  const statement = { id: "OSV-2020-1372", affects: [{ ref: "oscpack" }], analysis: { state: "not_affected", justification: "code_not_present" },
+                      properties: [{ name: "clockwork:review_by", value: "2027-06-01" }] };
+  const accepted = await scan(files, { ...quiet, osv, tag: recorded, today: "2026-12-05", vex: { vulnerabilities: [statement] } });
   assert.deepEqual(accepted.problems, []);
-  assert.ok(accepted.lines.some((l) => l.startsWith("oscpack 1.1.0") && l.endsWith("1: OSV-2020-1372 (not_affected)")));
+  assert.ok(accepted.lines.some((l) => l.startsWith("oscpack 1.1.0") && l.endsWith("1: OSV-2020-1372 (not_affected, review by 2027-06-01)")));
 
   // A statement for another component, or one under investigation, accepts nothing.
   for (const wrong of [{ ...statement, affects: [{ ref: "clap" }] }, { ...statement, analysis: { state: "in_triage" } }]) {
@@ -201,6 +202,107 @@ test("a VEX statement that matches nothing is stale and fails the scan", async (
   const { problems } = await scan(files, { ...quiet, tag: recorded, vex: { vulnerabilities: [stale] } });
   assert.equal(problems.length, 1);
   assert.match(problems[0], /CVE-2000-0001 for oscpack matches no advisory the scan found; stale/);
+});
+
+// A property of a statement in docs/vex.cdx.json.
+const vexProp = (n, value) => ({ name: `clockwork:${n}`, value });
+
+test("a statement accepts an advisory only with a review date that has not passed", async () => {
+  const osv = async (qs) => qs.map((q) => (q.commit === "77ef129cf58123a4fe9cf0f8f928fbd9515478b7" ? ["OSV-2020-1372"] : []));
+  const run = (...properties) => scan(files, { ...quiet, osv, tag: recorded, today: "2026-12-05", vex: { vulnerabilities: [
+    { id: "OSV-2020-1372", affects: [{ ref: "oscpack" }], analysis: { state: "not_affected", justification: "code_not_present" }, properties }] } });
+
+  const neither = await run();
+  assert.deepEqual(neither.problems, ["docs/vex.cdx.json: OSV-2020-1372 for oscpack has neither a clockwork:review_by date nor a clockwork:compiles_only rule"]);
+
+  // the review is due by the end of the date
+  for (const date of ["2026-12-05", "2027-06-01"]) {
+    const r = await run(vexProp("review_by", date));
+    assert.deepEqual(r.problems, [], date);
+    assert.ok(r.lines.some((l) => l.startsWith("oscpack 1.1.0") && l.endsWith(`1: OSV-2020-1372 (not_affected, review by ${date})`)), date);
+  }
+  const due = await run(vexProp("review_by", "2026-12-04"));
+  assert.deepEqual(due.problems, ["docs/vex.cdx.json: OSV-2020-1372 for oscpack: the review was due by 2026-12-04"]);
+  for (const bad of ["soon", "2027-6-1", "2027-13-01", "2027-02-30", ""]) {
+    const r = await run(vexProp("review_by", bad));
+    assert.deepEqual(r.problems, [`docs/vex.cdx.json: OSV-2020-1372 for oscpack: clockwork:review_by is "${bad}", not a date written YYYY-MM-DD`], bad);
+  }
+});
+
+test("a statement with a clockwork:compiles_only rule accepts an advisory only in documents that record the rule's check", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "clockwork-sbom-rule-"));
+  process.on("exit", () => rmSync(dir, { recursive: true, force: true }));
+  const component = { "bom-ref": "third", name: "third", version: "1.0", properties: [vexProp("upstream_commit", "7654321" + "0".repeat(33))] };
+  const doc = (name, properties) => {
+    const file = join(dir, name);
+    writeFileSync(file, JSON.stringify({ bomFormat: "CycloneDX", metadata: { properties }, components: [component] }));
+    return file;
+  };
+  const rule = "third/a.c, third/b.c";
+  const statement = (...more) => ({ id: "CVE-2000-0002", affects: [{ ref: "third" }], analysis: { state: "not_affected", justification: "code_not_present" },
+                                    properties: [vexProp("compiles_only", rule), ...more] });
+  const run = (docs, s = statement()) => scan(docs, { ...quiet, osv: async (qs) => qs.map(() => ["CVE-2000-0002"]), today: "2026-12-05", vex: { vulnerabilities: [s] }, root: dir });
+
+  const checked = doc("checked.cdx.json", [vexProp("target", "macos-arm64"), vexProp("compiles_only", `CVE-2000-0002 third: ${rule} (2 compiled files)`)]);
+  const ok = await run([checked]);
+  assert.deepEqual(ok.problems, []);
+  assert.ok(ok.lines.some((l) => l.startsWith("third 1.0") && l.endsWith("1: CVE-2000-0002 (not_affected, rule checked against the build)")), ok.lines.join("\n"));
+
+  // a document written without --build, and one whose build was checked against another rule
+  const unchecked = doc("unchecked.cdx.json", [vexProp("target", "macos-arm64")]);
+  const other = doc("other-rule.cdx.json", [vexProp("compiles_only", "CVE-2000-0002 third: third/a.c (1 compiled file)")]);
+  for (const d of [unchecked, other]) {
+    const r = await run([checked, d]);
+    assert.deepEqual(r.problems, [`${basename(d)}: lists third, and records no check of CVE-2000-0002's clockwork:compiles_only rule (${rule}); a document written with --build records it`]);
+  }
+
+  // a statement with a rule and a date is held to both
+  assert.deepEqual((await run([checked], statement(vexProp("review_by", "2027-06-01")))).problems, []);
+  assert.deepEqual((await run([checked], statement(vexProp("review_by", "2026-12-04")))).problems, ["docs/vex.cdx.json: CVE-2000-0002 for third: the review was due by 2026-12-04"]);
+  assert.equal((await run([unchecked], statement(vexProp("review_by", "2027-06-01")))).problems.length, 1);
+});
+
+test("a lookup is tried again after a failed request or a 429 or 5xx response, four times at most", async () => {
+  const waits = [];
+  const wait = async (ms) => { waits.push(ms); };
+  // a fetch that gives each answer in turn, then repeats the last one
+  const answers = (...list) => {
+    const f = async () => {
+      const a = list[Math.min(f.calls++, list.length - 1)];
+      if (a instanceof Error) throw a;
+      return a;
+    };
+    f.calls = 0;
+    return f;
+  };
+  const res = (status) => ({ ok: status >= 200 && status < 300, status });
+  const down = new TypeError("fetch failed");
+
+  let f = answers(down, res(503), res(429), res(200));
+  assert.equal((await fetchRetrying("https://api.osv.dev/v1/querybatch", {}, { fetch: f, wait })).status, 200);
+  assert.equal(f.calls, 4);
+  assert.deepEqual(waits, [2000, 4000, 8000]);
+
+  // a response that another try would not change is returned at once
+  f = answers(res(404));
+  assert.equal((await fetchRetrying("https://api.osv.dev/v1/querybatch", {}, { fetch: f, wait })).status, 404);
+  assert.equal(f.calls, 1);
+
+  // the fourth failure is the result
+  f = answers(res(503));
+  assert.equal((await fetchRetrying("https://api.osv.dev/v1/querybatch", {}, { fetch: f, wait })).status, 503);
+  assert.equal(f.calls, 4);
+  f = answers(down);
+  await assert.rejects(fetchRetrying("https://api.osv.dev/v1/querybatch", {}, { fetch: f, wait }), /api\.osv\.dev: fetch failed \(4 tries\)/);
+  assert.equal(f.calls, 4);
+});
+
+test("the script runs when node starts it through a symbolic link", () => {
+  const dir = mkdtempSync(join(tmpdir(), "clockwork-sbom-link-"));
+  process.on("exit", () => rmSync(dir, { recursive: true, force: true }));
+  symlinkSync(root, join(dir, "clockwork"));
+  const text = execFileSync("node", [join(dir, "clockwork", "scripts", "sbom.mjs"), "check"], { encoding: "utf8", stdio: "pipe" });
+  assert.match(text, /every vendored path and fetch accounted for/);
 });
 
 test("a fetched library whose tag no longer points at the recorded commit fails the scan", async () => {
@@ -666,6 +768,32 @@ test("--build reads the options from CMakeCache.txt and fails on compiled files 
   const n = new Set(cwDoc.components.map((c) => c.name.split(" ")[0]));
   for (const off of ["CLAP", "VST"]) assert.ok(!n.has(off), `the build's document lists ${off}, which its cache turned off`);
   assert.match(cwDoc.metadata.properties.find((x) => x.name === "clockwork:build-options").value, /CMakeCache\.txt.*CLOCKWORK_PLUGINS=OFF/);
+
+  // A statement's clockwork:compiles_only rule: every file the build compiled from the component must match it, and
+  // the document that lists the component records the check. The build compiled third/t.c.
+  const vexFile = join(dir, "docs", "vex.cdx.json");
+  const withRule = (rule, ref = "third") => writeFileSync(vexFile, JSON.stringify({ bomFormat: "CycloneDX", specVersion: "1.6", version: 1, vulnerabilities: [
+    { id: "CVE-2000-0002", affects: [{ ref }], analysis: { state: "not_affected", justification: "code_not_present" }, properties: [p("compiles_only", rule)] }] }));
+  const ruled = (n) => sbomRun(["--root", dir, "target", "macos-arm64", join(top, `sbom-rule-${n}`), "v1", "--build", b1, "--compiled", own]);
+  const records = (n, project) => JSON.parse(readFileSync(join(top, `sbom-rule-${n}`, `${project}-macos-arm64.cdx.json`), "utf8"))
+    .metadata.properties.filter((x) => x.name === "clockwork:compiles_only").map((x) => x.value);
+  for (const [n, rule] of ["third/t.c", "third/u.c, third/*.c"].entries()) {
+    withRule(rule);
+    const r = ruled(n);
+    assert.ok(r.ok, r.text);
+    assert.deepEqual(records(n, "fixture"), [`CVE-2000-0002 third: ${rule} (1 compiled file)`]);
+    assert.deepEqual(records(n, "clockwork"), [], "clockwork's document does not list third");
+  }
+  for (const [n, rule, shown] of [[2, "third/u.c", "third/u.c"], [3, "fork/t.c", "fork/t.c"], [4, "", "no file"]]) {
+    withRule(rule);
+    const r = ruled(n);
+    assert.ok(!r.ok, rule);
+    assert.ok(r.text.includes(`third/t.c: compiled from third, and CVE-2000-0002's clockwork:compiles_only rule lists only ${shown}`), r.text);
+    assert.ok(!existsSync(join(top, `sbom-rule-${n}`)), "documents written for a build that breaks a rule");
+  }
+  withRule("third/t.c", "nothing");
+  assert.match(ruled(5).text, /CVE-2000-0002's clockwork:compiles_only rule is for nothing, which no list has a directory for/);
+  rmSync(vexFile);
 
   // failures: vendored code with no entry, a file outside every project, and a compiled component the options exclude
   const b2 = cmakeBuild(dir, cache, (b) => [

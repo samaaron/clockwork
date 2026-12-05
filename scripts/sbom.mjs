@@ -77,6 +77,10 @@
  *       component the options should have left out but the build compiled,
  *       and on a file outside every project. Include directories outside every
  *       project (the toolchain's and the system's) are allowed and counted.
+ *       The run also fails on a build that breaks a VEX statement's
+ *       clockwork:compiles_only rule (described under scan), and each
+ *       document that lists the rule's component records the rule and the
+ *       number of files the build compiled from that component.
  *
  *   node scripts/sbom.mjs scan <document>...
  *       Looks every component of the documents up in the advisory databases
@@ -90,6 +94,21 @@
  *       a lockfile scanner never sees, so nothing is skipped. For a library
  *       CMake fetches, the recorded commit is also checked against what the
  *       tag points at today. Needs the network.
+ *
+ *       A statement in docs/vex.cdx.json accepts one advisory for one
+ *       component. It must have one or both of these properties, and the
+ *       scan fails on an accepted advisory whose statement has neither:
+ *       - clockwork:review_by, a date written YYYY-MM-DD. The scan fails
+ *         from the day after that date, until the statement has been read
+ *         again and given a later date.
+ *       - clockwork:compiles_only, for a statement that the vulnerable code
+ *         is not compiled in. It lists the files of the component that a
+ *         build may compile, comma-separated: each is a path from the root
+ *         of the project the statement is in, and * in the file's name
+ *         matches any run of characters ("" allows no file). `target
+ *         --build` checks the rule against the build. The scan fails on a
+ *         document that lists the component and has no record of that
+ *         check, which is every document written without --build.
  *
  * Every command takes `--root <dir>` to run on another project's list
  * (project() below says what that list states). A project that pins other
@@ -738,7 +757,7 @@ function writeTargets(proj, which, outdir, version, build) {
     for (const l of lines) console.log(l);
     if (problems.length) {
       for (const p of problems) console.error(`sbom: ${p}`);
-      throw new Error(`${problems.length} thing${problems.length === 1 ? "" : "s"} the build compiled that the documents do not account for; nothing written`);
+      throw new Error(`${problems.length} problem${problems.length === 1 ? "" : "s"} with the files the build compiled; nothing written`);
     }
   }
   mkdirSync(outdir, { recursive: true });
@@ -796,6 +815,10 @@ function compiled(db) {
   }
   return out;
 }
+
+// A regular expression for a file name, in which * matches any run of characters and every other character matches
+// itself.
+const nameMatcher = (name) => new RegExp("^" + name.split("*").map((part) => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*") + "$");
 
 // Checks every file the build compiled, and every include directory it used, against the chain's lists. Each path
 // is matched to the innermost of: a component's path or build-path (or the FetchContent directory of a fetched
@@ -868,6 +891,35 @@ function checkBuild(writes, name, build) {
     else if (o.kind === "output") problems.push(`${show(d, o)}: an include directory in ${o.proj.name}'s ${o.at}/ that no entry of its list covers`);
     else if (o.kind === "component" && !o.listed) problems.push(`${show(d, o)}: an include directory of ${o.c.name}, which ${o.proj.name}'s document for ${name} does not list`);
   }
+  // Each statement's clockwork:compiles_only rule: every file compiled from the statement's component must be one of
+  // the rule's files. A file's directory is compared whole, and * in a rule's file name matches any run of characters.
+  for (const { proj } of writes) {
+    for (const s of ownStatements(proj)) {
+      const rule = prop(s, "compiles_only");
+      if (rule === undefined) continue;
+      const allowed = rule.split(",").map((x) => x.trim()).filter(Boolean).map((file) => ({
+        dir: canonical(join(proj.root, dirname(file))),
+        name: nameMatcher(basename(file)),
+      }));
+      for (const { ref } of s.affects ?? []) {
+        if (!owners.some((o) => o.kind === "component" && o.c["bom-ref"] === ref)) {
+          problems.push(`${s.id}'s clockwork:compiles_only rule is for ${ref}, which no list has a directory for`);
+          continue;
+        }
+        const from = [...files].filter((f) => { const o = ownerOf(f); return o?.kind === "component" && o.c["bom-ref"] === ref; });
+        const others = from.filter((f) => !allowed.some((a) => dirname(f) === a.dir && a.name.test(basename(f))));
+        for (const f of others) {
+          const o = ownerOf(f);
+          problems.push(`${show(f, o)}: compiled from ${o.c.name}, and ${s.id}'s clockwork:compiles_only rule lists only ${rule.trim() || "no file"}`);
+        }
+        if (others.length) continue;
+        const record = { name: "clockwork:compiles_only", value: `${s.id} ${ref}: ${rule} (${from.length} compiled file${from.length === 1 ? "" : "s"})` };
+        for (const { doc } of writes) {
+          if (doc.components.flatMap(withInner).some((c) => c["bom-ref"] === ref)) doc.metadata.properties.push(record);
+        }
+      }
+    }
+  }
   const lines = [`sbom: ${name}: ${files.size} compiled files and ${includes.size} include directories (${system} the toolchain's or the system's), from ${entries} entries in ${dbs.length} compilation database(s):`];
   for (const [label, n] of [...tally].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))) lines.push(`sbom:   ${String(n).padStart(5)}  ${label}`);
   return { lines, problems };
@@ -896,9 +948,27 @@ export function lookup(c) {
   return null;
 }
 
+// fetch(), tried up to four times: again after a request that failed (no connection, a reset) and after a 429 or 5xx
+// response, waiting 2, 4 and 8 seconds. Returns the last response. If the fourth request fails, throws an error that
+// names the host. `fetch` and `wait` are parameters so the tests can stand in for the network and the clock.
+export async function fetchRetrying(url, init, { fetch: request = fetch, wait = (ms) => new Promise((done) => setTimeout(done, ms)) } = {}) {
+  const tries = 4;
+  for (let n = 1; ; n++) {
+    let res = null;
+    let failure = null;
+    try { res = await request(url, init); } catch (e) { failure = e; }
+    if (res && res.status !== 429 && res.status < 500) return res;
+    if (n === tries) {
+      if (res) return res;
+      throw new Error(`${new URL(url).host}: ${failure.message} (${tries} tries)`);
+    }
+    await wait(1000 * 2 ** n);
+  }
+}
+
 // OSV, one request for every purl and commit: the advisory ids per query.
 async function osvQuery(queries) {
-  const res = await fetch("https://api.osv.dev/v1/querybatch", {
+  const res = await fetchRetrying("https://api.osv.dev/v1/querybatch", {
     method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ queries }),
   });
   if (!res.ok) throw new Error(`OSV: HTTP ${res.status}`);
@@ -911,7 +981,7 @@ async function osvQuery(queries) {
 
 // The NVD's keyword search: the CVE ids that mention the words.
 async function nvdSearch(keyword) {
-  const res = await fetch(`https://services.nvd.nist.gov/rest/json/cves/2.0?keywordSearch=${encodeURIComponent(keyword)}`);
+  const res = await fetchRetrying(`https://services.nvd.nist.gov/rest/json/cves/2.0?keywordSearch=${encodeURIComponent(keyword)}`);
   if (!res.ok) throw new Error(`NVD: HTTP ${res.status}`);
   const body = await res.json();
   return (body.vulnerabilities ?? []).map((v) => v.cve.id);
@@ -925,28 +995,47 @@ function tagCommit(url, tag) {
   return (lines.find(([, ref]) => ref.endsWith("^{}")) ?? lines[0])?.[0];
 }
 
+// The VEX statements in a project's docs/vex.cdx.json.
+function ownStatements(proj) {
+  const file = join(proj.root, "docs", "vex.cdx.json");
+  return existsSync(file) ? JSON.parse(readFileSync(file, "utf8")).vulnerabilities ?? [] : [];
+}
+
 // The project's VEX statements and those of every project it pins,
 // recursively, each tree once: the pins' documents are scanned with its own.
 export function readVex(proj = project(), seen = new Set()) {
   const key = realpathSync(proj.root);
   if (seen.has(key)) return { vulnerabilities: [] };
   seen.add(key);
-  const file = join(proj.root, "docs", "vex.cdx.json");
-  const own = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")).vulnerabilities ?? [] : [];
   const pinned = proj.pins.flatMap((path) => readVex(project(join(proj.root, path)), seen).vulnerabilities);
-  return { vulnerabilities: [...own, ...pinned] };
+  return { vulnerabilities: [...ownStatements(proj), ...pinned] };
+}
+
+// True for a calendar date written YYYY-MM-DD.
+function isDate(text) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(text)) return false;
+  const date = new Date(`${text}T00:00:00Z`);
+  return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === text;
 }
 
 // Scans the documents. Returns the report lines and the problems; the
 // command exits non-zero on any problem. The lookups are parameters so the
-// tests can stand in for the network.
-export async function scan(files, { osv = osvQuery, nvd = nvdSearch, tag = tagCommit, vex = readVex(), root = ROOT } = {}) {
+// tests can stand in for the network. `today` is the date review dates are compared with, as YYYY-MM-DD (UTC).
+export async function scan(files, { osv = osvQuery, nvd = nvdSearch, tag = tagCommit, vex = readVex(), root = ROOT,
+                                    today = new Date().toISOString().slice(0, 10) } = {}) {
   const problems = [];
   const lines = [];
   // Distinct components across the documents, by name and version.
   const components = new Map();
+  // Each document's bom-refs and the clockwork:compiles_only checks its build recorded.
+  const documents = [];
   for (const file of files) {
     const doc = JSON.parse(readFileSync(file, "utf8"));
+    documents.push({
+      name: relative(root, file),
+      refs: new Set(doc.components.flatMap(withInner).map((c) => c["bom-ref"])),
+      checked: (doc.metadata?.properties ?? []).filter((p) => p.name === "clockwork:compiles_only").map((p) => p.value),
+    });
     for (const c of doc.components.flatMap(withInner)) {
       const key = `${c.name}@${c.version}`;
       if (!components.has(key)) components.set(key, { c, docs: [] });
@@ -986,7 +1075,13 @@ export async function scan(files, { osv = osvQuery, nvd = nvdSearch, tag = tagCo
     const ref = e.c["bom-ref"];
     const verdicts = e.ids.map((id) => {
       const s = statements.find((v) => v.id === id && v.affects?.some((a) => a.ref === ref) && ACCEPTED.has(v.analysis?.state));
-      if (s) { used.add(s); accepted++; return `${id} (${s.analysis.state})`; }
+      if (s) {
+        used.add(s);
+        accepted++;
+        const basis = [prop(s, "compiles_only") !== undefined ? "rule checked against the build" : null,
+                       prop(s, "review_by") !== undefined ? `review by ${prop(s, "review_by")}` : null].filter(Boolean);
+        return `${id} (${[s.analysis.state, ...basis].join(", ")})`;
+      }
       open++;
       return id;
     });
@@ -994,6 +1089,25 @@ export async function scan(files, { osv = osvQuery, nvd = nvdSearch, tag = tagCo
       : e.how.kind === "commit" ? `${e.how.fork ? "fork of" : "commit"} ${e.how.key.slice(0, 7)}`
       : `NVD "${e.how.key}"`;
     lines.push(`${e.c.name} ${e.c.version}`.padEnd(width) + how.padEnd(22) + `${e.ids.length}${verdicts.length ? ": " + verdicts.join(", ") : ""}`);
+  }
+  // A statement that accepted an advisory needs a review date that has not passed, a rule that the build of every
+  // document listing the component was checked against, or both.
+  for (const s of used) {
+    const refs = s.affects.map((a) => a.ref);
+    const about = `docs/vex.cdx.json: ${s.id} for ${refs.join(", ")}`;
+    const by = prop(s, "review_by");
+    const rule = prop(s, "compiles_only");
+    if (by === undefined && rule === undefined) problems.push(`${about} has neither a clockwork:review_by date nor a clockwork:compiles_only rule`);
+    if (by !== undefined && !isDate(by)) problems.push(`${about}: clockwork:review_by is "${by}", not a date written YYYY-MM-DD`);
+    else if (by !== undefined && by < today) problems.push(`${about}: the review was due by ${by}`);
+    if (rule === undefined) continue;
+    for (const ref of refs) {
+      for (const d of documents) {
+        if (d.refs.has(ref) && !d.checked.some((value) => value.startsWith(`${s.id} ${ref}: ${rule} (`))) {
+          problems.push(`${d.name}: lists ${ref}, and records no check of ${s.id}'s clockwork:compiles_only rule (${rule}); a document written with --build records it`);
+        }
+      }
+    }
   }
   // A statement about a scanned component that accepted nothing is stale.
   const scanned = new Set(entries.map((e) => e.c["bom-ref"]));
@@ -1068,7 +1182,9 @@ async function main() {
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+// Run main() when node was started with this file, and not when another module imports it. Node resolves symbolic
+// links in import.meta.url and leaves them in process.argv[1], so both are resolved before they are compared.
+if (process.argv[1] && existsSync(process.argv[1]) && canonical(process.argv[1]) === canonical(fileURLToPath(import.meta.url))) {
   try {
     await main();
   } catch (e) {
