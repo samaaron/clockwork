@@ -43,24 +43,25 @@ set(_runtime_c
 # include): wasm2c's generated C includes no header of ours. It gives MSVC on
 # arm64 the add-with-carry that the generated C's bounds checks call.
 #
-# gcc and clang compile this library as gnu11. MSVC gets no /std flag. With
-# /std:c11, wasm-rt.h declares wasm_rt_shared_memory_t, and MSVC rejects its
-# _Atomic members (error C2061) unless /experimental:c11atomics is passed too.
-# Without /std, wasm-rt.h leaves that type out. Only a module with threads
-# uses it, and the sandbox module has none. WABT's tests compile wasm2c output
-# for modules without threads the same way (test/run-spec-wasm2c.py).
+# This library is compiled as C11 on every compiler. The module is translated
+# with wasm2c's --enable-threads, because the Rust crates in it contain atomic
+# instructions, so the generated C includes <stdatomic.h>. MSVC needs
+# /experimental:c11atomics as well as /std:c11, both for that header and for
+# the _Atomic members wasm-rt.h declares in C11 mode. WABT's tests compile
+# wasm2c output for modules with threads with the same two flags
+# (test/run-spec-wasm2c.py).
 add_library(clockwork_sandbox_module OBJECT ${_module_c} ${_runtime_c} sandbox_module.c sandbox_imports.c)
-set_target_properties(clockwork_sandbox_module PROPERTIES POSITION_INDEPENDENT_CODE ON)
+set_target_properties(clockwork_sandbox_module PROPERTIES
+    C_STANDARD 11 C_EXTENSIONS ON POSITION_INDEPENDENT_CODE ON)
 target_include_directories(clockwork_sandbox_module PUBLIC
     "${_dir}" "${_dir}/wasm-rt" "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_definitions(clockwork_sandbox_module PUBLIC
     WASM_RT_USE_MMAP=1 WASM_RT_MEMCHECK_BOUNDS_CHECK=1)
 if(MSVC)
-    target_compile_options(clockwork_sandbox_module PRIVATE /O2 /bigobj
+    target_compile_options(clockwork_sandbox_module PRIVATE /O2 /bigobj /experimental:c11atomics
         "/FI${CMAKE_CURRENT_SOURCE_DIR}/sandbox_compat.h")
     set_source_files_properties(${_module_c} ${_runtime_c} PROPERTIES COMPILE_OPTIONS "/w")
 else()
-    set_target_properties(clockwork_sandbox_module PROPERTIES C_STANDARD 11 C_EXTENSIONS ON)
     target_compile_options(clockwork_sandbox_module PRIVATE -O2
         "SHELL:-include \"${CMAKE_CURRENT_SOURCE_DIR}/sandbox_compat.h\"")
     set_source_files_properties(${_module_c} ${_runtime_c} PROPERTIES COMPILE_OPTIONS "-w")
