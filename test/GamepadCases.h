@@ -235,10 +235,33 @@ inline void aMutedPadIsNotHeardUntilItIsUnmuted(Client& client, const char* mute
     CHECK(buttons[0]->argInt(4) == -1);
 }
 
-// A client that has not asked is told nothing of a pad; from when it asks,
-// it is told what the pad does next and not what it did before.
-inline void aClientThatHasNotAskedIsToldNothing(Client& client, const char* name) {
+// Sends /clockwork/gamepad/notify/unsubscribe and returns once the engine has
+// handled it. The verb has no acknowledgement, so this requests the devices
+// list after it and waits for that reply (/clockwork/gamepad/devices.reply):
+// the engine handles a client's gamepad verbs in the order sent.
+//
+// Without this wait a case that sends the unsubscribe and presses a button
+// straight away depends on thread timing: a button event is broadcast on the
+// thread that presses it, to a client whose subscription is still on. The
+// engine and its subscription outlast a test case, so an earlier case can
+// have left it on.
+inline void unsubscribe(Client& client) {
     client.send(osc_test::message("/clockwork/gamepad/notify/unsubscribe"));
+    client.send(osc_test::message("/clockwork/gamepad/devices/list"));
+    const auto replied = [](const Heard& h) {
+        for (const auto& one : h)
+            if (one.address == "/clockwork/gamepad/devices.reply") return true;
+        return false;
+    };
+    const Heard all = client.heardUntil(replied);
+    INFO("unsubscribing, heard: " << addresses(all));
+    REQUIRE(replied(all));
+}
+
+// A client that is not subscribed gets no event from a pad. Once it has
+// subscribed it gets the pad's next event, and not the one before.
+inline void aClientThatHasNotAskedIsToldNothing(Client& client, const char* name) {
+    unsubscribe(client);
     Pad pad(name);
     pad.button(kSouth, true, kMoment + 1);
     subscribe(client);
