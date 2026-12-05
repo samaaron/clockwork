@@ -81,7 +81,7 @@ jobs:
             ~/.cargo/git
           key: cargo-globals-${{ hashFiles('rust/Cargo.lock') }}
 
-      - name: Every mutable variable is on the list
+      - name: Check the globals list
         run: scripts/check-globals.sh
 
   # ------------------------------------------------------------------ tidy --
@@ -283,13 +283,13 @@ jobs:
             sudo dpkg --configure -a
           done
           exit 1
-      - name: Every sample Sonic Pi ships, the whole way round
+      - name: Check sample decoding against ffmpeg
         if: matrix.platform == 'linux-x64'
         run: scripts/check-samples.sh
 
       # The Mac's other checks (above: why they are steps here). The nif,
       # rust, tidy, globals guard and drivers jobs say what each one is for.
-      - name: The NIF exports nif_init and nothing else
+      - name: Check the NIF's exported symbols
         if: ${{ !cancelled() && runner.os == 'macOS' && steps.build.outcome == 'success' }}
         run: scripts/check-exports.sh build/clockwork.so nif_init
 
@@ -320,7 +320,7 @@ jobs:
             tidy.log
             tidy.err
 
-      - name: Every mutable variable is on the list
+      - name: Check the globals list
         if: ${{ !cancelled() && matrix.platform == 'macos-arm64' }}
         run: scripts/check-globals.sh
 
@@ -488,7 +488,7 @@ jobs:
         run: cmake --build build --target clockwork_tests --parallel 2
       # Every [midi] case but the hidden ones ("[.midi-hardware]" needs a loopback port and runs on real time).
       # --warn UnmatchedTestSpec: a filter that matches no case fails the run instead of passing it.
-      - name: The MIDI cases, in a VM with an ALSA sequencer
+      - name: Run the MIDI tests in a VM
         timeout-minutes: 60
         run: scripts/ci-midi-vm.sh build/test/clockwork_tests "[midi]~[.]" --warn UnmatchedTestSpec
 
@@ -598,7 +598,7 @@ jobs:
             -DCLOCKWORK_NIF=ON
       - name: Build
         run: cmake --build build --config Release --parallel 2 --target clockwork_nif
-      - name: The NIF exports nif_init and nothing else
+      - name: Check the NIF's exported symbols
         if: runner.os != 'Windows'
         run: scripts/check-exports.sh build/clockwork.so nif_init
 
@@ -655,7 +655,7 @@ jobs:
       # Every extern "C" function is the panic fence alone, so no panic
       # reaches a host (docs/ENGINES.md, 3.7). Read from the sources, which
       # are the same on every runner: once is enough.
-      - name: Forbid a panic into the host
+      - name: Check every exported function catches panics
         if: runner.os == 'Linux'
         shell: bash
         run: scripts/check-ffi.sh

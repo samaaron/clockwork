@@ -61,17 +61,17 @@ jobs:
         with:
           node-version: 22
       - uses: dtolnay/rust-toolchain@stable
-      - name: Every vendored library and fetch is listed
+      - name: Check the list of vendored code
         run: node scripts/sbom.mjs check
-      - name: One SBOM per target
+      - name: Write the SBOMs
         run: node scripts/sbom.mjs target all build/sbom "$(git rev-parse --short HEAD)"
       - uses: actions/upload-artifact@v4
         with:
           name: clockwork-sboms
           path: build/sbom/clockwork-*.cdx.json
-      - name: Every component looked up, no open advisory
+      - name: Scan the SBOMs for advisories
         run: node scripts/sbom.mjs scan build/sbom/clockwork-*.cdx.json
-      - name: The scan fails on known advisories
+      - name: Check the scan catches a known advisory
         run: |
           if node scripts/sbom.mjs scan test/fixtures/sbom-canary.cdx.json; then
             echo "the scan passed a fixture with known advisories; it is not looking"
@@ -92,7 +92,7 @@ jobs:
         # midir links ALSA and gilrs links libudev: what the MIDI and gamepad
         # crates' tests build against.
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev
-      - name: The Rust targets, over their corpora, as the crates' own tests
+      - name: Replay the fuzz corpora (Rust)
         # Built as the fuzzer builds. A dependency may skip a check under
         # cfg(fuzzing) so the fuzzer gets past it (symphonia's FLAC reader
         # skips the frame header checksum), and a crasher found behind that
@@ -111,7 +111,7 @@ jobs:
           # crate's second, which holds the first to the MIDI schema and
           # replays nothing itself.
           test "$(grep -c 'corpus replay built as the fuzzer builds: yes' ../replay-rust.log)" -eq 8
-      - name: The C and C++ targets, over their corpora, under ASan and UBSan
+      - name: Replay the fuzz corpora (C and C++, ASan and UBSan)
         run: |
           CC=gcc CXX=g++ cmake -S test/fuzz -B build-fuzz -DCMAKE_BUILD_TYPE=RelWithDebInfo
           cmake --build build-fuzz --parallel 2
