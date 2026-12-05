@@ -112,33 +112,69 @@ test("a note sent now reaches the port now", async ({ page, clockworkConfig }) =
   expect(r.sent[0].timestamp).toBeUndefined();
 });
 
+// Schedules a note-on for `leadS` seconds from now (a negative lead is a moment that has passed), waits for it at the
+// port, and returns it with the engine's counts: the timed messages it has fired more than a block after their time
+// (engineSchedulerLates) and the longest such delay. Returns the source of a function for run().
+//
+// The counts are read after the engine's block count has changed twice. On the postMessage transport getMetrics()
+// returns the last snapshot the worklet posted, about every 150 ms, and the snapshot at hand when the note arrives
+// can be from before the note fired.
+const scheduledNote = (leadS) => `async ({ clockwork, until }) => {
+  clockwork.send("/clockwork/midi/out/enable", "*", 1);
+  const dueNtp = window.Clockwork.osc.ntpNow() + ${leadS};
+  const duePerfMs = performance.now() + ${leadS} * 1000;
+  const inner = window.Clockwork.osc.encodeMessage("/clockwork/midi/out/note_on", ["fake_synth", 1, 64, 90]);
+  clockwork.send("/clockwork/schedule", { type: "double", value: dueNtp }, { type: "blob", value: inner });
+  const got = await until(() => window.__fakeMidi.synth.sent.length === 1, 6000);
+  const blocks = () => clockwork.getMetrics().engineProcessCount;
+  for (let changes = 0; changes < 2; changes++) {
+    const seen = blocks();
+    await until(() => blocks() > seen, 3000);
+  }
+  const metrics = clockwork.getMetrics();
+  return { got, sent: window.__fakeMidi.synth.sent, sentAt: window.__fakeMidi.synth.sentAt, duePerfMs,
+           lates: metrics.engineSchedulerLates, maxLateMs: metrics.engineSchedulerMaxLateMs };
+}`;
+
 test("a scheduled note reaches the port at its moment, stamped with it", async ({ page, clockworkConfig }) => {
   // The contract the whole hop exists for. The scheduler fires the note on
   // the audio thread at the block that holds its time; the forward carries
   // that time to the front; the front hands the browser the bytes AND the
-  // time. So the port sees the send within a few milliseconds of the moment
-  // — the block it falls in, and the hop to the page — with the moment as
-  // its timestamp, which the browser holds it to where it is still ahead.
+  // time, and the browser holds the note until then.
   // The engine's clock is render time, as native's is (clock/TimeSource.h):
   // not the time the audio is heard, which only some devices report.
-  const r = await run(page, clockworkConfig, async ({ clockwork, until }) => {
-    clockwork.send("/clockwork/midi/out/enable", "*", 1);
-    const leadS = 0.4;
-    const dueNtp = window.Clockwork.osc.ntpNow() + leadS;
-    const duePerfMs = performance.now() + leadS * 1000;
-    const inner = window.Clockwork.osc.encodeMessage("/clockwork/midi/out/note_on", ["fake_synth", 1, 64, 90]);
-    clockwork.send("/clockwork/schedule", { type: "double", value: dueNtp }, { type: "blob", value: inner });
-    const got = await until(() => window.__fakeMidi.synth.sent.length === 1, 3000);
-    return { got, sent: window.__fakeMidi.synth.sent, sentAt: window.__fakeMidi.synth.sentAt, duePerfMs };
-  });
+  const leadS = 2;
+  const r = await run(page, clockworkConfig, scheduledNote(leadS));
   expect(r.got, "the scheduled note never reached the port").toBe(true);
   expect(r.sent[0].bytes).toEqual([0x90, 64, 90]);
   const { timestamp } = r.sent[0];
   expect(timestamp, "the send carried no timestamp: the time was lost on the hop").toBeDefined();
-  // Within a few ms of the moment asked for...
+  // Stamped with the moment it was scheduled for.
   expect(Math.abs(timestamp - r.duePerfMs), `stamped ${timestamp - r.duePerfMs} ms off`).toBeLessThan(30);
-  // ...and handed over at it: the block it falls in, the hop, nothing held back.
-  expect(Math.abs(r.sentAt[0] - timestamp), `the send was made ${r.sentAt[0] - timestamp} ms from its moment`).toBeLessThan(10);
+  // Fired at the block that holds that moment. The engine counts a timed message as late when it fires more than a
+  // block after its time, and it counted none. The next test shows that it counts this note when it is late.
+  //
+  // The page's clock is not used for this, because the time at which the note reaches the port depends on the
+  // machine. On Linux, where Chromium's fake sink has a 10 ms buffer, the note has reached the port 10.3 ms before
+  // its moment. On a busy macOS machine it has reached the port up to 535 ms after it.
+  expect(r.lates, `the engine fired ${r.lates} timed message(s) late, by ${r.maxLateMs} ms at most`).toBe(0);
+  // Held by the scheduler until then. A note forwarded when it was scheduled would reach the port the whole lead
+  // before its moment. A busy machine only makes the page's reading later, so it cannot break this bound.
+  expect(timestamp - r.sentAt[0], `the note reached the port ${timestamp - r.sentAt[0]} ms before its moment`).toBeLessThan(leadS * 500);
+});
+
+test("a scheduled note whose moment has passed is sent on arrival, and the engine counts it late", async ({ page, clockworkConfig }) => {
+  // The moment was 0.3 s ago when the note was scheduled, so the scheduler fires it in the first block after it
+  // arrives: at least 0.3 s late by the engine's clock, and later still on a busy machine. The engine counts in
+  // whole milliseconds, and 250 leaves room for the two clock readings that make the moment.
+  const r = await run(page, clockworkConfig, scheduledNote(-0.3));
+  expect(r.got, "the late note never reached the port").toBe(true);
+  expect(r.sent[0].bytes).toEqual([0x90, 64, 90]);
+  expect(r.lates, "the engine did not count the note as late").toBe(1);
+  expect(r.maxLateMs, `the engine measured ${r.maxLateMs} ms`).toBeGreaterThanOrEqual(250);
+  // The front still stamps it with its moment, which the browser sends at once because it has passed.
+  expect(Math.abs(r.sent[0].timestamp - r.duePerfMs), `stamped ${r.sent[0].timestamp - r.duePerfMs} ms off`).toBeLessThan(30);
+  expect(r.sentAt[0]).toBeGreaterThan(r.sent[0].timestamp);
 });
 
 test("a scheduled note that names its own moment is sent at that moment", async ({ page, clockworkConfig }) => {
