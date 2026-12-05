@@ -140,6 +140,8 @@ test("lookup() handles every component: vendored code by its upstream commit, ow
         continue;
       }
       if (!c.purl?.startsWith("pkg:cargo/") && !c.purl?.startsWith("pkg:npm/")) {
+        // dlmalloc has no public repository: the NVD is searched for its name
+        if (c.name === "dlmalloc") { assert.deepEqual(how, { kind: "search", key: "dlmalloc" }); continue; }
         assert.equal(how.kind, "commit", `${t}: ${c.name} is vendored and must be looked up by commit`);
         assert.match(how.key, /^[0-9a-f]{40}$/);
       }
@@ -167,10 +169,13 @@ test("LinkAudioInputRenderer is our own component, with Link's example file as i
 
 test("a clean scan: every component queried, forks said to be forks, no open advisory", async () => {
   const queried = [];
-  const { lines, problems } = await scan(files, { ...quiet, osv: async (qs) => { queried.push(...qs); return qs.map(() => []); }, tag: recorded });
+  const searched = [];
+  const { lines, problems } = await scan(files, { ...quiet, osv: async (qs) => { queried.push(...qs); return qs.map(() => []); },
+                                                  nvd: async (keyword) => { searched.push(keyword); return []; }, tag: recorded });
   assert.deepEqual(problems, []);
-  const distinct = new Set(TARGETS.flatMap((t) => all(docs[t].components).filter((c) => lookup(c).kind !== "own").map((c) => `${c.name}@${c.version}`)));
-  assert.equal(queried.length, distinct.size, "one OSV query per distinct component, none for own code");
+  const distinct = new Set(TARGETS.flatMap((t) => all(docs[t].components).filter((c) => ["purl", "commit"].includes(lookup(c).kind)).map((c) => `${c.name}@${c.version}`)));
+  assert.equal(queried.length, distinct.size, "one OSV query per distinct component looked up by purl or commit, none for own code");
+  assert.deepEqual(searched, ["dlmalloc"], "the NVD is searched once, for dlmalloc, which the web target's document lists");
   assert.ok(queried.some((q) => q.commit === "4f43011b96eb0636104cb3e433894cda98243626"), "JUCE is queried by commit 4f43011");
   assert.ok(lines.some((l) => l.startsWith("JUCE 7.0.12") && l.includes("fork of 4f43011")), "the report shows JUCE as a fork of 4f43011");
   assert.ok(lines.some((l) => l.startsWith("Smoothie") && l.includes("own code, not looked up")), "the report shows Smoothie as own code, not looked up");
@@ -260,6 +265,15 @@ test("a statement with a clockwork:compiles_only rule accepts an advisory only i
   assert.deepEqual((await run([checked], statement(vexProp("review_by", "2027-06-01")))).problems, []);
   assert.deepEqual((await run([checked], statement(vexProp("review_by", "2026-12-04")))).problems, ["docs/vex.cdx.json: CVE-2000-0002 for third: the review was due by 2026-12-04"]);
   assert.equal((await run([unchecked], statement(vexProp("review_by", "2027-06-01")))).problems.length, 1);
+});
+
+test("two statements for one advisory and component are both in use, and each needs a date or a rule", async () => {
+  const osv = async (qs) => qs.map((q) => (q.commit === "77ef129cf58123a4fe9cf0f8f928fbd9515478b7" ? ["OSV-2020-1372"] : []));
+  const statement = (...properties) => ({ id: "OSV-2020-1372", affects: [{ ref: "oscpack" }], analysis: { state: "not_affected" }, properties });
+  const run = (...statements) => scan(files, { ...quiet, osv, tag: recorded, today: "2026-12-05", vex: { vulnerabilities: statements } });
+  assert.deepEqual((await run(statement(vexProp("review_by", "2027-06-01")), statement(vexProp("review_by", "2027-01-01")))).problems, []);
+  assert.deepEqual((await run(statement(vexProp("review_by", "2027-06-01")), statement())).problems,
+                   ["docs/vex.cdx.json: OSV-2020-1372 for oscpack has neither a clockwork:review_by date nor a clockwork:compiles_only rule"]);
 });
 
 test("a lookup is tried again after a failed request or a 429 or 5xx response, four times at most", async () => {
@@ -820,4 +834,157 @@ test("--build reads the options from CMakeCache.txt and fails on compiled files 
   assert.match(sbomRun(["--root", dir, "target", "all", outdir, "v1", "--build", b1]).text, /--build names one target's build/);
   assert.match(sbomRun(["--root", dir, "target", "macos-arm64", outdir, "v1", "--build", b1, "--option", "CLOCKWORK_LINK=OFF", "--variant", "x"]).text,
                /--build takes the options from the build/);
+});
+
+// The sandbox module: the Emscripten build of the engine that wasm2c translates to C for a native host.
+test("the module target lists components of the web target's module only, with CLOCKWORK_SANDBOX_MODULE on and no npm package", () => {
+  execFileSync("node", [script, "target", "module", out], { stdio: "pipe" });
+  const doc = JSON.parse(readFileSync(join(out, "clockwork-module.cdx.json"), "utf8"));
+  const meta = (n) => doc.metadata.properties.find((x) => x.name === `clockwork:${n}`).value;
+  assert.equal(meta("target"), "module");
+  assert.equal(meta("triple"), "wasm32-unknown-emscripten");
+  assert.equal(meta("build-options"), "CMakeLists.txt defaults, CLOCKWORK_SANDBOX_MODULE=ON");
+  assert.ok(doc.components.some((c) => c.purl?.startsWith("pkg:cargo/")), "the module's document lists no crate");
+  assert.ok(!doc.components.some((c) => c.purl?.startsWith("pkg:npm/")), "the module's document lists an npm package");
+  const inWeb = new Set(docs.web.components.map((c) => `${c.name}@${c.version}`));
+  for (const c of doc.components) assert.ok(inWeb.has(`${c.name}@${c.version}`), `${c.name} ${c.version} is in the module's document and not in the web target's`);
+  // Emscripten links its system libraries into both
+  for (const d of [doc, docs.web]) {
+    const emscripten = d.components.find((c) => c.name === "Emscripten system libraries");
+    assert.deepEqual(emscripten.components.map((c) => c["bom-ref"]), ["musl", "llvm-runtime-libraries", "dlmalloc"]);
+  }
+  assert.ok(!names("macos-arm64").has("Emscripten"), "a native document lists Emscripten's libraries");
+});
+
+test("check holds a toolchain's entry to the version the tree pins, and a nested entry to a file and a pattern", () => {
+  const p = (n, value) => ({ name: `clockwork:${n}`, value });
+  const pinned = [p("version_file", "toolchain.txt"), p("version_pattern", "emscripten (\\S+)")];
+  const inToolchain = [p("toolchain_file", "libc/VERSION"), p("toolchain_pattern", "^(\\S+)")];
+  const run = ({ top = pinned, nested = inToolchain, toolchain = "emscripten", pin = "4.0.21" } = {}) => {
+    const dir = fixtureProject((l) => {
+      l.components.push({ type: "library", "bom-ref": "tc", name: "tc", version: "4.0.21",
+        properties: [p("toolchain", toolchain), p("targets", "web"), p("upstream_commit", lib), ...top],
+        components: [{ type: "library", "bom-ref": "tc-libc", name: "tc-libc", version: "1.2.5", properties: [p("toolchain", toolchain), p("upstream_commit", fork), ...nested] }] });
+      return l;
+    });
+    writeFileSync(join(dir, "toolchain.txt"), `emscripten ${pin}\n`);
+    return checkProject(dir);
+  };
+  const good = run();
+  assert.ok(good.ok, good.text);
+  assert.match(run({ pin: "4.0.22" }).text, /tc: toolchain\.txt says 4\.0\.22, the list says 4\.0\.21/);
+  assert.match(run({ top: [] }).text, /tc: a toolchain's entry needs clockwork:version_file and clockwork:version_pattern/);
+  assert.match(run({ nested: [inToolchain[0]] }).text, /tc-libc: clockwork:toolchain_file and clockwork:toolchain_pattern go together/);
+  assert.match(run({ toolchain: "gcc" }).text, /tc: clockwork:toolchain is "gcc", and the only toolchain this script reads is emscripten/);
+});
+
+test("a module's documents are held to its build's Emscripten, and a native build that links the module refers to them", () => {
+  const top = mkdtempSync(join(tmpdir(), "clockwork-sbom-module-"));
+  process.on("exit", () => rmSync(top, { recursive: true, force: true }));
+  // An Emscripten with the versions clockwork's list records: the files its toolchain entries name.
+  const listed = list.components.find((c) => c["bom-ref"] === "emscripten-system-libraries");
+  const nested = (ref) => listed.components.find((c) => c["bom-ref"] === ref).version;
+  const em = join(top, "emscripten");
+  const emFile = (name, text) => { mkdirSync(dirname(join(em, name)), { recursive: true }); writeFileSync(join(em, name), text); };
+  const toolchainFile = join(em, "cmake", "Modules", "Platform", "Emscripten.cmake");
+  emFile("cmake/Modules/Platform/Emscripten.cmake", "");
+  emFile("emscripten-version.txt", `${listed.version}-git\n`);
+  emFile("system/lib/libc/musl/VERSION", `${nested("musl")}\n`);
+  for (const lib of ["libcxx", "libcxxabi", "compiler-rt", "libunwind"]) {
+    emFile(`system/lib/${lib}/readme.txt`, `These files are from the llvm-project based on release ${nested("llvm-runtime-libraries")}.\n`);
+  }
+  emFile("system/lib/dlmalloc.c", `/*\n * Version ${nested("dlmalloc")} Wed Aug 29 06:57:58 2012  Doug Lea\n */\n`);
+
+  const dir = fixtureProject((l) => l, join(top, "fixture"));
+  const build = (name, cache, commands) => {
+    const b = join(top, name);
+    mkdirSync(b, { recursive: true });
+    writeFileSync(join(b, "CMakeCache.txt"), [`CMAKE_HOME_DIRECTORY:INTERNAL=${dir}`, ...cache].join("\n") + "\n");
+    writeFileSync(join(b, "compile_commands.json"), JSON.stringify(commands));
+    return b;
+  };
+  const own = { directory: dir, file: "fork/a.c", arguments: ["cc", "-c", "fork/a.c"] };
+
+  // The module's build: an Emscripten configure with CLOCKWORK_SANDBOX_MODULE on, which writes the module's C.
+  const sandbox = join(top, "module-build", "sandbox");
+  mkdirSync(sandbox, { recursive: true });
+  writeFileSync(join(sandbox, "clockwork_module.h"), "/* the module's header */\n");
+  writeFileSync(join(sandbox, "clockwork_module_0.c"), "/* the module's C */\n");
+  const mb = build("module-build", [`CMAKE_TOOLCHAIN_FILE:FILEPATH=${toolchainFile}`, "CLOCKWORK_SANDBOX_MODULE:BOOL=ON", `CLOCKWORK_SANDBOX_DIR:PATH=${sandbox}`], [own]);
+  const moduleDocs = join(sandbox, "sbom");
+  const moduleRun = (target = "module", outdir = moduleDocs) => sbomRun(["--root", dir, "target", target, outdir, "v1", "--build", mb]);
+  const m = moduleRun();
+  assert.ok(m.ok, m.text);
+  assert.deepEqual(readdirSync(moduleDocs).sort(), ["clockwork-module.cdx.json", "fixture-module.cdx.json"]);
+  const read = (folder, name) => JSON.parse(readFileSync(join(folder, name), "utf8"));
+  const sha = (doc) => doc.metadata.properties.find((x) => x.name === "clockwork:module-sha256")?.value;
+  const cwModule = read(moduleDocs, "clockwork-module.cdx.json");
+  const fixtureModule = read(moduleDocs, "fixture-module.cdx.json");
+  assert.match(sha(cwModule), /^[0-9a-f]{64}$/);
+  assert.equal(sha(fixtureModule), sha(cwModule));
+  assert.ok(cwModule.components.some((c) => c.name === "Emscripten system libraries"));
+
+  // the build is the module target's, and no other's
+  assert.match(moduleRun("web", join(top, "wrong")).text, /has CLOCKWORK_SANDBOX_MODULE ON, so it is the module target's build, not web's/);
+  assert.match(moduleRun("macos-arm64", join(top, "wrong")).text, /was configured with Emscripten, and macos-arm64 is not an Emscripten target/);
+  // an Emscripten other than the one the list records, and another musl inside it
+  emFile("emscripten-version.txt", "4.0.1\n");
+  emFile("system/lib/libc/musl/VERSION", "1.2.4\n");
+  const other = moduleRun("module", join(top, "wrong"));
+  assert.ok(!other.ok);
+  assert.ok(other.text.includes(`Emscripten system libraries: emscripten-version.txt of the build's Emscripten (${em}) records 4.0.1, clockwork's list records ${listed.version}`), other.text);
+  assert.ok(other.text.includes(`musl: system/lib/libc/musl/VERSION of the build's Emscripten (${em}) records 1.2.4, clockwork's list records ${nested("musl")}`), other.text);
+  assert.ok(!existsSync(join(top, "wrong")), "documents written for a build with another Emscripten");
+  emFile("emscripten-version.txt", `"${listed.version}"\n`);   // as a release's file has it
+  emFile("system/lib/libc/musl/VERSION", `${nested("musl")}\n`);
+  assert.ok(moduleRun().ok);
+  const shaNow = sha(read(moduleDocs, "fixture-module.cdx.json"));
+
+  // A native build that links the module: its CMakeCache.txt names the module's folder, and it compiles the module's C.
+  const nb = build("native-build", [`CLOCKWORK_SANDBOX_DIR:PATH=${sandbox}`],
+                   [own, { directory: top, file: join(sandbox, "clockwork_module_0.c"), arguments: ["cc", `-I${sandbox}`, "-c", join(sandbox, "clockwork_module_0.c")] }]);
+  const nativeRun = (outdir) => sbomRun(["--root", dir, "target", "macos-arm64", outdir, "v1", "--build", nb]);
+  const outN = join(top, "sbom-native");
+  const n = nativeRun(outN);
+  assert.ok(n.ok, n.text);
+  assert.match(n.text, /\b1 {2}clockwork sandbox module\n/);
+  assert.deepEqual(readdirSync(outN).sort(), ["clockwork-macos-arm64.cdx.json", "clockwork-module.cdx.json", "fixture-macos-arm64.cdx.json", "fixture-module.cdx.json"]);
+  for (const name of ["clockwork-module.cdx.json", "fixture-module.cdx.json"]) {
+    assert.equal(readFileSync(join(outN, name), "utf8"), readFileSync(join(moduleDocs, name), "utf8"), `${name} is not the module's document`);
+  }
+  // clockwork's document lists the module, referring to the module's top document: the fixture's, which pins clockwork
+  const entry = read(outN, "clockwork-macos-arm64.cdx.json").components.find((c) => c["bom-ref"] === "clockwork-sandbox-module");
+  const topDoc = read(outN, "fixture-module.cdx.json");
+  assert.equal(entry.version, "v1");
+  assert.deepEqual(entry.externalReferences, [{ type: "bom", url: `urn:cdx:${topDoc.serialNumber.replace(/^urn:uuid:/, "")}/1`, comment: "fixture-module.cdx.json" }]);
+  assert.equal(prop(entry, "module-sha256"), shaNow);
+  assert.equal(lookup(entry).kind, "own");
+  assert.ok(!read(outN, "fixture-macos-arm64.cdx.json").components.some((c) => c["bom-ref"] === "clockwork-sandbox-module"));
+
+  // the module's C changed after its documents were written
+  writeFileSync(join(sandbox, "clockwork_module_0.c"), "/* C from another build */\n");
+  const stale = nativeRun(join(top, "sbom-stale"));
+  assert.ok(!stale.ok);
+  assert.match(stale.text, /clockwork-module\.cdx\.json records [0-9a-f]{64} for the module's C, and the C in .* hashes to [0-9a-f]{64}: the documents are from another build of the module/);
+  assert.ok(!existsSync(join(top, "sbom-stale")));
+  // the module has no documents
+  rmSync(moduleDocs, { recursive: true });
+  assert.match(nativeRun(join(top, "sbom-none")).text, /the build links the sandbox module in .*, which has no documents \(sbom\/\*-module\.cdx\.json\)/);
+});
+
+test("--build reads the include directories that a compile command takes from a response file", () => {
+  const top = mkdtempSync(join(tmpdir(), "clockwork-sbom-rsp-"));
+  process.on("exit", () => rmSync(top, { recursive: true, force: true }));
+  const dir = fixtureProject((l) => l, join(top, "fixture"));
+  mkdirSync(join(dir, "fork", "vendor", "other"));
+  // CMake writes one for an Emscripten build's include directories, and names it relative to the command's directory
+  writeFileSync(join(top, "includes.rsp"), `-I"${join(dir, "fork")}" -isystem "${join(dir, "fork", "vendor", "other")}"\n`);
+  const b = cmakeBuild(dir, [], () => [{ directory: top, file: join(dir, "fork", "a.c"), command: `cc @includes.rsp -c ${join(dir, "fork", "a.c")}` }]);
+  const run = () => sbomRun(["--root", dir, "target", "macos-arm64", join(top, "sbom"), "v1", "--build", b]);
+  const r = run();
+  assert.ok(!r.ok);
+  assert.match(r.text, /1 compiled files and 2 include directories/);
+  assert.match(r.text, /fork\/vendor\/other: an include directory of vendored code \(under fork\/vendor\) that no entry of fixture's list covers/);
+  rmSync(join(top, "includes.rsp"));
+  assert.match(run().text, /a\.c is compiled with the response file .*includes\.rsp, which does not exist/);
 });

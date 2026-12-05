@@ -10,5 +10,52 @@
       "name": "clockwork"
     }
   },
-  "vulnerabilities": []
+  "vulnerabilities": [
+    {
+      "id": "CVE-2025-26519",
+      "source": {
+        "name": "OSV",
+        "url": "https://osv.dev/vulnerability/CVE-2025-26519"
+      },
+      "affects": [
+        {
+          "ref": "musl"
+        }
+      ],
+      "analysis": {
+        "state": "not_affected",
+        "justification": "code_not_present",
+        "detail": "The out-of-bounds write is in iconv (musl's src/locale/iconv.c), when it converts EUC-KR text to UTF-8. Emscripten links from musl only the functions that a module calls. No file in src, rust, external or smoothie calls iconv or iconv_open, or includes iconv.h. Each module build writes the linker's map beside the module (CLOCKWORK_WEB_LINK_MAP, on by default), and the map of the sandbox module names no iconv symbol."
+      },
+      "properties": [
+        {
+          "name": "clockwork:review_by",
+          "value": "2027-06-05"
+        }
+      ]
+    },
+    {
+      "id": "CVE-2026-107891",
+      "source": {
+        "name": "OSV",
+        "url": "https://osv.dev/vulnerability/CVE-2026-107891"
+      },
+      "affects": [
+        {
+          "ref": "musl"
+        }
+      ],
+      "analysis": {
+        "state": "not_affected",
+        "justification": "code_not_present",
+        "detail": "The integer overflows are in regcomp (musl's src/regex/regcomp.c), when it compiles a regular expression that comes from an untrusted source. Emscripten links from musl only the functions that a module calls. No file in src, rust, external or smoothie calls regcomp or regexec, or includes regex.h. Each module build writes the linker's map beside the module (CLOCKWORK_WEB_LINK_MAP, on by default), and the map of the sandbox module names no regcomp symbol."
+      },
+      "properties": [
+        {
+          "name": "clockwork:review_by",
+          "value": "2027-06-05"
+        }
+      ]
+    }
+  ]
 }

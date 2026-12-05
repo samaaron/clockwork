@@ -45,6 +45,13 @@
  *         as above, plus the original file in pedigree.ancestors. scan looks it
  *         up by that ancestor's upstream commit.
  *
+ *       Code that comes with the compiler and is linked into what it builds
+ *       (Emscripten's system libraries: musl, LLVM's runtime libraries and
+ *       dlmalloc are nested in that entry) is in no project's tree. Its
+ *       entry has clockwork:toolchain in place of a path, and check holds
+ *       its version to the file in the tree that pins the toolchain
+ *       (clockwork:version_file).
+ *
  *   node scripts/sbom.mjs target <name>|all [outdir] [version]
  *       Writes CycloneDX 1.6 JSON for one CI target (linux-x64, linux-arm64,
  *       linux-x86, macos-arm64, macos-x64, windows-x64, web) or all of them,
@@ -58,6 +65,11 @@
  *       package (-DCLOCKWORK_PLUGINS=OFF) has one beside the default build's.
  *       The pins are written with the same overrides, as one configure builds
  *       them.
+ *
+ *       `module` is one more target, written only when it is named: the
+ *       sandbox module (CMake's CLOCKWORK_SANDBOX_MODULE), which is the web
+ *       target's Emscripten build of the engine without the page's npm
+ *       packages and without the MIDI and gamepad modules.
  *
  *       The documents are reproducible from a commit: the list, the lockfiles
  *       and this script are all in the tree, so a project that pins clockwork
@@ -81,6 +93,21 @@
  *       clockwork:compiles_only rule (described under scan), and each
  *       document that lists the rule's component records the rule and the
  *       number of files the build compiled from that component.
+ *
+ *       For the web and module targets the run also reads the Emscripten
+ *       that made the build (the folder of the build's CMAKE_TOOLCHAIN_FILE)
+ *       and fails unless it is the version the list's Emscripten entry
+ *       records, with the library versions nested in that entry. A module
+ *       target's documents each record a hash of the C the build generated.
+ *
+ *       A native build that links a sandbox module (CLOCKWORK_SANDBOX_DIR in
+ *       its CMakeCache.txt) needs that module's documents in
+ *       <CLOCKWORK_SANDBOX_DIR>/sbom, where `target module <that folder>
+ *       --build <the module's build>` writes them. The run fails if they are
+ *       missing, or if they record another hash than the C in the folder
+ *       has. It copies them beside the documents it writes for the build, and
+ *       clockwork's document lists the module as a component that refers to
+ *       them.
  *
  *   node scripts/sbom.mjs scan <document>...
  *       Looks every component of the documents up in the advisory databases
@@ -130,7 +157,7 @@
  * Needs node and cargo (for `cargo metadata`); no other tools.
  */
 import { execFileSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -159,6 +186,11 @@ const TARGETS = {
   // The engine's Rust umbrella compiled into the wasm module, plus the MIDI
   // and gamepad subsystems built as wasm-bindgen modules (build-web-subsystems.sh).
   "web":         { kind: "web", triple: "wasm32-unknown-emscripten", subsystems: "wasm32-unknown-unknown" },
+  // The sandbox module (CMake's CLOCKWORK_SANDBOX_MODULE): the Emscripten build of the engine that wasm2c translates
+  // to C for a native host. It contains the same code as the web target's module, and neither the page's npm
+  // packages nor the MIDI and gamepad modules. Not a CI target: `target module --build` writes its documents from a module's
+  // build, and a native build that links that module (CMake's CLOCKWORK_SANDBOX_DIR) refers to them.
+  "module":      { kind: "web", triple: "wasm32-unknown-emscripten", npm: false, ci: false, options: { CLOCKWORK_SANDBOX_MODULE: true } },
 };
 // The targets `target all` writes when a project's list doesn't set clockwork:targets.
 const CI_TARGETS = Object.keys(TARGETS).filter((t) => TARGETS[t].ci !== false);
@@ -308,7 +340,10 @@ function cmakeOptions(proj) {
 function versionIn(proj, file, pattern) {
   const full = join(proj.root, file);
   if (!existsSync(full)) return null;
-  const m = new RegExp(pattern, "m").exec(readFileSync(full, "utf8"));
+  return versionFrom(readFileSync(full, "utf8"), pattern);
+}
+function versionFrom(text, pattern) {
+  const m = new RegExp(pattern, "m").exec(text);
   if (!m) return null;
   return m.slice(1).filter((g) => g !== "").reduce((v, g) => (/^[-+]/.test(g) ? v + g : v ? `${v}.${g}` : g), "");
 }
@@ -335,8 +370,22 @@ function check(proj = project()) {
     if (p && !existsSync(join(proj.root, p))) problems.push(`${c.name}: ${p} does not exist`);
     // clockwork:build-path: where a build puts code it fetches or builds (a clone made by a build script, or one build
     // per architecture; comma-separated). These directories don't exist in a clean checkout.
-    if (!p && !prop(c, "fetch") && !prop(c, "build-path") && !adaptedFrom.includes(c)) {
+    if (!p && !prop(c, "fetch") && !prop(c, "build-path") && !prop(c, "toolchain") && !adaptedFrom.includes(c)) {
       problems.push(`${c.name}: neither clockwork:path nor clockwork:fetch`);
+    }
+    // clockwork:toolchain: code that comes with the compiler and is linked into everything it builds (Emscripten's
+    // system libraries, and the libraries nested in that entry). It is in no project's tree. The entry for the
+    // toolchain itself has no clockwork:toolchain_file: its version is read from a file in the tree that pins the toolchain
+    // (clockwork:version_file). A nested entry names the file of the installed toolchain that records its version
+    // (clockwork:toolchain_file, several comma-separated, and clockwork:toolchain_pattern). `target --build` reads
+    // those files: see checkToolchain().
+    const toolchain = prop(c, "toolchain");
+    if (toolchain && toolchain !== "emscripten") problems.push(`${c.name}: clockwork:toolchain is "${toolchain}", and the only toolchain this script reads is emscripten`);
+    if (toolchain && !!prop(c, "toolchain_file") !== !!prop(c, "toolchain_pattern")) {
+      problems.push(`${c.name}: clockwork:toolchain_file and clockwork:toolchain_pattern go together`);
+    }
+    if (toolchain && !prop(c, "toolchain_file") && !(prop(c, "version_file") && prop(c, "version_pattern"))) {
+      problems.push(`${c.name}: a toolchain's entry needs clockwork:version_file and clockwork:version_pattern, naming where the tree pins the toolchain's version`);
     }
     // A vendored entry's version is what its source says, read every time;
     // code with no release versions is versioned by its upstream commit
@@ -612,7 +661,7 @@ function targetDocument(proj, name, version, options, members, pinned, optionsNo
   }
   const product = proj.cargoManifest ? productCrates(proj, target.triple, pinRoots) : { crates: [], entries: [] };
   crates = crates.concat(product.crates);
-  const npm = (proj.npmDirs ?? (target.kind === "web" ? ["."] : [])).flatMap((d) => npmComponents(join(proj.root, d)));
+  const npm = target.npm === false ? [] : (proj.npmDirs ?? (target.kind === "web" ? ["."] : [])).flatMap((d) => npmComponents(join(proj.root, d)));
   // Give our own code the document's version, or the tree's short commit when no version is given.
   const ownVersion = version ?? proj.list.metadata.component.version ?? shortCommit(proj.root);
   const vendored = [...vendoredComponents(proj.list, target, options), ...product.entries]
@@ -726,7 +775,12 @@ function target(proj, names, outdir, version, build, done = new Map(), writes = 
   const written = {};
   for (const name of names) {
     const pinned = pins.map(({ pin, commit, docs }) => pinnedComponent(pin, commit, docs[name].doc, docs[name].file));
-    const doc = targetDocument(proj, name, version, options, members, pinned, optionsNote(defaults, options, build), pinRoots);
+    // A target can turn options on (the module target is a build with CLOCKWORK_SANDBOX_MODULE). A build's cache
+    // already holds them.
+    const implied = Object.entries(TARGETS[name].options ?? {});
+    const forTarget = build.cache ? options : withOverrides(options, implied);
+    const note = optionsNote(defaults, forTarget, build.cache ? build : { ...build, overrides: [...implied, ...build.overrides] });
+    const doc = targetDocument(proj, name, version, forTarget, members, pinned, note, pinRoots);
     const file = join(outdir, `${proj.name}-${name}${build.variant ? `-${build.variant}` : ""}.cdx.json`);
     written[name] = { doc, file };
     writes.push({ proj, name, doc, file });
@@ -750,17 +804,40 @@ function writeTargets(proj, which, outdir, version, build) {
       throw new Error(`the build at ${build.dir} was configured from ${from ?? "a source its CMakeCache.txt does not name"}, which is not ${proj.name} or a project it pins`);
     }
   }
+  const web = TARGETS[names[0]].kind === "web";
+  if (build.dir) {
+    // An Emscripten build is the web target's or the module target's, and a native target's build is neither.
+    const emscripten = emscriptenOf(build.cache) !== null;
+    if (web !== emscripten) throw new Error(`the build at ${build.dir} was ${emscripten ? "" : "not "}configured with Emscripten, and ${names[0]} is ${web ? "" : "not "}an Emscripten target`);
+    const isModule = cmakeTrue(build.cache.get("CLOCKWORK_SANDBOX_MODULE") ?? "OFF");
+    if (web && isModule !== (names[0] === "module")) throw new Error(`the build at ${build.dir} has CLOCKWORK_SANDBOX_MODULE ${isModule ? "ON" : "OFF"}, so it is the ${isModule ? "module" : "web"} target's build, not ${names[0]}'s`);
+  }
   const writes = [];
   target(proj, names, outdir, version, build, new Map(), writes);
+  // The documents of the sandbox module a native build links, to write beside the build's documents.
+  let linked = null;
   if (build.dir) {
-    const { lines, problems } = checkBuild(writes.filter((w) => w.name === names[0]), names[0], build);
+    const these = writes.filter((w) => w.name === names[0]);
+    if (!web) linked = linkedModule(these, build);
+    const { lines, problems } = checkBuild(these, names[0], build, linked);
+    if (web) problems.push(...checkToolchain(these, build));
     for (const l of lines) console.log(l);
     if (problems.length) {
       for (const p of problems) console.error(`sbom: ${p}`);
       throw new Error(`${problems.length} problem${problems.length === 1 ? "" : "s"} with the files the build compiled; nothing written`);
     }
+    // A module's documents record a hash of the C its build generated, and linkedModule() compares it with the C a
+    // native build compiles.
+    if (names[0] === "module") {
+      const sha = moduleHash(build.cache.get("CLOCKWORK_SANDBOX_DIR") ?? join(build.dir, "sandbox"));
+      for (const { doc } of these) doc.metadata.properties.push({ name: "clockwork:module-sha256", value: sha });
+    }
   }
   mkdirSync(outdir, { recursive: true });
+  for (const d of linked?.docs ?? []) {
+    writeFileSync(join(outdir, d.name), d.text);
+    console.log(`sbom: ${relative(proj.root, join(outdir, d.name))}: the linked sandbox module's document, copied`);
+  }
   for (const { proj: p, doc, file } of writes) {
     writeFileSync(file, JSON.stringify(doc, null, 2) + "\n");
     const kinds = { cargo: 0, npm: 0, vendored: 0 };
@@ -800,7 +877,14 @@ function compiled(db) {
   const out = [];
   for (const e of JSON.parse(readFileSync(db, "utf8"))) {
     const dir = e.directory ?? dirname(db);
-    const args = e.arguments ?? splitCommand(e.command ?? "");
+    // An argument @<file> names a response file, which holds more arguments. CMake writes one for the include
+    // directories of an Emscripten build. Its arguments are read in its place.
+    const args = (e.arguments ?? splitCommand(e.command ?? "")).flatMap((a) => {
+      if (!a.startsWith("@")) return [a];
+      const file = resolve(dir, a.slice(1));
+      if (!existsSync(file)) throw new Error(`${db}: ${e.file} is compiled with the response file ${file}, which does not exist`);
+      return splitCommand(readFileSync(file, "utf8"));
+    });
     // MSVC's spellings (/I, /external:I) only for cl and clang-cl: for other compilers a word starting /I is a path.
     const msvc = /(^|[\\/])(cl|clang-cl)(\.exe)?$/i.test(args[0] ?? "");
     const flag = msvc ? /^(?:[-/]I|[-/]external:I|[-/]imsvc|-isystem)(.*)$/ : /^(?:-I|-isystem|-iquote|-idirafter)(.*)$/;
@@ -820,15 +904,100 @@ function compiled(db) {
 // itself.
 const nameMatcher = (name) => new RegExp("^" + name.split("*").map((part) => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*") + "$");
 
+// The Emscripten a build was configured with: the folder whose cmake/Modules/Platform/Emscripten.cmake is the build's
+// CMAKE_TOOLCHAIN_FILE. null for a build configured with another toolchain, or none.
+function emscriptenOf(cache) {
+  const m = /^(.*)[\\/]cmake[\\/]Modules[\\/]Platform[\\/]Emscripten\.cmake$/.exec(cache.get("CMAKE_TOOLCHAIN_FILE") ?? "");
+  return m ? m[1] : null;
+}
+
+// Checks the toolchain components the documents list (clockwork:toolchain) against the Emscripten that made the
+// build. The entry for the toolchain itself is held to emscripten-version.txt (a release's is "4.0.21", a build from the
+// git tag's is 4.0.21-git). Each nested entry is held to the files its clockwork:toolchain_file names, read with its
+// clockwork:toolchain_pattern.
+function checkToolchain(writes, build) {
+  const root = emscriptenOf(build.cache);
+  const problems = [];
+  for (const { proj, doc } of writes) {
+    for (const c of doc.components.flatMap(withInner)) {
+      if (prop(c, "toolchain") !== "emscripten") continue;
+      const files = (prop(c, "toolchain_file") ?? "emscripten-version.txt").split(",").map((f) => f.trim()).filter(Boolean);
+      const pattern = prop(c, "toolchain_pattern") ?? '^"?(\\d+\\.\\d+\\.\\d+)';
+      for (const file of files) {
+        const found = existsSync(join(root, file)) ? versionFrom(readFileSync(join(root, file), "utf8"), pattern) : null;
+        if (found === null) problems.push(`${c.name}: ${pattern} matches nothing in ${file} of the build's Emscripten (${root})`);
+        else if (found !== c.version) problems.push(`${c.name}: ${file} of the build's Emscripten (${root}) records ${found}, ${proj.name}'s list records ${c.version}`);
+      }
+    }
+  }
+  return problems;
+}
+
+// A hash of the C a sandbox module's build generated: every clockwork_module*.c and clockwork_module*.h in the
+// module's folder, in name order, each name followed by the file's bytes.
+function moduleHash(dir) {
+  const names = existsSync(dir) ? readdirSync(dir).filter((n) => /^clockwork_module.*\.[ch]$/.test(n)).sort() : [];
+  if (!names.length) throw new Error(`${dir} holds no clockwork_module*.c or clockwork_module*.h, so it is not a sandbox module's folder`);
+  const hash = createHash("sha256");
+  for (const n of names) hash.update(`${n}\0`).update(readFileSync(join(dir, n)));
+  return hash.digest("hex");
+}
+
+// The sandbox module a native build links: CMake's CLOCKWORK_SANDBOX_DIR names its folder. `target module --build`
+// has written the module's documents to <folder>/sbom, one for each project in the module's chain, each recording
+// the hash of the module's C. Returns the folder, those documents, and a component that refers to the module's top
+// document (the one no other document of the module refers to), added to clockwork's document for this build.
+// Returns null for a build that links no module.
+function linkedModule(writes, build) {
+  const dir = build.cache.get("CLOCKWORK_SANDBOX_DIR");
+  if (!dir) return null;
+  const folder = join(dir, "sbom");
+  const names = existsSync(folder) ? readdirSync(folder).filter((n) => n.endsWith("-module.cdx.json")).sort() : [];
+  if (!names.length) throw new Error(`the build links the sandbox module in ${dir}, which has no documents (sbom/*-module.cdx.json): write them with \`target module <that folder>/sbom --build <the module's build directory>\``);
+  const docs = names.map((name) => {
+    const text = readFileSync(join(folder, name), "utf8");
+    return { name, text, doc: JSON.parse(text) };
+  });
+  const sha = moduleHash(dir);
+  for (const d of docs) {
+    const recorded = prop(d.doc.metadata ?? {}, "module-sha256");
+    if (recorded !== sha) throw new Error(`${join(folder, d.name)} records ${recorded ?? "no hash"} for the module's C, and the C in ${dir} hashes to ${sha}: the documents are from another build of the module`);
+  }
+  const link = (d) => `urn:cdx:${d.doc.serialNumber.replace(/^urn:uuid:/, "")}/${d.doc.version}`;
+  const referred = new Set(docs.flatMap((d) => d.doc.components.flatMap(withInner)).flatMap((c) => c.externalReferences ?? [])
+    .filter((r) => r.type === "bom").map((r) => r.url));
+  const tops = docs.filter((d) => !referred.has(link(d)));
+  if (tops.length !== 1) throw new Error(`${folder}: ${tops.length} documents that no other refers to (${tops.map((d) => d.name).join(", ") || "none"}); a module has one top document`);
+  const own = writes.find((w) => w.proj.cargo);
+  if (!own) throw new Error(`the build links the sandbox module in ${dir}, and no project in the chain is clockwork, whose library links it`);
+  const subject = tops[0].doc.metadata.component;
+  const component = {
+    type: "library",
+    "bom-ref": "clockwork-sandbox-module",
+    name: "clockwork sandbox module",
+    version: subject.version ?? "unversioned",
+    description: `The engine compiled to WebAssembly by Emscripten and translated to C by wasm2c (CMake's CLOCKWORK_SANDBOX_DIR), built from ${subject.name}. ${tops[0].name} lists what it contains.`,
+    ...(subject.licenses ? { licenses: subject.licenses } : {}),
+    externalReferences: [{ type: "bom", url: link(tops[0]), comment: tops[0].name }],
+    properties: [{ name: "clockwork:own", value: "yes" }, { name: "clockwork:module-sha256", value: sha }],
+  };
+  own.doc.components.push(component);
+  own.doc.components.sort((a, b) => a.name.localeCompare(b.name) || a.version.localeCompare(b.version));
+  return { dir, docs, component, proj: own.proj };
+}
+
 // Checks every file the build compiled, and every include directory it used, against the chain's lists. Each path
 // is matched to the innermost of: a component's path or build-path (or the FetchContent directory of a fetched
 // library), a project's vendor directory (vendored code with no entry), its build output directories, its own
 // directories or root (its own code), or the build directory (files the configure generated). A file in a component
 // the document for this target doesn't list means the options should have left it out but the build compiled it.
-function checkBuild(writes, name, build) {
+function checkBuild(writes, name, build, linked = null) {
   const buildDir = canonical(build.dir);
   const owners = [];
   const add = (dir, owner) => owners.push({ dir: canonical(dir), ...owner });
+  // The linked sandbox module's folder holds the module's generated C. Added first, so it is the owner when a
+  // list's entry names the same folder. An entry for a folder inside it (the wasm2c runtime) still owns that folder.
+  if (linked) add(linked.dir, { kind: "component", proj: linked.proj, c: linked.component, listed: true });
   for (const { proj, doc } of writes) {
     const listed = new Set(doc.components.flatMap(withInner).map((c) => c["bom-ref"]));
     add(proj.root, { kind: "own", proj });
@@ -1074,9 +1243,12 @@ export async function scan(files, { osv = osvQuery, nvd = nvdSearch, tag = tagCo
     if (!e.ids) continue;
     const ref = e.c["bom-ref"];
     const verdicts = e.ids.map((id) => {
-      const s = statements.find((v) => v.id === id && v.affects?.some((a) => a.ref === ref) && ACCEPTED.has(v.analysis?.state));
+      // Two projects in a chain can each have a statement for the same advisory and component, each about that
+      // project's builds. Both are in use, and the report shows the first.
+      const matching = statements.filter((v) => v.id === id && v.affects?.some((a) => a.ref === ref) && ACCEPTED.has(v.analysis?.state));
+      const s = matching[0];
       if (s) {
-        used.add(s);
+        for (const m of matching) used.add(m);
         accepted++;
         const basis = [prop(s, "compiles_only") !== undefined ? "rule checked against the build" : null,
                        prop(s, "review_by") !== undefined ? `review by ${prop(s, "review_by")}` : null].filter(Boolean);
