@@ -9,9 +9,9 @@
 import * as MetricsOffsets from '../lib/metrics_offsets.js';
 // From src/clockwork_client.h, for the client this worklet opens on its own
 // instance: the ring a tap watches (ClockworkRegionId), and the size of one
-// ClockworkClientMessage (bytes, length, token, sequence).
+// ClockworkClientMessage (bytes, length, token, sequence, ntp).
 const REGION_INGRESS = 7;
-const CLIENT_MESSAGE_BYTES = 16;
+const CLIENT_MESSAGE_BYTES = 24;   // sizeof(ClockworkClientMessage) in the wasm: four u32, then ntp, a u64
 // Copies (clockwork_client_copy, js/lib/copy.js): postMessage mode's word for the engine's memory. The metrics on
 // the snapshot heartbeat; the windows the page reads, as often as it draws. Room for both is claimed once, at boot.
 const COPY_METRICS = 2;           // CLOCKWORK_COPY_METRICS
@@ -377,7 +377,8 @@ class ClockworkProcessor extends AudioWorkletProcessor {
                 entries: new Array(C.MAX_REPLY_MESSAGES).fill(null).map(() => ({
                     offset: 0,
                     length: 0,
-                    sequence: 0
+                    sequence: 0,
+                    timestamp: 0   // the engine's time when it wrote the reply, in seconds
                 })),
             },
 
@@ -498,6 +499,8 @@ class ClockworkProcessor extends AudioWorkletProcessor {
             length: view.getUint32(at + 4, true),
             token: view.getUint32(at + 8, true),
             sequence: view.getUint32(at + 12, true),
+            // ntp, NTP 32.32 and little-endian: the engine's time when it wrote the message, in seconds
+            timestamp: view.getUint32(at + 20, true) + view.getUint32(at + 16, true) / 4294967296,
         };
     }
 
@@ -576,6 +579,7 @@ class ClockworkProcessor extends AudioWorkletProcessor {
             entry.offset = bufferOffset;
             entry.length = m.length;
             entry.sequence = m.sequence;
+            entry.timestamp = m.timestamp;
 
             bufferOffset += m.length;
             count++;

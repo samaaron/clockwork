@@ -349,12 +349,23 @@ void clockwork_client_send_abort(ClockworkClient* c);
  * and one poll takes from both; which ring a message rode is not the
  * client's concern. `bytes` points INTO the mapping and is valid until the
  * next poll on this handle — copy it if you need it longer.
+ *
+ * `ntp` is the engine's time when it wrote the message (NTP 32.32, as a
+ * bundle's time tag is): the start of the block being rendered, for a
+ * message the audio thread wrote in a block, and the start of the latest
+ * block for one written between blocks or by the control thread. A reply
+ * has no time in it (scsynth's /n_end reports that a node ended, not
+ * when), and a client reads it some blocks later, on another thread. The
+ * engine writes this time into the message's frame as it writes the
+ * message, so it is the same however late the message is read and whichever
+ * client reads it.
  */
 typedef struct ClockworkClientMessage {
     const uint8_t* bytes;
     uint32_t       length;
     uint32_t       token;   /* the token the request carried, or 0 */
     uint32_t       sequence; /* monotonic per ring; a gap means the ring lapped */
+    uint64_t       ntp;      /* the engine's time when it wrote the message */
 } ClockworkClientMessage;
 
 /* Take up to `max` messages. Returns how many were written to `out`, which the
@@ -463,10 +474,12 @@ void clockwork_client_wake(ClockworkClient* c);
  * polls more often or asks for more per call. A caller that does not care is
  * still correct: it simply sees recent traffic rather than all of it.
  *
- * Messages arrive exactly as clockwork_client_poll delivers them, including
- * the route word being peeled from egress frames, so the two read alike and a
- * caller can switch between watching and taking without reshaping its code.
- * `bytes` points into the ring and is valid until the next call on this tap.
+ * Messages arrive exactly as clockwork_client_poll delivers them: `bytes` is
+ * the OSC, and on the egress `ntp` is the engine's time, which the frame
+ * carries before the OSC. So the two read alike and a caller can switch
+ * between watching and taking without reshaping its code. A frame on the
+ * ingress carries no time, and `ntp` is 0 there. `bytes` points into the ring
+ * and is valid until the next call on this tap.
  *
  * One tap is for one thread, as one handle is.
  */

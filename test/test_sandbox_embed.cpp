@@ -379,12 +379,29 @@ TEST_CASE("sandbox: clockwork_log from another thread reaches clockwork_client_p
     std::thread other([core] { clockwork_log(core, "logged from another thread"); });
     other.join();
     bool heard = false;
+    uint64_t logged = 0;
     for (uint32_t n; (n = clockwork_client_poll(c, m, 64)) > 0;)
         for (uint32_t k = 0; k < n; ++k) {
             const std::string text(reinterpret_cast<const char*>(m[k].bytes), m[k].length);
-            heard = heard || text.find("logged from another thread") != std::string::npos;
+            if (text.find("logged from another thread") == std::string::npos) continue;
+            heard = true;
+            logged = m[k].ntp;
         }
     CHECK(heard);
+
+    // A message the host queues itself carries the time of the latest block rendered. A pong written by the next
+    // block is one block later (to a tenth of a block: a block's time is held in a double).
+    CHECK(logged != 0u);
+    const auto ping = osc_test::message("/dummy/ping");
+    REQUIRE(clockwork_client_send(c, ping.ptr(), ping.size(), 0x77) == CLOCKWORK_OK);
+    render(e.h, kBlock, kBlock);
+    uint64_t pong = 0;
+    for (uint32_t n; (n = clockwork_client_poll(c, m, 64)) > 0;)
+        for (uint32_t k = 0; k < n; ++k)
+            if (m[k].token == 0x77) pong = m[k].ntp;
+    const uint64_t blockNtp = static_cast<uint64_t>(kBlock / kRate * 4294967296.0);
+    CHECK(pong - logged > blockNtp - blockNtp / 10u);
+    CHECK(pong - logged < blockNtp + blockNtp / 10u);
 }
 
 #ifndef _WIN32
@@ -524,6 +541,43 @@ TEST_CASE("sandbox: a second request for STATE gets the newest copy with the sta
     REQUIRE(copy(0) > 0u);
     CHECK(header.state_bytes > 0u);
     CHECK(header.serial != newest);
+}
+
+// The module's replies are moved to the host's queue on the audio thread, some blocks before the host's thread
+// polls them. Each keeps the engine's time when it was written (clockwork_client.h, ClockworkClientMessage::ntp).
+TEST_CASE("sandbox: a reply the host polls carries the time of the block that wrote it", "[sandbox]") {
+    Handle e;
+    REQUIRE(e.h != nullptr);
+    ClockworkClient* c = clockwork_embed_client(e.h);
+    ClockworkClientMessage m[64];
+    render(e.h, 256, 64);
+    while (clockwork_client_poll(c, m, 64) > 0) {}   // the boot's replies
+    // The time of the pong that answers a ping with `token`, polled after `later` more blocks have been rendered.
+    const auto pongTime = [&](uint32_t token, uint32_t later) {
+        const auto ping = osc_test::message("/dummy/ping");
+        REQUIRE(clockwork_client_send(c, ping.ptr(), ping.size(), token) == CLOCKWORK_OK);
+        render(e.h, kBlock * (1 + later), kBlock);
+        uint64_t ntp = 0;
+        int found = 0;
+        for (uint32_t n; (n = clockwork_client_poll(c, m, 64)) > 0;)
+            for (uint32_t i = 0; i < n; ++i)
+                if (m[i].token == token && osc_test::parseAddress(m[i].bytes, m[i].length) == "/dummy/pong") {
+                    ntp = m[i].ntp;
+                    ++found;
+                }
+        REQUIRE(found == 1);
+        return ntp;
+    };
+    const uint64_t first = pongTime(0x11, 0);
+    CHECK(first != 0u);
+    // The second ping is sent one block after the first was answered, and its pong is polled three blocks late:
+    // its time is one block after the first pong's, not four. The engine keeps a block's time as seconds in a
+    // double, which holds about half a microsecond at today's date, so two blocks are a block apart to within
+    // that. A tenth of a block either way tells one block from four.
+    const uint64_t second = pongTime(0x22, 3);
+    const uint64_t blockNtp = static_cast<uint64_t>(kBlock / kRate * 4294967296.0);
+    CHECK(second - first > blockNtp - blockNtp / 10u);
+    CHECK(second - first < blockNtp + blockNtp / 10u);
 }
 
 // The host of a sandboxed engine sends with clockwork_client_send(), which queues the message. clockwork_tick() passes

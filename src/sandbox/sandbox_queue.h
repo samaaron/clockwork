@@ -5,7 +5,7 @@
 // running module code (sandbox_core.h). The buffer is host memory, not module
 // memory.
 //
-// Each message is stored whole behind a 16-byte header in a circular buffer.
+// Each message is stored whole behind a 32-byte header in a circular buffer.
 // put() can be called from any thread: producers serialise on a spin lock
 // held for one memcpy. A queue the audio thread writes (ClockworkCore::out)
 // has no other producer, so the audio thread never waits for the lock. One
@@ -26,6 +26,7 @@ struct Queued {
     uint32_t length;
     uint32_t token;
     uint32_t sequence;   // index of this message in the queue, counting from 0
+    uint64_t ntp;        // the time put() was given with it: the engine's time when it wrote a reply
 };
 
 class Queue {
@@ -39,7 +40,7 @@ public:
     uint32_t capacity() const { return mCapacity; }
 
     // Any thread. Returns false if the queue has no room now, or if `length` is over max().
-    bool put(const uint8_t* bytes, uint32_t length, uint32_t token) {
+    bool put(const uint8_t* bytes, uint32_t length, uint32_t token, uint64_t ntp = 0) {
         if (length > max()) return false;
         const uint32_t need = kHeader + pad(length);
         lock();
@@ -53,12 +54,12 @@ public:
             return false;
         }
         if (skip) {
-            const Header gap { kSkip, 0, 0, 0 };
+            const Header gap { kSkip, 0, 0, 0, 0, 0 };
             std::memcpy(&mBuffer[at], &gap, sizeof gap);
             head += skip;
             at = 0;
         }
-        const Header h { length, token, mSequence++, 0 };
+        const Header h { length, token, mSequence++, 0, ntp, 0 };
         std::memcpy(&mBuffer[at], &h, sizeof h);
         if (length) std::memcpy(&mBuffer[at + kHeader], bytes, length);
         mHead.store(head + need, std::memory_order_release);
@@ -93,7 +94,7 @@ public:
                 mRead += mCapacity - at;
                 continue;
             }
-            out[n++] = Queued { &mBuffer[at + kHeader], h.length, h.token, h.sequence };
+            out[n++] = Queued { &mBuffer[at + kHeader], h.length, h.token, h.sequence, h.ntp };
             mRead += kHeader + pad(h.length);
         }
         return n;
@@ -114,7 +115,7 @@ public:
                 mRead += mCapacity - at;
                 continue;
             }
-            out = Queued { &mBuffer[at + kHeader], h.length, h.token, h.sequence };
+            out = Queued { &mBuffer[at + kHeader], h.length, h.token, h.sequence, h.ntp };
             return true;
         }
         return false;
@@ -128,10 +129,11 @@ public:
     }
 
 private:
-    struct Header { uint32_t length, token, sequence, pad; };
+    struct Header { uint32_t length, token, sequence, pad; uint64_t ntp, spare; };
     static constexpr uint32_t kHeader = sizeof(Header);
+    static_assert((kHeader & (kHeader - 1u)) == 0u, "pad() rounds to the header's size, a power of two");
     static constexpr uint32_t kSkip = 0xFFFFFFFFu;
-    // Message bytes are padded to a multiple of the header size. Every message then starts on a 16-byte boundary,
+    // Message bytes are padded to a multiple of the header size. Every message then starts on a 32-byte boundary,
     // so the space left before the end of the buffer is always big enough for the skip header.
     static constexpr uint32_t pad(uint32_t length) { return (length + kHeader - 1u) & ~(kHeader - 1u); }
 

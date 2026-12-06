@@ -1255,10 +1255,12 @@ inline void writeArenaHeader(uint8_t* base, const clockwork::Layout& c, uint32_t
     // are reset with them.
     put(CLOCKWORK_ARENA_CLOCKWORK_RT_OUT_RING,     c.rt_out_ring_start,   c.profile.rt_out_ring_bytes, CLOCKWORK_OWNER_CLOCKWORK, kTransport,
         kBlock, kFast, kColdBoot,
-        { c.max_message_bytes, MESSAGE_MAGIC, PADDING_MAGIC, RING_PADDING_MARKER, static_cast<uint32_t>(sizeof(Message)) });
+        { c.max_message_bytes, MESSAGE_MAGIC, PADDING_MAGIC, RING_PADDING_MARKER, static_cast<uint32_t>(sizeof(Message)),
+          0, REPLY_TIME_BYTES });
     put(CLOCKWORK_ARENA_CLOCKWORK_NRT_OUT_RING,    c.nrt_out_ring_start,  c.profile.nrt_out_ring_bytes, CLOCKWORK_OWNER_CLOCKWORK, kTransport,
         kChange, kFast, kColdBoot,
-        { c.max_message_bytes, MESSAGE_MAGIC, PADDING_MAGIC, RING_PADDING_MARKER, static_cast<uint32_t>(sizeof(Message)) });
+        { c.max_message_bytes, MESSAGE_MAGIC, PADDING_MAGIC, RING_PADDING_MARKER, static_cast<uint32_t>(sizeof(Message)),
+          0, REPLY_TIME_BYTES });
     // Clockwork's own control verbs (ControlRingCursors above): lifetime
     // arena, so a rebuild neither resets it nor has anything to carry. The
     // sixth geometry word is where the ring starts within the region.

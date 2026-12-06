@@ -29,7 +29,6 @@ import { readArena, regionBytes, readGeneration, instanceGeneration, REGION, REG
 import { ParamsReader, readParams } from "./lib/params.js";
 import { ringCursorsReader } from "./lib/ring_cursors_reader.js";
 import { ringMaxMessage, engineRings, RingTap } from "./lib/ring.js";
-import { engineTimeReader } from "./lib/sample_clock.js";
 import { arrivalsReader, sequenceAfter } from "./lib/arrivals.js";
 import { IN_WRITE_LOCK } from "./lib/ring_cursor_offsets.js";
 import { IN_BUFFER_USED_BYTES, OUT_BUFFER_USED_BYTES, NRT_OUT_BUFFER_USED_BYTES, IN_BUFFER_PEAK_BYTES, OUT_BUFFER_PEAK_BYTES, NRT_OUT_BUFFER_PEAK_BYTES, CTX_IN_BUFFER_CAPACITY, CTX_OUT_BUFFER_CAPACITY, CTX_NRT_OUT_BUFFER_CAPACITY } from "./lib/metrics_offsets.js";
@@ -253,7 +252,6 @@ export class Clockwork {
   // in it are never written: taps and scopes come as windows.
   #mirror = null;
   #mirrorRings = null;      // the engine's rings in the block, each with a RingTap: { ring, tap }
-  #mirrorClock = engineTimeReader();   // the engine's time at the state in the block, as the other modes' workers read it
   #stateSerial = 0;         // the serial of the copy whose state is in the block
   #mirrorArrivals = null;   // when the engine took each message off its in ring, from the block (lib/arrivals.js)
   #mirrorWaiting = [];      // messages seen on the block's in ring that the engine had not taken yet
@@ -699,10 +697,9 @@ export class Clockwork {
   // The messages written to the block's rings since they were last walked. One that went into the engine is raised
   // as shared-memory mode's log worker raises it ('out:osc' and the events decoded from it). One that came out of
   // the engine is raised as a reply is ('in' and its decoded events, 'debug' for the engine's log lines), with the
-  // engine's time at this copy as its timestamp.
+  // engine's time when it wrote the message as its timestamp, which the message's frame carries.
   #raiseRingEvents() {
     if (!this.#mirrorRings) return;
-    const seenAt = this.#mirrorClock({ sharedBuffer: this.#mirror, arenaBase: 0, bufferConstants: this.#metricsReader.bufferConstants });
     const { ingress, egress, nrtEgress } = this.#mirrorRings;
     // A message that went into the engine is raised once a block has taken it, and its timestamp is that block's
     // time (lib/arrivals.js): a bundle's time tag less it is how far ahead of its time the engine had the bundle.
@@ -720,8 +717,8 @@ export class Clockwork {
     }
     if (sent.length) this.#deliverOscLog(sent);
     for (const { ring, tap } of [egress, nrtEgress]) {
-      tap.poll(0, (token, offset, length, sequence) => {
-        if (length) this.#deliverInbound(ring.bytes.slice(offset, offset + length), sequence, seenAt);
+      tap.poll(0, (token, offset, length, sequence, time) => {
+        this.#deliverInbound(ring.bytes.slice(offset, offset + length), sequence, time);
       });
     }
   }

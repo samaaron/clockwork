@@ -80,11 +80,11 @@ uint32_t clockwork_client_poll(ClockworkClient* c, ClockworkClientMessage* out, 
     uint32_t n = 0;
     core->outside.done();
     const uint32_t first = core->out.take(taken, max < 64 ? max : 64);
-    for (uint32_t i = 0; i < first; i++) out[n++] = ClockworkClientMessage { taken[i].bytes, taken[i].length, taken[i].token, taken[i].sequence };
+    for (uint32_t i = 0; i < first; i++) out[n++] = ClockworkClientMessage { taken[i].bytes, taken[i].length, taken[i].token, taken[i].sequence, taken[i].ntp };
     if (n < max) {
         const uint32_t room = max - n < 64 ? max - n : 64;
         const uint32_t second = core->outside.take(taken, room);
-        for (uint32_t i = 0; i < second; i++) out[n++] = ClockworkClientMessage { taken[i].bytes, taken[i].length, taken[i].token, taken[i].sequence };
+        for (uint32_t i = 0; i < second; i++) out[n++] = ClockworkClientMessage { taken[i].bytes, taken[i].length, taken[i].token, taken[i].sequence, taken[i].ntp };
     }
     // The queues now have free space: wake the control thread, which may be waiting for room to queue a reply.
     if (n)

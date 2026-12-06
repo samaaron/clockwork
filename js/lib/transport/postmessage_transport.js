@@ -280,7 +280,8 @@ export class PostMessageTransport extends Transport {
                         this.#oscInMessagesReceived++;
                         this.#oscInBytesReceived += entry.length;
                         if (this.#onReplyCallback) {
-                            this.#onReplyCallback(oscData, entry.sequence, this.#engineNow());
+                            // the engine's time when it wrote the reply, as the worklet's poll gave it
+                            this.#onReplyCallback(oscData, entry.sequence, entry.timestamp);
                         }
                     }
                 }

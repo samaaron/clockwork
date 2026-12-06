@@ -586,6 +586,7 @@ uint32_t clockwork_client_poll(ClockworkClient* handle,
             out[i].length   = heads[i][1];
             out[i].token   = heads[i][2];
             out[i].sequence = heads[i][3];
+            out[i].ntp      = 0;
         }
         // The engine may hold commands back for the room this read made.
         if (shm_peer_room_made(plane)) c->commands->wake_engine();
@@ -600,18 +601,21 @@ uint32_t clockwork_client_poll(ClockworkClient* handle,
     auto* pm = reinterpret_cast<PerformanceMetrics*>(c->base + c->L.metrics_offset);
     ClockworkDrainMetrics dm;
     dm.received  = &pm->osc_in_messages_received;
-    dm.bytes     = &pm->osc_in_bytes_received;
+    // osc_in_bytes_received is the replies' OSC, without the time each frame carries before it: `take` counts it.
     dm.corrupted = &pm->osc_in_corrupted;
     dm.seqGaps   = &pm->messages_sequence_gaps;
 
-    // An egress frame is the OSC; an empty one says nothing.
+    // An egress frame is the engine's time when it wrote the frame (ring.h, REPLY_TIME_BYTES), then the OSC. One
+    // with no OSC is consumed and not delivered.
     ClockworkClientMessage* next = out;   // where the next message goes
     auto take = [&](uint32_t token, const uint8_t* payload, uint32_t len, uint32_t seq) {
-        if (len == 0) return ClockworkDrainVerdict::Consume;
-        next->bytes    = payload;
-        next->length   = len;
+        if (len <= REPLY_TIME_BYTES) return ClockworkDrainVerdict::Consume;
+        next->bytes    = payload + REPLY_TIME_BYTES;
+        next->length   = len - REPLY_TIME_BYTES;
         next->token   = token;
         next->sequence = seq;
+        std::memcpy(&next->ntp, payload, REPLY_TIME_BYTES);
+        pm->osc_in_bytes_received.fetch_add(next->length, std::memory_order_relaxed);
         ++next;
         return ClockworkDrainVerdict::Consume;
     };
@@ -1256,6 +1260,7 @@ struct TapImpl {
     std::atomic<int32_t>* head = nullptr;
     int32_t     cursor = 0;
     bool        owns_storage = true;
+    bool        timed  = false;   // the ring's frames start their payload with the engine's time (the egress)
     uint64_t    missed = 0;
     ClockworkDrainState drain{};
 };
@@ -1274,6 +1279,7 @@ bool tapBind(TapImpl* t, ClientImpl* c, uint32_t ring) {
         t->buffer    = c->base + c->L.out_ring_offset;
         t->size      = c->L.out_ring_size;
         t->head      = &c->control()->out_head;
+        t->timed     = true;
     } else {
         return false;
     }
@@ -1348,10 +1354,16 @@ uint32_t clockwork_client_tap_poll(ClockworkClientTap* handle,
     clockwork_drain_ring(
         t->buffer, t->size, t->head, &cursor, t->drain, dm, max,
         [&](uint32_t token, const uint8_t* payload, uint32_t len, uint32_t seq) {
-            out[n].bytes    = payload;
-            out[n].length   = len;
+            // The egress's frames carry the engine's time before the OSC, as a poll finds it. The ingress's carry
+            // none: a message is sent before the engine has a time for it.
+            const uint32_t time = t->timed ? REPLY_TIME_BYTES : 0u;
+            if (len < time) return ClockworkDrainVerdict::Consume;
+            out[n].bytes    = payload + time;
+            out[n].length   = len - time;
             out[n].token   = token;
             out[n].sequence = seq;
+            out[n].ntp      = 0;
+            if (time) std::memcpy(&out[n].ntp, payload, REPLY_TIME_BYTES);
             ++n;
             return ClockworkDrainVerdict::Consume;
         });

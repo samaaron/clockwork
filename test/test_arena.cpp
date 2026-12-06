@@ -208,6 +208,12 @@ TEST_CASE("arena: the geometry a reader walks by is in the table", "[arena]") {
     CHECK(in->geom[CLOCKWORK_GEOM_RING_PADDING_MAGIC]  == PADDING_MAGIC);
     CHECK(in->geom[CLOCKWORK_GEOM_RING_PADDING_MARKER] == RING_PADDING_MARKER);
     CHECK(in->geom[CLOCKWORK_GEOM_RING_HEADER_BYTES]   == sizeof(Message));
+    // A frame in either out ring starts its payload with the engine's time (ring.h, REPLY_TIME_BYTES). A frame in a
+    // ring that carries messages to the engine has none. A reader checks the count before it reads a reply.
+    CHECK(in->geom[CLOCKWORK_GEOM_RING_TIME_BYTES] == 0u);
+    CHECK(entry(a, CLOCKWORK_ARENA_CLOCKWORK_CONTROL_RING)->geom[CLOCKWORK_GEOM_RING_TIME_BYTES] == 0u);
+    CHECK(entry(a, CLOCKWORK_ARENA_CLOCKWORK_RT_OUT_RING)->geom[CLOCKWORK_GEOM_RING_TIME_BYTES] == REPLY_TIME_BYTES);
+    CHECK(entry(a, CLOCKWORK_ARENA_CLOCKWORK_NRT_OUT_RING)->geom[CLOCKWORK_GEOM_RING_TIME_BYTES] == REPLY_TIME_BYTES);
     const auto* scope = entry(a, CLOCKWORK_ARENA_CLOCKWORK_SCOPE);
     CHECK(scope->geom[CLOCKWORK_GEOM_SCOPE_SLOTS]      == SCOPE_SLOTS);
     CHECK(scope->geom[CLOCKWORK_GEOM_SCOPE_SLOTS]      > CLOCKWORK_TAP_IN);

@@ -9,6 +9,7 @@
 // in the module. Results are numbers, or offsets that at() range-checks
 // before anything is read.
 #include "sandbox_core.h"
+#include "clock/timetag.h"
 
 #include "clockwork_module.h"
 #include "clockwork_module_layout.h"
@@ -49,7 +50,7 @@ void line(void* ctx, int, const char* text, size_t len) {
     if (!c || !len) return;
     char pkt[1024] = {};
     const uint32_t bytes = clockwork::buildDebugOsc(pkt, text, static_cast<uint32_t>(std::min<size_t>(len, 960)));
-    if (c->out.put(reinterpret_cast<const uint8_t*>(pkt), bytes, 0)) clockwork::bump(c->said);
+    if (c->out.put(reinterpret_cast<const uint8_t*>(pkt), bytes, 0, c->blockNtp.load(std::memory_order_relaxed))) clockwork::bump(c->said);
 }
 
 // Copies `n` bytes to `offset` in module memory. Returns false if the range is outside the memory.
@@ -69,7 +70,7 @@ bool out_of(ClockworkCore* c, uint32_t offset, T& value) {
 }
 
 // ClockworkClientMessage as the module lays it out: its pointers are 32-bit offsets.
-struct ModuleMessage { uint32_t bytes, length, token, sequence; };
+struct ModuleMessage { uint32_t bytes, length, token, sequence; uint64_t ntp; };
 
 // Copies the module's client clock into c->clockWords (sandbox_core.h).
 void copy_clock(ClockworkCore* c) {
@@ -165,11 +166,13 @@ void take_in(ClockworkCore* c) {
     }
 }
 
-// Moves the module's replies to c->out while c->out has room for a message of the maximum size.
+// Moves the module's replies to c->out while c->out has room for the longest message it takes. That is longer
+// than any reply: a reply is at most half of the module's out ring, which is smaller than c->out. (The engine's
+// max_message_bytes is the bound for messages sent to it, not for its replies.)
 // Returns true if it moved any.
 bool give_out(ClockworkCore* c) {
     bool any = false;
-    for (uint32_t n = 0; n < 256 && c->out.fits(c->info.max_message_bytes); n++) {
+    for (uint32_t n = 0; n < 256 && c->out.fits(c->out.max()); n++) {
         if (w2c_clockwork_clockwork_client_poll(c->inside, c->client, c->pollAt, 1) != 1) break;
         ModuleMessage m;
         if (!out_of(c, c->pollAt, m)) break;
@@ -189,17 +192,17 @@ bool give_out(ClockworkCore* c) {
                 if (!side->offer(side->ctx, &call, verb, n)) {
                     // Queue the rejection on c->out, which only this thread writes. c->outside is shared with host
                     // threads behind a spin lock, and the audio thread must not wait for it.
-                    struct Refusal { ClockworkCore* core; uint32_t token; bool queued; } refusal { c, m.token, false };
+                    struct Refusal { ClockworkCore* core; uint32_t token; uint64_t ntp; bool queued; } refusal { c, m.token, m.ntp, false };
                     clockwork_sys_refuse(verb, n, CLOCKWORK_REFUSED_UNKNOWN, arenaInstanceGeneration(&c->header),
                                          [&refusal](const uint8_t* d, uint32_t len) {
-                                             refusal.queued = refusal.core->out.put(d, len, refusal.token) || refusal.queued;
+                                             refusal.queued = refusal.core->out.put(d, len, refusal.token, refusal.ntp) || refusal.queued;
                                          });
                     any = any || refusal.queued;
                 }
                 continue;
             }
         }
-        c->out.put(bytes, m.length, m.token);
+        c->out.put(bytes, m.length, m.token, m.ntp);
         any = true;
     }
     return any;
@@ -232,7 +235,7 @@ ClockworkCore* core_of(const void* base) {
 }
 
 void queue_outside(ClockworkCore* core, const uint8_t* osc, uint32_t length, uint32_t token) {
-    if (core->outside.put(osc, length, token)) clockwork::bump(core->said);
+    if (core->outside.put(osc, length, token, core->blockNtp.load(std::memory_order_relaxed))) clockwork::bump(core->said);
 }
 
 }  // namespace clockwork::sandbox
@@ -640,6 +643,7 @@ ClockworkTick clockwork_tick(ClockworkCore* c, ClockworkBlockTime* time, uint32_
         tick = w2c_clockwork_clockwork_tick(c->inside, c->core, c->timeAt, out_channels, in_channels);
         out_of(c, c->timeAt, *time);
         time->struct_bytes = sizeof *time;
+        c->blockNtp.store(clockwork::Timetag::fromNtpSeconds(time->block_ntp).ntp(), std::memory_order_relaxed);
         replies = give_out(c);
         copy_clock(c);
         copy_metrics(c);
@@ -661,7 +665,7 @@ ClockworkTick clockwork_tick(ClockworkCore* c, ClockworkBlockTime* time, uint32_
             const int n = std::snprintf(text, sizeof text, "sandbox module trapped: %s", clockwork_sandbox_stopped(c->module));
             const uint32_t len = n < 0 ? 0u : std::min<uint32_t>(static_cast<uint32_t>(n), sizeof text - 1);
             const uint32_t bytes = clockwork::buildDebugOsc(pkt, text, len);
-            if (c->out.put(reinterpret_cast<const uint8_t*>(pkt), bytes, 0)) clockwork::bump(c->said);
+            if (c->out.put(reinterpret_cast<const uint8_t*>(pkt), bytes, 0, c->blockNtp.load(std::memory_order_relaxed))) clockwork::bump(c->said);
         }
         return CLOCKWORK_TICK_NONE;
     }

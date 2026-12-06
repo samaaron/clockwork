@@ -238,6 +238,9 @@ enum ClockworkArenaGeom {
     CLOCKWORK_GEOM_RING_PADDING_MAGIC  = 2,
     CLOCKWORK_GEOM_RING_PADDING_MARKER = 3,
     CLOCKWORK_GEOM_RING_HEADER_BYTES   = 4,
+    /* word 5 is the control ring's alone: where its ring starts within the region */
+    CLOCKWORK_GEOM_RING_TIME_BYTES     = 6,   /* bytes of the engine's time at the front of each frame's
+                                                 payload: 8 in the two out rings, 0 in the others */
     /* metrics */
     CLOCKWORK_GEOM_METRICS_FIELDS      = 0,
     /* the guest window: what the guest says its window is (DspInfo::window_magic,

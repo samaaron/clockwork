@@ -236,7 +236,7 @@ maybe("in copies mode the messages into and out of the engine are raised as even
   const sent = [], heard = [], heardBytes = [];
   engine.on("out:osc", (e) => sent.push(e));
   engine.on("in", (msg) => heard.push(msg));
-  engine.on("in:osc", (e) => heardBytes.push({ sequence: e.sequence, bytes: [...e.oscData] }));
+  engine.on("in:osc", (e) => heardBytes.push({ sequence: e.sequence, bytes: [...e.oscData], timestamp: e.timestamp }));
   await engine.init();
   // The rings are watched from the second copy that holds the state, and a frame later the client has taken it.
   await eventually(() => requests.filter((a) => a.parts === COPY_PART.STATE).length >= 3, "three copies with the state");
@@ -261,10 +261,14 @@ maybe("in copies mode the messages into and out of the engine are raised as even
   // what came out: every frame on the two egress rings, in each ring's order, byte for byte
   const cameOut = [];
   for (const name of ["egress", "nrtEgress"]) {
-    watching[name].poll(0, (token, offset, length, sequence) => { if (length) cameOut.push({ sequence, bytes: [...inPlace[name].bytes.subarray(offset, offset + length)] }); });
+    watching[name].poll(0, (token, offset, length, sequence, time) => { cameOut.push({ sequence, bytes: [...inPlace[name].bytes.subarray(offset, offset + length)], timestamp: time }); });
   }
   assert.ok(cameOut.length > 0, "the engine answered on an egress ring");
-  assert.deepEqual(heardBytes, cameOut, "the 'in:osc' events are the egress rings' frames");
+  assert.deepEqual(heardBytes, cameOut, "the 'in:osc' events are the egress rings' frames, each with the time its frame carries");
+  // A reply's time is the engine's time when it wrote the reply. The sync is answered by the block that takes it,
+  // so its answer has the time that block took the sync at.
+  const answer = heardBytes.find((m) => new TextDecoder().decode(new Uint8Array(m.bytes)).startsWith("/clockwork/synced"));
+  assert.equal(answer.timestamp, arrivals.timeOf(sent[1].sequence), "the sync's answer was written in the block that took the sync");
   assert.deepEqual(heard.find((m) => m[0] === "/clockwork/synced").slice(1), [42], "and the sync's answer is raised as 'in'");
 
 });

@@ -38,7 +38,7 @@ uint8_t* arenaBase(const engine_test::Engine& e) { return static_cast<uint8_t*>(
 extern bool ring_buffer_write(
     uint8_t* buffer_start, uint32_t buffer_size,
     std::atomic<int32_t>* head, std::atomic<int32_t>* tail, std::atomic<int32_t>* sequence,
-    uint32_t token, const void* data, uint32_t data_size,
+    uint32_t token, uint64_t ntp, const void* data, uint32_t data_size,
     std::atomic<uint32_t>* status_flags, PerformanceMetrics* metrics);
 
 namespace {
@@ -143,7 +143,7 @@ TEST_CASE("client egress: a polled message is the caller's until the next poll, 
     const auto fill = [&](const std::vector<uint8_t>& payload) {
         return ring_buffer_write(arenaBase(e) + clockwork::kDefaultLayout.rt_out_ring_start, clockwork::kDefaultLayout.profile.rt_out_ring_bytes,
                                  &ctl->out_head, &ctl->out_tail, &ctl->out_sequence,
-                                 7, payload.data(), static_cast<uint32_t>(payload.size()),
+                                 7, 0, payload.data(), static_cast<uint32_t>(payload.size()),
                                  nullptr, nullptr);
     };
     const std::vector<uint8_t> coarse(200, 0xEE);

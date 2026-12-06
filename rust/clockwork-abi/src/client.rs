@@ -82,6 +82,9 @@ pub struct ClockworkClientMessage {
     /// The token the request it answers carried; 0 for one nobody asked for.
     pub token: u32,
     pub sequence: u32,
+    /// The engine's time when it wrote the message (NTP 32.32), which it puts
+    /// in the message's frame.
+    pub ntp: u64,
 }
 
 /// `ClockworkRegionId`. A newtype, as [`ClockworkStatus`] is.

@@ -242,7 +242,7 @@ TEST_CASE("client tap: the ingress ring can be watched but not drained",
     REQUIRE(n >= 1);
     CHECK(std::string(reinterpret_cast<const char*>(msgs[0].bytes)) == "/dummy/ping");
     CHECK(msgs[0].token == 0xABCD);          // who sent it, as the ring records
-    CHECK(msgs[0].length == ping.size());     // ingress frames carry no route word
+    CHECK(msgs[0].length == ping.size());     // an ingress frame is the OSC alone: it carries no time
 
     // Watching took nothing: the engine still receives it and answers.
     osc_test::ParsedReply r;

@@ -61,7 +61,7 @@ export const REGION = Object.freeze({
 
 // Geometry word indices, per region (ClockworkArenaGeom).
 export const GEOM = Object.freeze({
-  RING_MAX_MESSAGE: 0, RING_MESSAGE_MAGIC: 1, RING_PADDING_MAGIC: 2, RING_PADDING_MARKER: 3, RING_HEADER_BYTES: 4,
+  RING_MAX_MESSAGE: 0, RING_MESSAGE_MAGIC: 1, RING_PADDING_MAGIC: 2, RING_PADDING_MARKER: 3, RING_HEADER_BYTES: 4, RING_TIME_BYTES: 6,
   METRICS_FIELDS: 0,
   ANCHOR_GLOBAL: 0,
   SCOPE_SLOTS: 0, SCOPE_SLOT_BYTES: 1, SCOPE_HEADER_BYTES: 2, SCOPE_FRAMES: 3, SCOPE_CHANNELS: 4, SCOPE_SAMPLE_RATE: 5,
@@ -266,6 +266,8 @@ function constantsFrom(region, h) {
     PADDING_MAGIC: inRing.geom[GEOM.RING_PADDING_MAGIC],
     RING_PADDING_MARKER: inRing.geom[GEOM.RING_PADDING_MARKER],
     MESSAGE_HEADER_SIZE: inRing.geom[GEOM.RING_HEADER_BYTES],
+    // The bytes of the engine's time at the front of each frame's payload in the two out rings (ring.js).
+    REPLY_TIME_BYTES: outRing.geom[GEOM.RING_TIME_BYTES], NRT_REPLY_TIME_BYTES: nrt.geom[GEOM.RING_TIME_BYTES],
 
     RING_CURSORS_START: cursors.offset, RING_CURSORS_SIZE: cursors.bytes,
     METRICS_START: metrics.offset, METRICS_SIZE: metrics.geom[GEOM.METRICS_FIELDS] * 4,

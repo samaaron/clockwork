@@ -41,7 +41,7 @@
 #include "ring/ring.h"
 
 // One piece of a frame's payload, for a writer that lays a frame down from
-// pieces it holds apart (a route word, a wrapper, a message) rather than
+// pieces it holds apart (the engine's time, a wrapper, a message) rather than
 // gathering them into a buffer first.
 struct RingPart {
     const void* data;

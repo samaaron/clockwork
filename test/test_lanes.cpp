@@ -48,6 +48,7 @@ extern bool ring_buffer_write(
     std::atomic<int32_t>* tail,
     std::atomic<int32_t>* sequence,
     uint32_t token,
+    uint64_t ntp,
     const void* data,
     uint32_t data_size,
     std::atomic<uint32_t>* status_flags,
@@ -106,14 +107,15 @@ void capture(void* ctx, uint32_t token,
 }
 
 // RT egress is written inside clockwork_tick; this puts one frame on the
-// OUT ring directly, as the audio thread would. "/test/filler"
+// OUT ring directly, as the audio thread would: the engine's time (ring.h,
+// REPLY_TIME_BYTES; zero here), then the OSC. "/test/filler"
 // is an arbitrary address that no handler owns — it exists only to prove the
 // lane carries bytes.
 constexpr char kFiller[] = "/test/filler";
 bool writeRtFrame(uint32_t token) {
     std::atomic<int32_t> lock{0};
-    uint8_t framed[sizeof(kFiller)];
-    std::memcpy(framed, kFiller, sizeof(kFiller));
+    uint8_t framed[REPLY_TIME_BYTES + sizeof(kFiller)] = {};
+    std::memcpy(framed + REPLY_TIME_BYTES, kFiller, sizeof(kFiller));
     uint8_t* const base = clockwork::laid_out_base(lanes_test::core());
     RingCursors* const cursors = clockwork::cursors_in(base, clockwork::layout_of(lanes_test::core()));
     return RingBufferWriter::write(
@@ -296,10 +298,11 @@ TEST_CASE("OUT writer (ring_buffer_write) follows the unified convention: exact 
     std::atomic<uint32_t> flags{0};
 
     const uint8_t midi[3] = {0x90, 60, 100};  // not a 4-byte multiple
+    const uint64_t time = 0x1122334455667788ull;   // the engine's time, which the frame carries before the payload
     REQUIRE(ring_buffer_write(buf.data(), 128, &head, &tail, &seq,
-                              5, midi, sizeof(midi), &flags, nullptr));
-    // Frame: 16 header + 3 payload = 19 exact, 20-byte footprint.
-    REQUIRE(head.load() == 20);
+                              5, time, midi, sizeof(midi), &flags, nullptr));
+    // Frame: 16 header + 8 time + 3 payload = 27 exact, 28-byte footprint.
+    REQUIRE(head.load() == 28);
 
     ClockworkDrainState st;
     uint32_t gotSrc = 0;
@@ -311,8 +314,12 @@ TEST_CASE("OUT writer (ring_buffer_write) follows the unified convention: exact 
             return ClockworkDrainVerdict::Consume;
         }) == 1);
     REQUIRE(gotSrc == 5);
-    REQUIRE(gotPayload == std::vector<uint8_t>(midi, midi + sizeof(midi)));  // exact, no pad
-    REQUIRE(tail.load() == 20);  // aligned advance matches the writer
+    // The walker gives the frame's whole payload: the time, then the bytes, exact, with no pad.
+    std::vector<uint8_t> written(REPLY_TIME_BYTES);
+    std::memcpy(written.data(), &time, REPLY_TIME_BYTES);
+    written.insert(written.end(), midi, midi + sizeof(midi));
+    REQUIRE(gotPayload == written);
+    REQUIRE(tail.load() == 28);  // aligned advance matches the writer
 }
 
 TEST_CASE("walker: frame crossing the ring boundary is corruption, not an OOB read", "[lanes][walker]") {
@@ -782,7 +789,7 @@ TEST_CASE("lanes ABI: a frame either egress ring refuses, for want of room or fo
     std::atomic<uint32_t> status{0};
     while (ring_buffer_write(arena.base + clockwork::kDefaultLayout.rt_out_ring_start, clockwork::kDefaultLayout.profile.rt_out_ring_bytes,
                              &arena.cursors->out_head, &arena.cursors->out_tail, &arena.cursors->out_sequence,
-                             1, payload, sizeof(payload), &status, arena.metrics)) {}
+                             1, 0, payload, sizeof(payload), &status, arena.metrics)) {}
     CHECK(arena.metrics->egress_frames_refused.load() == 5u);
     CHECK((status.load() & STATUS_BUFFER_FULL) != 0u);
 

@@ -56,7 +56,7 @@ metric inBufferUsedBytes 0
 metric outBufferUsedBytes 0
 metric nrtOutBufferUsedBytes 0
 metric inBufferPeakBytes 32
-metric outBufferPeakBytes 240
+metric outBufferPeakBytes 256
 metric nrtOutBufferPeakBytes 0
 metric engineSchedulerMaxLateMs 0
 metric engineSchedulerLastLateMs 0

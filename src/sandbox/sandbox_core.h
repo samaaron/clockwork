@@ -90,6 +90,10 @@ struct ClockworkCore {
     clockwork::sandbox::Queue in      { 1u << 21 };   // client -> module
     clockwork::sandbox::Queue out     { 1u << 20 };   // module -> client; only clockwork_tick() writes it
     clockwork::sandbox::Queue outside { 1u << 18 };   // host threads -> client
+    // The time of the latest block the module rendered (NTP 32.32), which clockwork_tick() stores. A message the
+    // host queues itself carries it (ClockworkClientMessage::ntp), as a reply from the module carries the time the
+    // module wrote it with.
+    std::atomic<uint64_t> blockNtp { 0 };
     std::atomic<uint32_t> dropped { 0 };              // messages the module rejected with a status other than E_FULL
 
     // State that clients wait on and read

@@ -22,7 +22,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { ringAt, ringWrite, ringDrain, RingTap, EgressReader } from "../js/lib/ring.js";
+import { ringAt, ringWrite, ringDrain, RingTap, EgressReader, REPLY_TIME_BYTES } from "../js/lib/ring.js";
 import * as M from "../js/lib/metrics_offsets.js";
 import { bootEngine, haveWasm, testIf } from "./engine_boot.mjs";
 
@@ -30,7 +30,7 @@ const maybe = testIf(haveWasm, "dist/wasm/clockwork.wasm");
 
 const SEED = 0xC10C;
 const REGION_INGRESS = 7;     // ClockworkRegionId
-const MESSAGE_BYTES = 16;     // ClockworkClientMessage: bytes, length, token, sequence
+const MESSAGE_BYTES = 24;   // sizeof(ClockworkClientMessage) in the wasm: four u32, then ntp, a u64
 
 // mulberry32: small, and the same sequence on every machine.
 function random(seed) {
@@ -59,7 +59,7 @@ function copyOf(ring) {
     head: 0, tail: 1, sequence: 2,
     lock: ring.lock === undefined ? undefined : 3,
     read: ring.read === undefined ? undefined : 4,
-  });
+  }, ring.timeBytes);
   copy.bytes.set(ring.bytes);
   words[0] = Atomics.load(ring.words, ring.head);
   words[1] = Atomics.load(ring.words, ring.tail);
@@ -79,6 +79,8 @@ function messagesAt(memory, at, count) {
       token: view.getUint32(p + 8, true),
       sequence: view.getUint32(p + 12, true),
       bytes: new Uint8Array(memory.buffer, ptr, length).slice(),
+      // ntp: the engine's time when it wrote the message, here in seconds
+      time: view.getUint32(p + 20, true) + view.getUint32(p + 16, true) / 4294967296,
     });
   }
   return out;
@@ -181,8 +183,8 @@ maybe("JavaScript writes both egress rings, and EgressReader reads them as clock
 
   for (let op = 0; op < 6000; op++) {
     if (rand() < 0.8) {
-      // A frame is the OSC, on either ring. One in twenty carries
-      // nothing at all, which both readers consume without delivering.
+      // A frame is the engine's time and then the OSC, on either ring. One in
+      // twenty carries no OSC, which both readers consume without delivering.
       const which = rand() < 0.5 ? "egress" : "nrtEgress";
       const ring = rings[which];
       const size = ring.bytes.length;
@@ -190,15 +192,21 @@ maybe("JavaScript writes both egress rings, and EgressReader reads them as clock
       const oscBytes = rand() < 0.9 ? below(rand, 2048) : below(rand, Math.floor(size / 3));
       const payload = none ? new Uint8Array(0) : bytesOf(rand, 1 + oscBytes);
       const token = below(rand, 2 ** 32);
+      // The time, as the engine writes it: NTP 32.32, the fraction in the low word.
+      const seconds = below(rand, 2 ** 32), fraction = below(rand, 2 ** 32);
+      const framed = new Uint8Array(REPLY_TIME_BYTES + payload.length);
+      new DataView(framed.buffer).setUint32(0, fraction, true);
+      new DataView(framed.buffer).setUint32(4, seconds, true);
+      framed.set(payload, REPLY_TIME_BYTES);
       const headBefore = Atomics.load(ring.words, ring.head);
 
-      const onEngine = ringWrite(ring, payload, token);
-      const onCopy = ringWrite(copies[which], payload, token);
+      const onEngine = ringWrite(ring, framed, token);
+      const onCopy = ringWrite(copies[which], framed, token);
       assert.equal(onCopy, onEngine, `op ${op}: both ${which} rings take or refuse the frame alike`);
       if (onEngine) {
         accepted++;
         if (none) empty++;
-        else expected[which].push({ token, bytes: payload });
+        else expected[which].push({ token, bytes: payload, time: seconds + fraction / 4294967296 });
         if (Atomics.load(ring.words, ring.head) < headBefore) wraps++;
       } else {
         refused++;
@@ -207,8 +215,8 @@ maybe("JavaScript writes both egress rings, and EgressReader reads them as clock
       const want = 1 + below(rand, rand() < 0.05 ? max : 3);
       const byC = messagesAt(memory, messages, x.clockwork_client_poll(handle, messages, want));
       const byJs = [];
-      reader.poll(want, (bytes, token, sequence) =>
-        byJs.push({ token, sequence, bytes: bytes.slice() }));
+      reader.poll(want, (bytes, token, sequence, time) =>
+        byJs.push({ token, sequence, bytes: bytes.slice(), time }));
 
       assert.deepEqual(byJs, byC, `op ${op}: C and JavaScript read the same frames`);
       for (const which of ["egress", "nrtEgress"])
@@ -223,6 +231,7 @@ maybe("JavaScript writes both egress rings, and EgressReader reads them as clock
         const sent = expected[which].shift();
         assert.equal(m.token, sent.token >>> 0, `op ${op}: token`);
         assert.deepEqual(m.bytes, sent.bytes, `op ${op}: the bytes written are the bytes read`);
+        assert.equal(m.time, sent.time, `op ${op}: and the time written is the time read`);
         if (which === "nrtEgress") fromNrt++;
         read++;
       }

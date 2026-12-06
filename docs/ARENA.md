@@ -119,8 +119,8 @@ The regions:
 | `clockwork-ring-cursors` | transport | clockwork | transport | block | fast | each ring's head, tail, read cursor and sequence; the ingress lock; the status flags |
 | `clockwork-node-id-counter` | transport | client | transport | change | fast | one atomic the clients share |
 | `clockwork-in-ring` | transport | client | transport | block | fast | OSC into the engine |
-| `clockwork-rt-out-ring` | transport | clockwork | transport | block | fast | replies written inside the tick |
-| `clockwork-nrt-out-ring` | transport | clockwork | transport | change | fast | replies from the control thread |
+| `clockwork-rt-out-ring` | transport | clockwork | transport | block | fast | replies the audio thread writes, most of them inside the tick. Each frame's payload starts with the engine's time when it wrote the frame (8 bytes, NTP 32.32, the start of the block being rendered), then the OSC |
+| `clockwork-nrt-out-ring` | transport | clockwork | transport | change | fast | replies from the control thread, framed the same way: the time is the start of the latest block |
 | `clockwork-in-arrivals` | transport | clockwork | transport | block | fast | when the engine took the in ring's messages: one record for each block that took any, holding the sequence number of the last message it took and the block's time; the newest 1024 are kept (`shared_memory.h`, `InArrival`). A reader with a message's sequence number finds the block that took it, and so how far ahead of its time tag a bundle arrived |
 | `guest-window` | guest-public | guest | public | change | bulk | whatever the guest publishes (SuperSonic: its node tree); its identity is in the entry's geometry |
 | `guest-config` | guest-private | host | guest + host | boot | bulk | the host's settings for the guest, copied at boot |
@@ -172,8 +172,10 @@ its own cursor and catches up losslessly; the ring holds a second.
 
 Regions and areas are looked up **by id**, never by position. The
 geometry words carry what a reader needs to walk a region without the
-engine's constants: a ring's frame magic and header size, a slot array's
-count and stride, the tap ring's frames per slot. `ClockworkArenaGeom`
+engine's constants: a ring's frame magic and header size, and how many
+bytes of the engine's time each frame carries before its payload (8 in the
+two out rings, 0 in the others), a slot array's count and stride, the tap
+ring's frames per slot. `ClockworkArenaGeom`
 names each word per region.
 
 ## Who writes it, and when

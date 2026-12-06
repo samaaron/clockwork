@@ -194,6 +194,9 @@ pub mod geom {
     pub const RING_PADDING_MAGIC: usize = 2;
     pub const RING_PADDING_MARKER: usize = 3;
     pub const RING_HEADER_BYTES: usize = 4;
+    /// Bytes of the engine's time at the front of each frame's payload: 8 in the
+    /// two out rings, 0 in the others. (Word 5 is the control ring's alone.)
+    pub const RING_TIME_BYTES: usize = 6;
     pub const METRICS_FIELDS: usize = 0;
     pub const ANCHOR_GLOBAL: usize = 0;
     pub const SCOPE_SLOTS: usize = 0;

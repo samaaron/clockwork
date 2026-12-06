@@ -21,7 +21,8 @@ test("a message's time, going to the engine or coming from it, is on the engine'
     for (let i = 0; i < 100 && cw.clock.now() - cw.clock.wallNow() < 5; i++) await sleep(20);
     const seen = { out: [], in: [], html: [] };
     cw.on("out:osc", (d) => seen.out.push({ seen: d.timestamp, now: cw.clock.now(), scheduled: d.scheduledTime }));
-    cw.on("in:osc", (d) => seen.in.push({ seen: d.timestamp, now: cw.clock.now() }));
+    const addressOf = (osc) => new TextDecoder().decode(osc.slice(0, osc.indexOf(0)));
+    cw.on("in:osc", (d) => seen.in.push({ seen: d.timestamp, now: cw.clock.now(), address: addressOf(d.oscData) }));
     cw.on("in:html", (d) => seen.html.push(d.html));
     cw.on("out:html", (d) => seen.html.push(d.html));
     cw.sendOSC(window.Clockwork.osc.encodeBundle(cw.clock.now() + 0.3, [["/dummy/ping"]]));
@@ -33,8 +34,18 @@ test("a message's time, going to the engine or coming from it, is on the engine'
   expect(r.apart).toBeGreaterThan(9);
   expect(r.seen.out.length).toBeGreaterThan(0);
   expect(r.seen.in.length).toBeGreaterThan(0);
-  // seen at the engine's now as the event arrived, give or take its delivery: not ten seconds behind it
-  for (const m of [...r.seen.out, ...r.seen.in]) expect(Math.abs(m.now - m.seen)).toBeLessThan(1);
+  // a message going in is seen at the engine's now as the event arrived, give or take its delivery: not ten
+  // seconds behind it
+  for (const m of r.seen.out) expect(Math.abs(m.now - m.seen)).toBeLessThan(1);
+  // A reply's time is the engine's time when it wrote the reply, which the reply's frame carries: on the
+  // engine's clock with the offset in it, and not after the moment the page read it. The two replies here answer
+  // messages sent after the offset was in the clock. (A reply written before that carries the clock as it was.)
+  const answers = r.seen.in.filter((m) => m.address === "/dummy/pong" || m.address === "/clockwork/synced");
+  expect(answers.map((m) => m.address).sort()).toEqual(["/clockwork/synced", "/dummy/pong"]);
+  for (const m of answers) {
+    expect(m.now - m.seen).toBeLessThan(1);
+    expect(m.now - m.seen).toBeGreaterThan(-0.001);
+  }
   // the bundle sent 300 ms ahead was seen going in ahead of its time, as it was
   const timed = r.seen.out.find((m) => m.scheduled);
   expect(timed).toBeTruthy();

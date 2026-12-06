@@ -328,7 +328,8 @@ static bool clockCoreRoute(void* routeCtx, const void* callCtx,
 namespace { void channel_map_set_device(clockwork::CoreState& st, uint32_t in_width, uint32_t out_width); }
 
 // The RT-out ring's writer (defined after the namespace), for a payload in
-// parts and in one piece. Dependencies (sequence counter, status-flags word,
+// parts and in one piece. `ntp` is the engine's time, which the frame carries
+// before the payload (ring.h, REPLY_TIME_BYTES). Dependencies (sequence counter, status-flags word,
 // metrics) are passed in rather than read from engine globals; default-null
 // args here keep callers terse and let the function be unit-tested
 // directly. Defaults live on these declarations only — never repeated on
@@ -340,6 +341,7 @@ bool ring_buffer_write(
     std::atomic<int32_t>* tail,
     std::atomic<int32_t>* sequence,
     uint32_t token,
+    uint64_t ntp,
     const RingPart* parts,
     uint32_t n_parts,
     std::atomic<uint32_t>* status_flags = nullptr,
@@ -352,6 +354,7 @@ bool ring_buffer_write(
     std::atomic<int32_t>* tail,
     std::atomic<int32_t>* sequence,
     uint32_t token,
+    uint64_t ntp,
     const void* data,
     uint32_t data_size,
     std::atomic<uint32_t>* status_flags = nullptr,
@@ -780,7 +783,8 @@ extern "C" {
             return ::ring_buffer_write(
                 base + L.rt_out_ring_start, L.profile.rt_out_ring_bytes,
                 &cursors->out_head, &cursors->out_tail, &cursors->out_sequence,
-                token, parts, n_parts, &cursors->status_flags, clockwork::metrics_in(base));
+                token, st.clock.block_ntp.load(std::memory_order_relaxed),
+                parts, n_parts, &cursors->status_flags, clockwork::metrics_in(base));
         }
         return clockwork_egress_nrt_write_parts(st.core, token, parts, n_parts);
     }
@@ -3455,6 +3459,9 @@ extern "C" {
 #endif
         }
         time.block_ntp = current_ntp;
+        // The block's time, for clockwork_block_time and for the time every reply written from here carries
+        // (ring.h, REPLY_TIME_BYTES). Stored as soon as it is known: what this block writes below is this block's.
+        st.clock.block_ntp.store(clockwork::Timetag::fromNtpSeconds(current_ntp).ntp(), std::memory_order_relaxed);
         time.block_host_micros = time.link_host_micros ? time.link_host_micros : host_micros;
         // A host with a transport of its own: what it has said for a frame of this block, or one before it,
         // is taken now, each at its frame's own time; what it has said for a later frame waits.
@@ -3593,7 +3600,6 @@ extern "C" {
             // clockwork's.
             const auto currentOscTime = clockwork::Timetag::fromNtpSeconds(current_ntp);
             const auto nextOscTime    = currentOscTime + build.block_step;
-            cc.block_ntp.store(currentOscTime.ntp(), std::memory_order_relaxed);
 
             // A host with MIDI ports of its own (lanes.h): what the last
             // block sent to its port has been read, and what it has handed
@@ -3835,7 +3841,7 @@ extern "C" {
             return ::ring_buffer_write(
                 base + L.rt_out_ring_start, L.profile.rt_out_ring_bytes,
                 &cursors->out_head, &cursors->out_tail, &cursors->out_sequence,
-                0,
+                0, cc.block_ntp.load(std::memory_order_relaxed),
                 s.Data(), static_cast<uint32_t>(s.Size()), &cursors->status_flags, metrics);
         };
         std::array<char, 96> buf{};
@@ -3882,6 +3888,7 @@ extern "C" {
                 base + L.rt_out_ring_start, L.profile.rt_out_ring_bytes,
                 &cursors->out_head, &cursors->out_tail, &cursors->out_sequence,
                 0,   // no token: a log line answers nobody
+                st.clock.block_ntp.load(std::memory_order_relaxed),
                 pkt.data(), p, &cursors->status_flags, metrics);   // a refused log line is counted too
         } else {
             clockwork_egress_nrt_write(st.core, 0,
@@ -4125,6 +4132,7 @@ bool ring_buffer_write(
     std::atomic<int32_t>* tail,
     std::atomic<int32_t>* sequence,
     uint32_t token,
+    uint64_t ntp,
     const RingPart* parts,
     uint32_t n_parts,
     std::atomic<uint32_t>* status_flags,
@@ -4142,10 +4150,10 @@ bool ring_buffer_write(
         data_size += parts[i].size;
     }
 
-    // Egress frame: Message{token} + [osc].
+    // Egress frame: Message{token} + [the engine's time] + [osc].
     Message header{};
     header.magic = MESSAGE_MAGIC;
-    header.length = sizeof(Message) + data_size;
+    header.length = sizeof(Message) + REPLY_TIME_BYTES + data_size;
     header.sequence = static_cast<uint32_t>(sequence->fetch_add(1, std::memory_order_relaxed));
     header.token = token;
 
@@ -4182,8 +4190,9 @@ bool ring_buffer_write(
     }
 
     std::memcpy(buffer_start + current_head, &header, sizeof(Message));
+    std::memcpy(buffer_start + current_head + sizeof(Message), &ntp, REPLY_TIME_BYTES);
 
-    uint8_t* at = buffer_start + current_head + sizeof(Message);
+    uint8_t* at = buffer_start + current_head + sizeof(Message) + REPLY_TIME_BYTES;
     for (uint32_t i = 0; i < n_parts; ++i) {
         if (parts[i].size == 0) continue;
         std::memcpy(at, parts[i].data, parts[i].size);
@@ -4222,13 +4231,14 @@ bool ring_buffer_write(
     std::atomic<int32_t>* tail,
     std::atomic<int32_t>* sequence,
     uint32_t token,
+    uint64_t ntp,
     const void* data,
     uint32_t data_size,
     std::atomic<uint32_t>* status_flags,
     PerformanceMetrics* pm
 ) {
     const RingPart part{ data, data_size };
-    return ring_buffer_write(buffer_start, buffer_size, head, tail, sequence, token,
+    return ring_buffer_write(buffer_start, buffer_size, head, tail, sequence, token, ntp,
                              &part, 1, status_flags, pm);
 }
 

@@ -56,16 +56,20 @@ import {
 export const MESSAGE_MAGIC = 0xDEADBEEF;
 export const PADDING_MAGIC = 0xBADDCAFE;   // end-of-ring marker; the next frame is at 0
 export const HEADER_BYTES = 16;            // magic, length, sequence, source id
+// In the two out rings a frame's payload starts with the engine's time when it wrote the frame: NTP 32.32,
+// little-endian. The OSC follows. The rings that carry messages to the engine have none.
+export const REPLY_TIME_BYTES = 8;
 
 /**
  * A ring over `size` bytes of `buffer` at `offset`, with its cursors at the
  * given indices of `words`.
  */
-export function ringAt(buffer, offset, size, words, { head, tail, read, sequence, lock }) {
+export function ringAt(buffer, offset, size, words, { head, tail, read, sequence, lock }, timeBytes = 0) {
     return {
         bytes: new Uint8Array(buffer, offset, size),
         view: new DataView(buffer, offset, size),
         words, head, tail, read, sequence, lock,
+        timeBytes,   // REPLY_TIME_BYTES for an out ring, whose frames carry the engine's time; 0 for the others
     };
 }
 
@@ -81,20 +85,23 @@ export function engineRings(buffer, arenaBase, constants) {
         || constants.MESSAGE_HEADER_SIZE !== HEADER_BYTES) {
         throw new Error('the engine\'s ring format is not the one js/lib/ring.js reads and writes');
     }
+    if (constants.REPLY_TIME_BYTES !== REPLY_TIME_BYTES || constants.NRT_REPLY_TIME_BYTES !== REPLY_TIME_BYTES) {
+        throw new Error('the engine\'s replies are not framed as js/lib/ring.js reads them: each is to start with its time');
+    }
     const words = new Int32Array(buffer);
     const control = arenaBase + constants.RING_CURSORS_START;
     const at = (byteOffset) => (control + byteOffset) / 4;
-    const ring = (start, size, cursors) => ringAt(buffer, arenaBase + start, size, words, cursors);
+    const ring = (start, size, cursors, timeBytes = 0) => ringAt(buffer, arenaBase + start, size, words, cursors, timeBytes);
     return {
         ingress: ring(constants.IN_RING_START, constants.IN_RING_SIZE, {
             head: at(IN_HEAD), tail: at(IN_TAIL), sequence: at(IN_SEQUENCE), lock: at(IN_WRITE_LOCK),
         }),
         egress: ring(constants.RT_OUT_RING_START, constants.RT_OUT_RING_SIZE, {
             head: at(OUT_HEAD), tail: at(OUT_TAIL), read: at(OUT_READ), sequence: at(OUT_SEQUENCE),
-        }),
+        }, REPLY_TIME_BYTES),
         nrtEgress: ring(constants.NRT_OUT_RING_START, constants.NRT_OUT_RING_SIZE, {
             head: at(NRT_OUT_HEAD), tail: at(NRT_OUT_TAIL), read: at(NRT_OUT_READ), sequence: at(NRT_OUT_SEQUENCE),
-        }),
+        }, REPLY_TIME_BYTES),
     };
 }
 
@@ -199,8 +206,9 @@ export function ringWrite(ring, payload, sourceId = 0) {
  *   says why the walk ended: 'empty', 'max', 'bad-cursor', 'bad-magic' or
  *   'bad-length'
  * @param {number}   max      frames to consume at most; 0 for no limit
- * @param {(token: number, offset: number, length: number, sequence: number) => void} onFrame
- *   `offset` is into ring.bytes, valid until the cursor passes it
+ * @param {(token: number, offset: number, length: number, sequence: number, time?: number) => void} onFrame
+ *   `offset` is into ring.bytes, valid until the cursor passes it. On an out ring `offset` and `length` are the
+ *   OSC's, after the engine's time, and `time` is that time in seconds (NTP)
  * @param {object}   [metrics]  { view, received, bytes, corrupted, seqGaps }:
  *   a Uint32Array and the indices in it to count into; any left out is not
  *   counted. Gaps in the sequence are tracked only when seqGaps is given.
@@ -294,11 +302,21 @@ export function ringDrain(ring, from, state, max, onFrame, metrics = null) {
             break;
         }
 
-        const payload = length - HEADER_BYTES;
+        // The frame's OSC: its payload, less the engine's time at its front on an out ring.
+        const time = ring.timeBytes | 0;
+        const payload = Math.max(0, length - HEADER_BYTES - time);
         // Counted before delivery, so whoever is handed the frame sees it counted.
         count(m.received, 1);
         count(m.bytes, payload);
-        if (payload > 0) onFrame(token, ut + HEADER_BYTES, payload, sequence);
+        if (payload > 0) {
+            if (time) {
+                // NTP 32.32: the fraction is the low word, the seconds the high one
+                const at = ut + HEADER_BYTES;
+                onFrame(token, at + time, payload, sequence, view.getUint32(at + 4, true) + view.getUint32(at, true) / 4294967296);
+            } else {
+                onFrame(token, ut + HEADER_BYTES, payload, sequence);
+            }
+        }
 
         Atomics.store(cw, ci, (ut + footprint) % size);
 
@@ -371,10 +389,11 @@ export class EgressReader {
      *
      * `bytes` is a view into the ring: the OSC, everything on the egress
      * being for the one client. It stays the reader's until the next poll, which is when its space goes
-     * back to the writer: a caller keeping it longer copies it.
+     * back to the writer: a caller keeping it longer copies it. `time` is the engine's time when it wrote the
+     * message, in seconds (NTP), as clockwork_client_poll gives it (ClockworkClientMessage::ntp).
      *
      * @param {number} max  frames at most; 0 for no limit
-     * @param {(bytes: Uint8Array, token: number, sequence: number) => void} onMessage
+     * @param {(bytes: Uint8Array, token: number, sequence: number, time: number) => void} onMessage
      * @returns {number} messages delivered
      */
     poll(max, onMessage) {
@@ -387,10 +406,10 @@ export class EgressReader {
             if (ring.bytes.length === 0) continue;
             if (i > 0 && max !== 0 && this.#taken >= max) break;
             const room = max === 0 ? 0 : max - this.#taken;
-            ringDrain(ring, this.#from[i], this.#states[i], room, (token, offset, length, sequence) => {
-                if (length === 0) return;   // an empty frame says nothing: consumed, not delivered
+            // ringDrain consumes a frame with no OSC and does not deliver it.
+            ringDrain(ring, this.#from[i], this.#states[i], room, (token, offset, length, sequence, time) => {
                 this.#taken++;
-                onMessage(ring.bytes.subarray(offset, offset + length), token, sequence);
+                onMessage(ring.bytes.subarray(offset, offset + length), token, sequence, time);
             }, this.#metrics);
         }
         return this.#taken;
@@ -432,9 +451,9 @@ export class RingTap {
     poll(max, onFrame) {
         let delivered = 0;
         this.#gaps[0] = 0;
-        ringDrain(this.#ring, this.#from, this.#state, max, (token, offset, length, sequence) => {
+        ringDrain(this.#ring, this.#from, this.#state, max, (token, offset, length, sequence, time) => {
             delivered++;
-            onFrame(token, offset, length, sequence);
+            onFrame(token, offset, length, sequence, time);
         }, this.#metrics);
         this.#missed += this.#gaps[0];
         return delivered;

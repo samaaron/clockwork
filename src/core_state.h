@@ -118,7 +118,7 @@ struct Egress {
     // with the ring.
     int32_t rt_out_said = 0;
     // NRT-out's producer lock: control threads serialise their
-    // [route][osc] framing through it.
+    // [time][osc] framing through it (ring.h, REPLY_TIME_BYTES).
     std::atomic<int32_t> nrt_write_lock{0};
     // Each lane's consumer state, reset with its ring's sequence.
     ClockworkDrainState rt_drain;

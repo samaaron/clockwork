@@ -318,10 +318,10 @@ TEST_CASE("control ring: a pass with more answers than the egress ring holds los
     CHECK(answered() == sent);
 
     // The case bites only while the answers outgrow the egress ring: each
-    // takes its bytes, the route word and the ring's frame header (ring.h).
+    // takes its bytes, the engine's time before them and the ring's frame header (ring.h).
     size_t answerBytes = 0;
     { std::lock_guard<std::mutex> lock(mu); if (!replies.empty()) answerBytes = replies.front().size(); }
-    const uint64_t footprint = (sizeof(Message) + answerBytes + 3u) & ~uint64_t{3};
+    const uint64_t footprint = (sizeof(Message) + REPLY_TIME_BYTES + answerBytes + 3u) & ~uint64_t{3};
     CHECK(static_cast<uint64_t>(sent) * footprint > clockwork::kDefaultLayout.profile.nrt_out_ring_bytes);
     checkNoEgressLost(engine);   // the pass waited for room: nothing was refused
     engine.shutdown();

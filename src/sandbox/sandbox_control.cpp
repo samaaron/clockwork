@@ -71,7 +71,7 @@ void clockwork_control_count_dropped(ClockworkCore* c, uint32_t n) {
 int clockwork_egress_nrt_room(ClockworkCore* c, uint32_t bytes) { return c && c->outside.fits(bytes) ? 1 : 0; }
 
 bool clockwork_egress_nrt_write(ClockworkCore* c, uint32_t token, const uint8_t* osc, uint32_t len) {
-    if (!c || !osc || len == 0 || !c->outside.put(osc, len, token)) return false;
+    if (!c || !osc || len == 0 || !c->outside.put(osc, len, token, c->blockNtp.load(std::memory_order_relaxed))) return false;
     clockwork::bump(c->said);
     return true;
 }

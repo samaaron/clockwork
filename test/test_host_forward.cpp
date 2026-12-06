@@ -233,6 +233,7 @@ extern bool ring_buffer_write(
     std::atomic<int32_t>* tail,
     std::atomic<int32_t>* sequence,
     uint32_t token,
+    uint64_t ntp,
     const void* data,
     uint32_t data_size,
     std::atomic<uint32_t>* status_flags,
@@ -331,7 +332,7 @@ TEST_CASE("host forward: a send the egress has no room for is counted dropped, n
     const uint8_t filler[8] = { '/', 'x', 0, 0, ',', 0, 0, 0 };
     while (ring_buffer_write(base + clockwork::kDefaultLayout.rt_out_ring_start, clockwork::kDefaultLayout.profile.rt_out_ring_bytes,
                              &cursors->out_head, &cursors->out_tail, &cursors->out_sequence,
-                             1, filler, sizeof filler, nullptr, nullptr)) {}
+                             1, 0, filler, sizeof filler, nullptr, nullptr)) {}
 
     const uint8_t note[3] = { 0x90, 60, 100 };
     clockwork_sink_send(clockwork_core_sinks(lanes_test::core()), sink, note, 3, clockwork_timetag_immediately());

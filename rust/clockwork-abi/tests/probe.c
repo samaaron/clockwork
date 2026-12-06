@@ -66,6 +66,7 @@ int main(void) {
     S(ClockworkClientMessage);
     F(ClockworkClientMessage, bytes); F(ClockworkClientMessage, length);
     F(ClockworkClientMessage, token); F(ClockworkClientMessage, sequence);
+    F(ClockworkClientMessage, ntp);
 
     S(ClockworkRegion);
     F(ClockworkRegion, base); F(ClockworkRegion, bytes); F(ClockworkRegion, writable);
@@ -172,6 +173,7 @@ int main(void) {
     printf("const CLOCKWORK_OWNER_HOST %d\n", (int)CLOCKWORK_OWNER_HOST);
     printf("const CLOCKWORK_ARENA_GUEST_PERSIST %d\n", (int)CLOCKWORK_ARENA_GUEST_PERSIST);
     printf("const CLOCKWORK_ARENA_CLOCKWORK_IN_ARRIVALS %d\n", (int)CLOCKWORK_ARENA_CLOCKWORK_IN_ARRIVALS);
+    printf("const CLOCKWORK_GEOM_RING_TIME_BYTES %d\n", (int)CLOCKWORK_GEOM_RING_TIME_BYTES);
     printf("const CLOCKWORK_GEOM_ARRIVALS_HEADER_BYTES %d\n", (int)CLOCKWORK_GEOM_ARRIVALS_HEADER_BYTES);
     printf("const CLOCKWORK_GUEST_METRICS %d\n", (int)CLOCKWORK_GUEST_METRICS);
     printf("const CLOCKWORK_GEOM_TAP_TRACK_FIRST %d\n", (int)CLOCKWORK_GEOM_TAP_TRACK_FIRST);

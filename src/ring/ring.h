@@ -62,5 +62,12 @@ inline uint32_t ring_max_message(uint32_t size) {
     return size / 2 - static_cast<uint32_t>(sizeof(Message));
 }
 
+// The engine's replies carry the engine's time. In the RT out ring, the NRT out ring and a peer's reply ring, a
+// frame's payload starts with REPLY_TIME_BYTES: the engine's time when it wrote the frame (NTP 32.32, little-endian),
+// and the OSC follows. A reader takes the time off and passes it on with the message (clockwork_client.h,
+// ClockworkClientMessage::ntp). The arena's table gives the number of such bytes in a ring's frames
+// (CLOCKWORK_GEOM_RING_TIME_BYTES): 8 for those rings, 0 for the rings that carry messages to the engine.
+constexpr uint32_t REPLY_TIME_BYTES = 8;
+
 constexpr uint32_t MESSAGE_MAGIC = 0xDEADBEEF;
 constexpr uint32_t PADDING_MAGIC = 0xBADDCAFE;  // end-of-ring pad marker; frame restarts at offset 0

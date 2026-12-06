@@ -43,6 +43,7 @@ const EMPTY_SLOT: ClockworkClientMessage = ClockworkClientMessage {
     length: 0,
     token: 0,
     sequence: 0,
+    ntp: 0,
 };
 
 /// A handle over an engine's memory.
@@ -584,6 +585,9 @@ pub struct Message<'a> {
     pub token: u32,
     /// Monotonic per ring; a gap means the ring lapped.
     pub sequence: u32,
+    /// The engine's time when it wrote the message (NTP 32.32), as the
+    /// engine put it in the message's frame (`ClockworkClientMessage::ntp`).
+    pub ntp: u64,
 }
 
 impl<'a> Message<'a> {
@@ -596,7 +600,7 @@ impl<'a> Message<'a> {
             // cannot happen while 'a lives.
             unsafe { core::slice::from_raw_parts(m.bytes, m.length as usize) }
         };
-        Message { bytes, token: m.token, sequence: m.sequence }
+        Message { bytes, token: m.token, sequence: m.sequence, ntp: m.ntp }
     }
 
     /// The OSC address, for an OSC message: the bytes up to the first NUL.
@@ -898,15 +902,16 @@ mod tests {
     #[test]
     fn a_message_knows_its_address_and_origin() {
         let osc = b"/dummy/pong\0,\0\0\0";
-        let slot = ClockworkClientMessage { bytes: osc.as_ptr(), length: osc.len() as u32, token: 7, sequence: 3 };
+        let slot = ClockworkClientMessage { bytes: osc.as_ptr(), length: osc.len() as u32, token: 7, sequence: 3, ntp: 9 };
         let m = Message::from_slot(&slot);
         assert_eq!(m.address(), "/dummy/pong");
         assert_eq!(m.bytes, osc);
+        assert_eq!(m.ntp, 9);
         assert!(m.is_reply_to(7));
         assert!(!m.is_reply_to(8));
 
         let bundle = b"#bundle\0";
-        let slot = ClockworkClientMessage { bytes: bundle.as_ptr(), length: 8, token: 0, sequence: 4 };
+        let slot = ClockworkClientMessage { bytes: bundle.as_ptr(), length: 8, token: 0, sequence: 4, ntp: 0 };
         let m = Message::from_slot(&slot);
         assert_eq!(m.address(), "");
         assert!(!m.is_reply_to(7));

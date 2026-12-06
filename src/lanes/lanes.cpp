@@ -220,11 +220,22 @@ bool clockwork_egress_nrt_write_parts(ClockworkCore* core, uint32_t token,
         len += parts[i].size;
     }
     if (len == 0) return false;
+    // The frame's payload starts with the engine's time (ring.h, REPLY_TIME_BYTES). This is a control thread, which
+    // writes beside the audio thread's blocks: the time is the start of the latest block.
+    constexpr uint32_t kMostParts = 8;
+    if (n_parts + 1u > kMostParts) {
+        metrics->egress_frames_refused.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    const uint64_t ntp = clockwork_block_time(core).ntp;
+    RingPart framed[kMostParts];
+    framed[0] = RingPart{ &ntp, REPLY_TIME_BYTES };
+    for (uint32_t i = 0; i < n_parts; ++i) framed[i + 1] = parts[i];
     const bool written = RingBufferWriter::write(
         base + L.nrt_out_ring_start, L.profile.nrt_out_ring_bytes,
         &cursors->nrt_out_head, &cursors->nrt_out_tail,
         &cursors->nrt_out_sequence, &e->nrt_write_lock,
-        parts, n_parts, token);
+        framed, n_parts + 1u, token);
     // Refused for want of room: counted, since the line logging it would
     // ride this same full ring (PerformanceMetrics::egress_frames_refused).
     if (!written) metrics->egress_frames_refused.fetch_add(1, std::memory_order_relaxed);
@@ -239,9 +250,10 @@ extern "C" {
 
 // ── Egress ──────────────────────────────────────────────────────────────────
 
-// Both egress rings carry Message frames whose payload is the OSC. The
-// drains walk from the ring's read cursor, as clockwork_client_poll does, and
-// give the space back as soon as the walk ends (clockwork_ring_give_back).
+// Both egress rings carry Message frames whose payload is the engine's time
+// (ring.h, REPLY_TIME_BYTES) and then the OSC, which is what `fn` is given.
+// The drains walk from the ring's read cursor, as clockwork_client_poll does,
+// and give the space back as soon as the walk ends (clockwork_ring_give_back).
 static uint32_t drain_egress_ring(uint8_t* buffer, uint32_t size,
                                   std::atomic<int32_t>* head,
                                   std::atomic<int32_t>* tail,
@@ -251,9 +263,15 @@ static uint32_t drain_egress_ring(uint8_t* buffer, uint32_t size,
                                   ClockworkEgressFn fn, void* ctx,
                                   uint32_t max_frames) {
     clockwork_ring_give_back(tail, read);   // a client's last batch, if it had one
-    const uint32_t delivered = clockwork_drain_ring(buffer, size, head, read, st, m, max_frames,
-        [fn, ctx](uint32_t token, const uint8_t* payload, uint32_t n, uint32_t seq) {
-            if (n != 0) fn(ctx, token, payload, n, seq);   // an empty frame says nothing
+    // The bytes counted are the OSC's, without the time each frame carries before it.
+    ClockworkDrainMetrics walked = m;
+    walked.bytes = nullptr;
+    const uint32_t delivered = clockwork_drain_ring(buffer, size, head, read, st, walked, max_frames,
+        [fn, ctx, bytes = m.bytes](uint32_t token, const uint8_t* payload, uint32_t n, uint32_t seq) {
+            if (n > REPLY_TIME_BYTES) {   // a frame with no OSC after its time is not delivered
+                if (bytes) bytes->fetch_add(n - REPLY_TIME_BYTES, std::memory_order_relaxed);
+                fn(ctx, token, payload + REPLY_TIME_BYTES, n - REPLY_TIME_BYTES, seq);
+            }
             return ClockworkDrainVerdict::Consume;
         });
     clockwork_ring_give_back(tail, read);
