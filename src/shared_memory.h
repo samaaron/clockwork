@@ -49,13 +49,12 @@ constexpr uint32_t RING_CURSORS_SIZE       = 56;    // Atomic control pointers &
 // once; a bulk payload is the guest's and rides the in ring.
 constexpr uint32_t CONTROL_RING_HEADER_SIZE = 64;
 constexpr uint32_t CONTROL_RING_SIZE        = 64u * 1024u;   // cursors + ring
-// A region of ring times: a header (RingTimesHeader), then records (RingTimeRecord), the newest RING_TIMES_CAPACITY
-// of them. A power of two. There are two such regions: when the engine took the in ring's messages (its arrivals),
-// and when it wrote the RT out ring's (its departures).
-constexpr uint32_t RING_TIMES_CAPACITY    = 1024;
-constexpr uint32_t RING_TIMES_HEADER_SIZE = 16;
-constexpr uint32_t RING_TIME_RECORD_SIZE  = 16;
-constexpr uint32_t RING_TIMES_SIZE        = RING_TIMES_HEADER_SIZE + RING_TIMES_CAPACITY * RING_TIME_RECORD_SIZE;
+// When the engine took the in ring's messages: a header (InArrivalsHeader), then a record for each block that took
+// any (InArrival), the newest IN_ARRIVALS_CAPACITY of them. A power of two.
+constexpr uint32_t IN_ARRIVALS_CAPACITY    = 1024;
+constexpr uint32_t IN_ARRIVALS_HEADER_SIZE = 16;
+constexpr uint32_t IN_ARRIVAL_SIZE         = 16;
+constexpr uint32_t IN_ARRIVALS_SIZE        = IN_ARRIVALS_HEADER_SIZE + IN_ARRIVALS_CAPACITY * IN_ARRIVAL_SIZE;
 // The guest's counters, the last words of the metrics (DspHost::metric, dsp_api.h's CLOCKWORK_GUEST_METRICS).
 constexpr uint32_t GUEST_METRICS_WORDS = 32;
 constexpr uint32_t METRICS_SIZE       = 448;   // Performance metrics: clockwork's 80 fields (77 in use), then the guest's 32; 4 bytes each (a multiple of 8)
@@ -496,8 +495,7 @@ struct Layout {
     uint32_t audio_end;                 // where the transport starts
     uint32_t ring_cursors_start, node_id_counter_start;
     uint32_t in_ring_start, rt_out_ring_start, nrt_out_ring_start, control_ring_start;
-    uint32_t in_arrivals_start;         // when the engine took the in ring's messages (RingTimeRecord)
-    uint32_t out_departures_start;      // when the engine wrote the RT out ring's messages (RingTimeRecord)
+    uint32_t in_arrivals_start;         // when the engine took the in ring's messages (InArrival)
     uint32_t transport_end;             // the clockwork half's size: where the guest's starts
     uint32_t guest_window_start, guest_public_end;
     uint32_t guest_config_start, guest_persist_start;
@@ -543,8 +541,7 @@ constexpr Layout layOut(const Profile& p) {
     const uint64_t nrt_out    = rt_out + p.rt_out_ring_bytes;
     const uint64_t control    = a16(nrt_out + p.nrt_out_ring_bytes);
     const uint64_t arrivals   = a16(control + CONTROL_RING_SIZE);
-    const uint64_t departures = a16(arrivals + RING_TIMES_SIZE);
-    const uint64_t transport  = a16(departures + RING_TIMES_SIZE);
+    const uint64_t transport  = a16(arrivals + IN_ARRIVALS_SIZE);
     const uint64_t public_end = a16(transport + p.window_bytes);
     const uint64_t persist    = a16(public_end + GUEST_CONFIG_SIZE);
     const uint64_t arena      = a16(persist + p.persist_bytes);
@@ -556,7 +553,6 @@ constexpr Layout layOut(const Profile& p) {
     L.in_ring_start = uint32_t(in_ring);         L.rt_out_ring_start = uint32_t(rt_out);
     L.nrt_out_ring_start = uint32_t(nrt_out);    L.control_ring_start = uint32_t(control);
     L.in_arrivals_start = uint32_t(arrivals);
-    L.out_departures_start = uint32_t(departures);
     L.transport_end = uint32_t(transport);
     L.guest_window_start = uint32_t(transport);  L.guest_public_end = uint32_t(public_end);
     L.guest_config_start = uint32_t(public_end); L.guest_persist_start = uint32_t(persist);
@@ -903,33 +899,30 @@ struct alignas(16) ControlRingCursors {
 static_assert(sizeof(ControlRingCursors) == CONTROL_RING_HEADER_SIZE,
               "ControlRingCursors is the control ring's header line");
 
-// Ring times (CLOCKWORK_ARENA_CLOCKWORK_IN_ARRIVALS and CLOCKWORK_ARENA_CLOCKWORK_OUT_DEPARTURES). A record is a
-// message's sequence number and the time of a block on the engine's clock, which a bundle's time tag is held
-// against. A block that takes messages off the in ring writes one arrival: the last message it took. A block that
-// writes messages to the RT out ring writes one departure: the last message it wrote. Record i is in slot
-// i % capacity, so a region holds the newest `capacity`.
+// When the engine took the in ring's messages (CLOCKWORK_ARENA_CLOCKWORK_IN_ARRIVALS). A block that takes any writes
+// one record: the sequence number of the last message it took, and the block's time on the engine's clock, which a
+// bundle's time tag is held against. Record i is in slot i % capacity, so the region holds the newest `capacity`.
 //
-// A reader that holds a message's sequence number finds the message's block: the oldest record whose sequence is at
-// or after the message's. The record before that one must be there to show that no earlier block had it, unless the
-// record is the first one written. For a message sent to the engine, a bundle's time tag less that block's time is
-// how far ahead of its time the engine had it. For a reply, the block's time is when the guest wrote it: scsynth's
-// /n_end carries no time, and its departure gives the block in which the node ended.
+// A reader that holds a message's sequence number finds the block that took it: the oldest record whose sequence is
+// at or after the message's. The record before that one must be there to show that no earlier block took it, unless
+// the record is the first one written. With that block's time, a bundle's time tag gives how far ahead of its time
+// the engine had it.
 //
 // The audio thread writes a record and then stores `count`. A reader in place loads `count`, reads, and loads
 // `count` again: a record more than `capacity` behind the second load may have been written over as it was read.
-struct RingTimeRecord {
-    std::atomic<uint32_t> sequence;   // of the last message the block took (an arrival) or wrote (a departure)
+struct InArrival {
+    std::atomic<uint32_t> sequence;   // of the last message the block took
     uint32_t              reserved;
     std::atomic<uint64_t> ntp;        // the block's time: NTP 32.32, as a bundle's time tag is
 };
-struct RingTimesHeader {
+struct InArrivalsHeader {
     std::atomic<uint64_t> count;      // records written since the region was reset
-    uint32_t              capacity;   // RING_TIMES_CAPACITY
+    uint32_t              capacity;   // IN_ARRIVALS_CAPACITY
     uint32_t              reserved;
 };
-static_assert(sizeof(RingTimeRecord) == RING_TIME_RECORD_SIZE && sizeof(RingTimesHeader) == RING_TIMES_HEADER_SIZE,
-              "a region of ring times is a 16-byte header and 16-byte records");
-static_assert((RING_TIMES_CAPACITY & (RING_TIMES_CAPACITY - 1u)) == 0u, "a region of ring times holds a power of two of records");
+static_assert(sizeof(InArrival) == IN_ARRIVAL_SIZE && sizeof(InArrivalsHeader) == IN_ARRIVALS_HEADER_SIZE,
+              "the in ring's arrivals are a 16-byte header and 16-byte records");
+static_assert((IN_ARRIVALS_CAPACITY & (IN_ARRIVALS_CAPACITY - 1u)) == 0u, "the arrivals' capacity is a power of two");
 
 // Layout::max_message_bytes bounds what a frame header on the INGRESS ring
 // may CLAIM. It is not a bound for the egress rings and must not be used as
@@ -1273,13 +1266,10 @@ inline void writeArenaHeader(uint8_t* base, const clockwork::Layout& c, uint32_t
         kChange, kFast, kArena,
         { c.max_message_bytes, MESSAGE_MAGIC, PADDING_MAGIC, RING_PADDING_MARKER, static_cast<uint32_t>(sizeof(Message)),
           CONTROL_RING_HEADER_SIZE });
-    // When each block took the in ring's messages (RingTimeRecord above). Cold boot, with the in ring: the ring's
+    // When each block took the in ring's messages (InArrival above). Cold boot, with the in ring: the ring's
     // sequence numbers run on across a rebuild, and so do the records of them.
-    put(CLOCKWORK_ARENA_CLOCKWORK_IN_ARRIVALS,     c.in_arrivals_start,   RING_TIMES_SIZE,     CLOCKWORK_OWNER_CLOCKWORK, kTransport,
-        kBlock, kFast, kColdBoot, { RING_TIMES_CAPACITY, RING_TIME_RECORD_SIZE, RING_TIMES_HEADER_SIZE });
-    // When each block wrote the RT out ring's messages. Cold boot, with that ring and its sequence numbers.
-    put(CLOCKWORK_ARENA_CLOCKWORK_OUT_DEPARTURES,  c.out_departures_start, RING_TIMES_SIZE,    CLOCKWORK_OWNER_CLOCKWORK, kTransport,
-        kBlock, kFast, kColdBoot, { RING_TIMES_CAPACITY, RING_TIME_RECORD_SIZE, RING_TIMES_HEADER_SIZE });
+    put(CLOCKWORK_ARENA_CLOCKWORK_IN_ARRIVALS,     c.in_arrivals_start,   IN_ARRIVALS_SIZE,     CLOCKWORK_OWNER_CLOCKWORK, kTransport,
+        kBlock, kFast, kColdBoot, { IN_ARRIVALS_CAPACITY, IN_ARRIVAL_SIZE, IN_ARRIVALS_HEADER_SIZE });
     // guest-public. The window's identity (magic, version) is the guest's to
     // declare and is written when it binds — arenaSetGuestWindowIdentity — so
     // it is 0 here.

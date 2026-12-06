@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-Clockwork-Commercial
 // Copyright (c) 2026 Sam Aaron
 /*
- * ring_times.test.mjs — when the engine took a message off its in ring, read from the records in its arena
- * (js/lib/ring_times.js; src/shared_memory.h, RingTimeRecord).
+ * arrivals.test.mjs — when the engine took a message off its in ring, read from the records in its arena
+ * (js/lib/arrivals.js; src/shared_memory.h, InArrival).
  *
  * A block that takes messages writes one record: the sequence number of the last message it took, and the block's time.
  * So a message was taken by the oldest record whose sequence number is at or after the message's. The first cases
@@ -11,7 +11,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { ringTimesReader, sequenceAfter } from "../js/lib/ring_times.js";
+import { arrivalsReader, sequenceAfter } from "../js/lib/arrivals.js";
 import { readArena } from "../js/lib/arena.js";
 import { engineTimeReader } from "../js/lib/sample_clock.js";
 import { bootEngine, block, haveWasm, testIf, sendToEngine } from "./engine_boot.mjs";
@@ -32,7 +32,7 @@ function regionOf(capacity, records) {
     words[slot + 2] = Math.round((seconds % 1) * 4294967296);   // NTP 32.32: the fraction is the low word
     words[slot + 3] = Math.floor(seconds);
   });
-  return ringTimesReader(buffer, at, { capacity, recordBytes, headerBytes });
+  return arrivalsReader(buffer, at, { capacity, recordBytes, headerBytes });
 }
 
 test("a message's time is the time of the block that took it: the oldest record at or after its sequence number", () => {
@@ -95,7 +95,7 @@ maybe("the arena's table has the arrivals, and a reader finds them by it", async
 maybe("an engine records each message it takes, with the time of the block that took it", async () => {
   const booted = await bootEngine();
   const { x, memory, arenaBase, constants: bc } = booted;
-  const arrivals = ringTimesReader(memory.buffer, arenaBase + bc.IN_ARRIVALS_START,
+  const arrivals = arrivalsReader(memory.buffer, arenaBase + bc.IN_ARRIVALS_START,
     { capacity: bc.IN_ARRIVALS_CAPACITY, recordBytes: bc.IN_ARRIVALS_RECORD_BYTES, headerBytes: bc.IN_ARRIVALS_HEADER_BYTES });
   const engineNow = engineTimeReader();
   const now = () => engineNow({ sharedBuffer: memory.buffer, arenaBase, bufferConstants: bc });
@@ -124,41 +124,4 @@ maybe("an engine records each message it takes, with the time of the block that 
   block(x);
   const later = arrivals.timeOf((first + 2) >>> 0);
   assert.ok(later !== null && Math.abs(later - now()) < 0.001 && later > arrivals.timeOf(first), `the later message at ${later}`);
-});
-
-maybe("an engine records each reply it writes, with the time of the block that wrote it", async () => {
-  const booted = await bootEngine();
-  const { x, memory, arenaBase, constants: bc } = booted;
-  assert.ok(bc.OUT_DEPARTURES_START > bc.IN_ARRIVALS_START, "the region is in the table, after the arrivals");
-  const departures = ringTimesReader(memory.buffer, arenaBase + bc.OUT_DEPARTURES_START,
-    { capacity: bc.OUT_DEPARTURES_CAPACITY, recordBytes: bc.OUT_DEPARTURES_RECORD_BYTES, headerBytes: bc.OUT_DEPARTURES_HEADER_BYTES });
-  const engineNow = engineTimeReader();
-  const now = () => engineNow({ sharedBuffer: memory.buffer, arenaBase, bufferConstants: bc });
-  const { egress } = engineRings(memory.buffer, arenaBase, bc);
-  const nextSequence = () => Atomics.load(egress.words, egress.sequence) >>> 0;   // the sequence number of the next reply written
-  for (let i = 0; i < 4; i++) block(x);   // the replies written at boot are recorded first
-
-  // The dummy guest answers a ping with a pong in the block that takes the ping.
-  const ping = osc.copyEncoded(osc.encodeMessage("/dummy/ping", []));
-  const first = nextSequence();
-  sendToEngine(booted, ping);
-  sendToEngine(booted, ping);
-  assert.equal(departures.timeOf(first), null, "no block has run: nothing is written yet");
-
-  block(x);
-  const wrote = now();
-  assert.equal(nextSequence(), (first + 2) >>> 0, "the block wrote two pongs");
-  assert.equal(departures.newest(), (first + 1) >>> 0);
-  for (const sequence of [first, (first + 1) >>> 0]) {
-    const time = departures.timeOf(sequence);
-    assert.ok(time !== null && Math.abs(time - wrote) < 0.001, `reply ${sequence} at ${time}, the block at ${wrote}`);
-  }
-
-  // A block that writes nothing records nothing, and a reply written later has a later time.
-  for (let i = 0; i < 8; i++) block(x);
-  assert.equal(departures.newest(), (first + 1) >>> 0);
-  sendToEngine(booted, ping);
-  block(x);
-  const later = departures.timeOf((first + 2) >>> 0);
-  assert.ok(later !== null && Math.abs(later - now()) < 0.001 && later > departures.timeOf(first), `the later reply at ${later}`);
 });

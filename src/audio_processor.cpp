@@ -1954,15 +1954,12 @@ extern "C" {
     // arena begins them afresh.
     static void reset_rt_out_ring(ClockworkCore* core) { clockwork_lanes_reset_rt_out_ring(core); }
     static void reset_nrt_out_ring(ClockworkCore* core) { clockwork_lanes_reset_nrt_out_ring(core); }
-    // A region of ring times with no records, and its capacity in the header.
-    static void reset_ring_times(ClockworkCore* core, uint32_t start) {
-        uint8_t* const at = clockwork::arena_base(core) + start;
-        memset(at, 0, RING_TIMES_SIZE);
-        reinterpret_cast<RingTimesHeader*>(at)->capacity = RING_TIMES_CAPACITY;
+    // No block has taken a message: no records, and the region's capacity in the header.
+    static void reset_in_arrivals(ClockworkCore* core) {
+        uint8_t* const at = clockwork::arena_base(core) + clockwork::layout_of(core).in_arrivals_start;
+        memset(at, 0, IN_ARRIVALS_SIZE);
+        reinterpret_cast<InArrivalsHeader*>(at)->capacity = IN_ARRIVALS_CAPACITY;
     }
-    // No block has taken a message off the in ring, and none has written one to the RT out ring.
-    static void reset_in_arrivals(ClockworkCore* core) { reset_ring_times(core, clockwork::layout_of(core).in_arrivals_start); }
-    static void reset_out_departures(ClockworkCore* core) { reset_ring_times(core, clockwork::layout_of(core).out_departures_start); }
     // The ids are the clients', shared between them: a new arena starts them.
     static void reset_node_id_counter(ClockworkCore* core) {
         reset_words(core, clockwork::layout_of(core).node_id_counter_start, NODE_ID_COUNTER_SIZE);
@@ -2016,14 +2013,13 @@ extern "C" {
         { CLOCKWORK_ARENA_CLOCKWORK_CONTROL_RING,    nullptr },
         { CLOCKWORK_ARENA_CLOCKWORK_PARAMS,          &reset_params },
         { CLOCKWORK_ARENA_CLOCKWORK_IN_ARRIVALS,     &reset_in_arrivals },
-        { CLOCKWORK_ARENA_CLOCKWORK_OUT_DEPARTURES,  &reset_out_departures },
     };
     // Every region the enum names, once. The ids are 1..N and contiguous
     // (clockwork_arena.h: "stable numbers, in the order they lie"), so a
     // region added to the enum without a reset here does not compile, and
     // one listed twice does not either. The test holds the TABLE to this
     // list; this holds the list to the enum.
-    static constexpr uint32_t kRegionLast = CLOCKWORK_ARENA_CLOCKWORK_OUT_DEPARTURES;
+    static constexpr uint32_t kRegionLast = CLOCKWORK_ARENA_CLOCKWORK_IN_ARRIVALS;
     static constexpr bool region_resets_cover_every_region() {
         if (sizeof(kRegionResets) / sizeof(kRegionResets[0]) != kRegionLast) return false;
         for (uint32_t id = 1; id <= kRegionLast; ++id) {
@@ -3301,36 +3297,18 @@ extern "C" {
     // generation it was written for; above it, from a writer that reads no
     // generation word, for want of an instance. Holding it would replay it
     // into whatever build comes next. Nothing is rendered.
-    // Adds a record to a region of ring times: `sequence`, and the block's time (shared_memory.h, RingTimeRecord).
-    // The record is written before the count that makes it a reader's to read.
-    static void note_ring_time(RingTimesHeader* header, uint32_t sequence, clockwork::Timetag blockTime) {
-        const uint64_t count = header->count.load(std::memory_order_relaxed);
-        RingTimeRecord& record = reinterpret_cast<RingTimeRecord*>(header + 1)[count % RING_TIMES_CAPACITY];
-        record.sequence.store(sequence, std::memory_order_relaxed);
-        record.ntp.store(blockTime.ntp(), std::memory_order_relaxed);
-        header->count.store(count + 1, std::memory_order_release);
-    }
     // Records that a block took `taken` messages off the in ring, when it took any: the sequence number of the last
-    // one, which the drain keeps, and the block's time.
+    // one, which the drain keeps, and the block's time (shared_memory.h, InArrival). The record is written before
+    // the count that makes it a reader's to read.
     static void note_in_arrival(uint8_t* base, const clockwork::Layout& L, uint32_t taken,
                                 const ClockworkDrainState& drain, clockwork::Timetag blockTime) {
         if (!taken) return;
-        note_ring_time(reinterpret_cast<RingTimesHeader*>(base + L.in_arrivals_start),
-                       static_cast<uint32_t>(drain.lastSeq), blockTime);
-    }
-    // Records that a block wrote messages to the RT out ring, when it wrote any: the sequence number of the last
-    // one, and the block's time. Called at the end of a block, after everything in it that writes the ring. The
-    // ring's next sequence number is one past the last message written, and the newest record holds the last one
-    // recorded, so the two differ when messages have been written since. The ring and the records are reset
-    // together, to sequence number 0 and no records.
-    static void note_out_departure(uint8_t* base, const clockwork::Layout& L, clockwork::Timetag blockTime) {
-        auto* const header = reinterpret_cast<RingTimesHeader*>(base + L.out_departures_start);
-        const auto next = static_cast<uint32_t>(clockwork::cursors_in(base, L)->out_sequence.load(std::memory_order_relaxed));
+        auto* const header = reinterpret_cast<InArrivalsHeader*>(base + L.in_arrivals_start);
         const uint64_t count = header->count.load(std::memory_order_relaxed);
-        const uint32_t recorded = count == 0 ? 0u
-            : reinterpret_cast<RingTimeRecord*>(header + 1)[(count - 1) % RING_TIMES_CAPACITY].sequence.load(std::memory_order_relaxed) + 1u;
-        if (next == recorded) return;
-        note_ring_time(header, next - 1u, blockTime);
+        InArrival& record = reinterpret_cast<InArrival*>(header + 1)[count % IN_ARRIVALS_CAPACITY];
+        record.sequence.store(static_cast<uint32_t>(drain.lastSeq), std::memory_order_relaxed);
+        record.ntp.store(blockTime.ntp(), std::memory_order_relaxed);
+        header->count.store(count + 1, std::memory_order_release);
     }
 
     static void drain_without_guest(clockwork::CoreState& st) {
@@ -3365,7 +3343,6 @@ extern "C" {
             },
             &stop);
         note_in_arrival(base, L, taken, in->drain, blockTime);
-        note_out_departure(base, L, blockTime);   // what was refused or answered above
     }
 
     // A host that replaces the engine's memory rather than rebuild in it —
@@ -3818,8 +3795,6 @@ extern "C" {
                 tap(SCOPE_OUT_SLOT, st.staging.out);
                 tap(SCOPE_IN_SLOT,  st.staging.in);
             }
-            // The block is rendered: what it wrote to the RT out ring is recorded with its time.
-            note_out_departure(base, L, currentOscTime);
 
 #endif // CLOCKWORK_SYNTH
         }

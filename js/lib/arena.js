@@ -54,8 +54,7 @@ export const REGION = Object.freeze({
   CLOCKWORK_CONTROL_RING: 17,   // clockwork's own control verbs (docs/RESTARTS.md); a later addition, numbered after
   CLOCKWORK_METRICS_HISTORY: 18,   // what every counter and gauge did over the last hour (metrics_history.js); a later addition
   CLOCKWORK_PARAMS: 19,            // the parameter table (params.js); a later addition
-  CLOCKWORK_OUT_DEPARTURES: 21,    // when the engine wrote the RT out ring's messages (ring_times.js)
-  CLOCKWORK_IN_ARRIVALS: 20,       // when the engine took the in ring's messages (ring_times.js); a later addition
+  CLOCKWORK_IN_ARRIVALS: 20,       // when the engine took the in ring's messages (arrivals.js); a later addition
   GUEST_WINDOW: 14,
   GUEST_CONFIG: 15, GUEST_PERSIST: 16,
 });
@@ -75,8 +74,8 @@ export const GEOM = Object.freeze({
   WINDOW_MAGIC: 0, WINDOW_VERSION: 1,
   // the parameter table: slots, an entry's bytes, the header's bytes
   PARAMS_CAPACITY: 0, PARAMS_ENTRY_BYTES: 1, PARAMS_HEADER_BYTES: 2,
-  // the in ring's arrivals and the RT out ring's departures: records, a record's bytes, the header's bytes
-  RING_TIMES_CAPACITY: 0, RING_TIMES_RECORD_BYTES: 1, RING_TIMES_HEADER_BYTES: 2,
+  // the in ring's arrivals: records, a record's bytes, the header's bytes
+  ARRIVALS_CAPACITY: 0, ARRIVALS_RECORD_BYTES: 1, ARRIVALS_HEADER_BYTES: 2,
 });
 
 /** The names a map shows, by id: `clockwork-metrics`, `guest-window`, … */
@@ -245,8 +244,6 @@ function constantsFrom(region, h) {
   try { params = region(REGION.CLOCKWORK_PARAMS); } catch { /* an arena without one */ }
   let arrivals = null;
   try { arrivals = region(REGION.CLOCKWORK_IN_ARRIVALS); } catch { /* an arena without one */ }
-  let departures = null;
-  try { departures = region(REGION.CLOCKWORK_OUT_DEPARTURES); } catch { /* an arena without one */ }
   return {
     ARENA_VERSION: h.version,
     ARENA_INSTANCE_ID: h.instanceId,
@@ -282,16 +279,11 @@ function constantsFrom(region, h) {
     GUEST_WINDOW_START: window.offset, GUEST_WINDOW_SIZE: window.bytes,
     // The parameter table (params.js); 0 in an arena without one.
     PARAMS_START: params ? params.offset : 0, PARAMS_SIZE: params ? params.bytes : 0,
-    // When the engine took the in ring's messages (ring_times.js); 0 in an arena without them.
+    // When the engine took the in ring's messages (arrivals.js); 0 in an arena without them.
     IN_ARRIVALS_START: arrivals ? arrivals.offset : 0, IN_ARRIVALS_SIZE: arrivals ? arrivals.bytes : 0,
-    IN_ARRIVALS_CAPACITY: arrivals ? arrivals.geom[GEOM.RING_TIMES_CAPACITY] : 0,
-    IN_ARRIVALS_RECORD_BYTES: arrivals ? arrivals.geom[GEOM.RING_TIMES_RECORD_BYTES] : 0,
-    IN_ARRIVALS_HEADER_BYTES: arrivals ? arrivals.geom[GEOM.RING_TIMES_HEADER_BYTES] : 0,
-    // When the engine wrote the RT out ring's messages (ring_times.js); 0 in an arena without them.
-    OUT_DEPARTURES_START: departures ? departures.offset : 0, OUT_DEPARTURES_SIZE: departures ? departures.bytes : 0,
-    OUT_DEPARTURES_CAPACITY: departures ? departures.geom[GEOM.RING_TIMES_CAPACITY] : 0,
-    OUT_DEPARTURES_RECORD_BYTES: departures ? departures.geom[GEOM.RING_TIMES_RECORD_BYTES] : 0,
-    OUT_DEPARTURES_HEADER_BYTES: departures ? departures.geom[GEOM.RING_TIMES_HEADER_BYTES] : 0,
+    IN_ARRIVALS_CAPACITY: arrivals ? arrivals.geom[GEOM.ARRIVALS_CAPACITY] : 0,
+    IN_ARRIVALS_RECORD_BYTES: arrivals ? arrivals.geom[GEOM.ARRIVALS_RECORD_BYTES] : 0,
+    IN_ARRIVALS_HEADER_BYTES: arrivals ? arrivals.geom[GEOM.ARRIVALS_HEADER_BYTES] : 0,
     GLOBAL_OFFSET_START: anchors.offset + anchors.geom[GEOM.ANCHOR_GLOBAL], GLOBAL_OFFSET_SIZE: 4,
     CLOCK_STATE_START: clock.offset, CLOCK_STATE_SIZE: clock.bytes,
     SCOPE_START: scope.offset, SCOPE_SIZE: scope.bytes,

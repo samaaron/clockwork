@@ -171,12 +171,9 @@ impl ClockworkArenaRegion {
     /// (`params/clockwork_params.h`). Numbered after, laid out in the state area.
     pub const CLOCKWORK_PARAMS: Self = Self(19);
     /// When the engine took the in ring's messages: a header, then a record
-    /// for each block that took any (`shared_memory.h`, `RingTimeRecord`).
+    /// for each block that took any (`shared_memory.h`, `InArrival`).
     /// Numbered after, laid out in the transport area.
     pub const CLOCKWORK_IN_ARRIVALS: Self = Self(20);
-    /// When the engine wrote the RT out ring's messages: the same header,
-    /// then a record for each block that wrote any.
-    pub const CLOCKWORK_OUT_DEPARTURES: Self = Self(21);
     // guest-public
     pub const GUEST_WINDOW: Self = Self(14);
     // guest-private
@@ -223,10 +220,10 @@ pub mod geom {
     pub const PARAMS_CAPACITY: usize = 0;
     pub const PARAMS_ENTRY_BYTES: usize = 1;
     pub const PARAMS_HEADER_BYTES: usize = 2;
-    // the in ring's arrivals and the RT out ring's departures: records, a record's bytes, the header's bytes
-    pub const RING_TIMES_CAPACITY: usize = 0;
-    pub const RING_TIMES_RECORD_BYTES: usize = 1;
-    pub const RING_TIMES_HEADER_BYTES: usize = 2;
+    // the in ring's arrivals: records, a record's bytes, the header's bytes
+    pub const ARRIVALS_CAPACITY: usize = 0;
+    pub const ARRIVALS_RECORD_BYTES: usize = 1;
+    pub const ARRIVALS_HEADER_BYTES: usize = 2;
 }
 
 // No region's geometry reaches past the words an entry holds.
