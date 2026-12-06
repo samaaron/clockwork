@@ -1861,7 +1861,7 @@ void ClockworkEngine::drainEgressNow() {
     for (;;) {
         const uint32_t n = clockwork_client_poll(client, batch.data(), batch.size());
         for (uint32_t i = 0; i < n; ++i)
-            mEgress.dispatchEgress(batch[i].token, batch[i].bytes, batch[i].length);
+            mEgress.dispatchEgress(batch[i].token, batch[i].ntp, batch[i].bytes, batch[i].length);
         if (n < batch.size()) break;
     }
 }

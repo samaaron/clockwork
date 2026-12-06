@@ -577,16 +577,19 @@ uint32_t clockwork_client_poll(ClockworkClient* handle,
             &plane->rep_head, &plane->rep_tail,
             c->peerDrain, ClockworkDrainMetrics{}, max,
             [&](uint32_t token, const uint8_t* payload, uint32_t len, uint32_t seq) {
+                // A reply-ring frame is the engine's time and then the OSC, as the engine's gateway wrote it
+                // (ShmTransport). The whole payload is copied; the message is the part after the time.
+                if (len <= REPLY_TIME_BYTES) return ClockworkDrainVerdict::Consume;
                 heads.push_back({ static_cast<uint32_t>(c->peerBatch.size()), len, token, seq });
                 c->peerBatch.insert(c->peerBatch.end(), payload, payload + len);
                 return ClockworkDrainVerdict::Consume;
             });
         for (size_t i = 0; i < heads.size(); ++i) {
-            out[i].bytes    = c->peerBatch.data() + heads[i][0];
-            out[i].length   = heads[i][1];
+            out[i].bytes    = c->peerBatch.data() + heads[i][0] + REPLY_TIME_BYTES;
+            out[i].length   = heads[i][1] - REPLY_TIME_BYTES;
             out[i].token   = heads[i][2];
             out[i].sequence = heads[i][3];
-            out[i].ntp      = 0;
+            std::memcpy(&out[i].ntp, c->peerBatch.data() + heads[i][0], REPLY_TIME_BYTES);
         }
         // The engine may hold commands back for the room this read made.
         if (shm_peer_room_made(plane)) c->commands->wake_engine();

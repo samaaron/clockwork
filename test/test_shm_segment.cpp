@@ -150,6 +150,7 @@ TEST_CASE("shm: the command segment holds the peer plane and the two lanes, one 
     REQUIRE(plane != nullptr);
     CHECK(plane->cmd_ring_size == SHM_PEER_CMD_RING_SIZE);
     CHECK(plane->rep_ring_size == SHM_PEER_REP_RING_SIZE);
+    CHECK(plane->rep_time_bytes == REPLY_TIME_BYTES);   // each reply frame starts with the engine's time
 
     // The lanes: the sizes asked for, 16-aligned, disjoint from each other
     // and from the plane, inside the segment.
@@ -396,6 +397,8 @@ TEST_CASE("shm-security: client refuses a layout that runs past the segment or s
     CHECK(refused([&](H*, ClockworkArenaHeader* a) { entry(a, CLOCKWORK_ARENA_CLOCKWORK_METRICS)->geom[CLOCKWORK_GEOM_METRICS_FIELDS] = 4; }));      // smaller than PerformanceMetrics
     CHECK(refused([&](H*, ClockworkArenaHeader* a) { entry(a, CLOCKWORK_ARENA_CLOCKWORK_CLOCK_STATE)->bytes = 8; }));                                 // smaller than ClockworkClockState
     CHECK(refused([&](H*, ClockworkArenaHeader* a) { entry(a, CLOCKWORK_ARENA_CLOCKWORK_TAPS)->geom[CLOCKWORK_GEOM_TAP_SLOT_HEADER] = 16; }));     // a slot shape we do not know
+    CHECK(refused([&](H*, ClockworkArenaHeader* a) { entry(a, CLOCKWORK_ARENA_CLOCKWORK_RT_OUT_RING)->geom[CLOCKWORK_GEOM_RING_TIME_BYTES] = 0; }));   // replies without the time this reader takes off
+    CHECK(refused([&](H*, ClockworkArenaHeader* a) { entry(a, CLOCKWORK_ARENA_CLOCKWORK_NRT_OUT_RING)->geom[CLOCKWORK_GEOM_RING_TIME_BYTES] = 16; })); // or with more of it
     CHECK(refused([&](H*, ClockworkArenaHeader* a) { a->version = CLOCKWORK_ARENA_VERSION + 1; }));                                        // a table we were not written for
     CHECK(refused([&](H*, ClockworkArenaHeader* a) { a->magic = 0; }));                                                                     // not an arena at all
     CHECK(refused([&](H* h, ClockworkArenaHeader*) { h->blob_size = 0x7FFFFFFFu; }));                                                      // blob larger than the mapping
@@ -417,6 +420,11 @@ TEST_CASE("shm-security: client refuses a layout that runs past the segment or s
     CHECK(peerRefused([](C* h) { h->assets_size = 0xFFFFFFFFu; }));          // lane past the mapping
     CHECK(peerRefused([](C* h) { h->returns_offset = 0xFFFFFFF0u; }));       // lane past the mapping
     CHECK(peerRefused([](C* h) { h->magic = 0; }));                          // not a command segment
+    // The plane's geometry: reply frames with a number of time bytes this build does not take off.
+    const auto planeOf = [](C* h) { return reinterpret_cast<ShmPeerPlaneHeader*>(reinterpret_cast<uint8_t*>(h) + h->peer_offset); };
+    CHECK(peerRefused([&](C* h) { planeOf(h)->rep_time_bytes = 0; }));
+    CHECK(peerRefused([&](C* h) { planeOf(h)->rep_time_bytes = 16; }));
+    CHECK_FALSE(peerRefused([](C*) {}));                                     // and an untouched segment is taken
 }
 
 TEST_CASE("shm client exposes the observer views inside its own mapping",

@@ -104,6 +104,11 @@ The peer plane's own attach (`shm_peer_attach`: pid stamp, generation bump,
 writer-lock reset, stale replies skipped) stays as it is and runs after the
 hand-off; the lease is what guarantees it runs with no live producer.
 
+A reply ring frame's payload is the engine's time when it wrote the reply
+(8 bytes, NTP 32.32) and then the OSC, as on the engine's two out rings
+(docs/TRANSPORTS.md). The plane header gives the number of time bytes
+(`rep_time_bytes`), and a peer that reads another number refuses the plane.
+
 ### Waking the engine
 
 The engine's control pass sleeps until something wakes it; it has no timer.

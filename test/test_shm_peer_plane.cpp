@@ -15,11 +15,13 @@
 #include "clockwork_prefix.h"
 #include "OscTestUtils.h"
 #include "ShmTransport.h"
+#include "lanes/lanes.h"
 #include "lanes/ring_drain.h"
 #include "shm_peer_plane.h"
 #include "shm_segment.hpp"
 #include "workers/RingBufferWriter.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <string>
@@ -77,7 +79,8 @@ void drainReplies(const shm_command_client& client, ClockworkDrainState& st,
         shm_peer_rep_ring(plane), SHM_PEER_REP_RING_SIZE,
         &plane->rep_head, &plane->rep_tail, st, ClockworkDrainMetrics{}, 0,
         [&](uint32_t /*src*/, const uint8_t* d, uint32_t n, uint32_t) {
-            out.emplace_back(d, d + n);
+            // the OSC, after the engine's time (ring.h, REPLY_TIME_BYTES)
+            if (n > REPLY_TIME_BYTES) out.emplace_back(d + REPLY_TIME_BYTES, d + n);
             return ClockworkDrainVerdict::Consume;
         });
     if (shm_peer_room_made(plane)) client.wake_engine();
@@ -191,10 +194,73 @@ TEST_CASE("shm-peer: ShmTransport routes replies into the reply ring",
     REQUIRE(got);
 
     // What the transport is handed goes onto the peer's reply ring.
-    CHECK(transport.deliver(replies[0].data(), static_cast<uint32_t>(replies[0].size()), 0));
+    CHECK(transport.deliver(replies[0].data(), static_cast<uint32_t>(replies[0].size()), 0, 0));
 
     engine.shutdown();
     CHECK_FALSE(transport.ready());  // shutdown nulls the published plane
+}
+
+// A reply on a peer's reply ring is framed as a reply on the engine's out rings is: the engine's time when it wrote
+// the reply (ring.h, REPLY_TIME_BYTES), then the OSC. The engine's gateway copies both to the peer.
+namespace {
+struct TimedReply { uint64_t ntp; std::vector<uint8_t> osc; };
+void drainTimedReplies(const shm_command_client& client, ClockworkDrainState& st, std::vector<TimedReply>& out) {
+    ShmPeerPlaneHeader* plane = client.get_peer_plane();
+    clockwork_drain_ring(
+        shm_peer_rep_ring(plane), SHM_PEER_REP_RING_SIZE,
+        &plane->rep_head, &plane->rep_tail, st, ClockworkDrainMetrics{}, 0,
+        [&](uint32_t /*src*/, const uint8_t* d, uint32_t n, uint32_t) {
+            if (n > REPLY_TIME_BYTES) {
+                TimedReply reply;
+                std::memcpy(&reply.ntp, d, REPLY_TIME_BYTES);
+                reply.osc.assign(d + REPLY_TIME_BYTES, d + n);
+                out.push_back(std::move(reply));
+            }
+            return ClockworkDrainVerdict::Consume;
+        });
+    if (shm_peer_room_made(plane)) client.wake_engine();
+}
+}  // namespace
+
+TEST_CASE("shm-peer: a reply on the peer's reply ring carries the engine's time when it was written",
+          "[shm][peer]") {
+    constexpr unsigned kPort = 57230;
+    ShmTransport     transport;
+    ClockworkEngine engine;
+    engine.onDebug = [](const std::string&) {};
+    engine.onReply = [](const uint8_t*, uint32_t, uint32_t) {};
+    engine.setTransport(&transport);
+    engine.init(planeConfig(kPort));
+    transport.bindPlaneSlot(engine.peerPlaneSlot());
+    REQUIRE(transport.ready());
+
+    shm_command_client client(detail_shm_segment::shm_dup_handle(engine.shmCommandHandle()), wakeEventFor(engine));
+    ShmPeerPlaneHeader* plane = client.get_peer_plane();
+    REQUIRE(plane != nullptr);
+    shm_peer_attach(plane, 1);
+
+    // The test guest answers a ping in the block that takes it. The ping reaches the engine through the plane, so
+    // which block takes it is not this test's to choose: the pong's time must be the time of one of the blocks
+    // rendered since the ping was sent.
+    ClockworkDrainState repState;
+    std::vector<TimedReply> replies;
+    std::vector<uint64_t> blocks;
+    REQUIRE(peerWrite(client, osc_test::message("/dummy/ping")));
+    const TimedReply* pong = nullptr;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (!pong && std::chrono::steady_clock::now() < deadline) {
+        engine.pumpAudioBlock();
+        blocks.push_back(clockwork_block_time(engine.core()).ntp);
+        drainTimedReplies(client, repState, replies);
+        for (const TimedReply& reply : replies)
+            if (osc_test::parseAddress(reply.osc.data(), static_cast<uint32_t>(reply.osc.size())) == "/dummy/pong") pong = &reply;
+        if (!pong) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    REQUIRE(pong != nullptr);
+    CHECK(pong->ntp != 0u);
+    CHECK(std::find(blocks.begin(), blocks.end(), pong->ntp) != blocks.end());
+
+    engine.shutdown();
 }
 
 // What a client asked to be told ends with it (lanes.h): the peer that takes

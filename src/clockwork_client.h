@@ -353,7 +353,9 @@ void clockwork_client_send_abort(ClockworkClient* c);
  * `ntp` is the engine's time when it wrote the message (NTP 32.32, as a
  * bundle's time tag is): the start of the block being rendered, for a
  * message the audio thread wrote in a block, and the start of the latest
- * block for one written between blocks or by the control thread. A reply
+ * block for one written between blocks or by the control thread. A peer in
+ * another process gets the same time: the engine's gateway copies it to the
+ * peer's reply ring with the message. A reply
  * has no time in it (scsynth's /n_end reports that a node ended, not
  * when), and a client reads it some blocks later, on another thread. The
  * engine writes this time into the message's frame as it writes the

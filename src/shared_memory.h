@@ -1081,6 +1081,13 @@ struct ShmReaderLayout {
         L.tap_max           = taps->geom[CLOCKWORK_GEOM_TAP_SLOTS];
         L.tap_header_bytes  = taps->geom[CLOCKWORK_GEOM_TAP_HEADER_BYTES];
         L.tap_slot_bytes    = taps->geom[CLOCKWORK_GEOM_TAP_SLOT_BYTES];
+        // A frame of the two out rings starts with the engine's time (ring.h). This reader takes off
+        // REPLY_TIME_BYTES and no other number.
+        if (out->geom[CLOCKWORK_GEOM_RING_TIME_BYTES] != REPLY_TIME_BYTES
+            || nrt->geom[CLOCKWORK_GEOM_RING_TIME_BYTES] != REPLY_TIME_BYTES) {
+            if (why) *why = "the egress rings' frames are not ones this reader reads";
+            return false;
+        }
         L.tap_slot_header   = taps->geom[CLOCKWORK_GEOM_TAP_SLOT_HEADER];
         L.tap_ring_frames   = taps->geom[CLOCKWORK_GEOM_TAP_RING_FRAMES];
         L.tap_channels      = taps->geom[CLOCKWORK_GEOM_TAP_CHANNELS];

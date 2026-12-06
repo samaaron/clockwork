@@ -156,7 +156,7 @@ it on.
 
 The token is a **label, not an address**. An engine has one client and
 everything on the egress is handed to it: `IOscTransport` is one call,
-`deliver(data, size, token)`. The token lets that client match an answer to
+`deliver(data, size, token, ntp)`. The token lets that client match an answer to
 the message it answers, and decides nothing about where the answer goes.
 
 Where a sender sets it:
@@ -182,3 +182,28 @@ Where the client reads an outgoing message's token:
 Clockwork's own answers carry the token of the message they answer, a refusal
 included. A DSP's answers carry it when the DSP passes it back, which is the
 DSP's choice (docs/BOUNDARY.md).
+
+## A reply's time
+
+The engine writes its time into the frame of every message it sends out: the
+start of the block being rendered, for a message the audio thread wrote in a
+block, and the start of the latest block for one written between blocks or
+by the control thread. It is NTP 32.32, as a bundle's time tag is. OSC
+replies have no time in them (scsynth's `/n_end` reports that a node ended,
+not when), and a client reads a reply some blocks after it was written.
+
+Where the client reads it:
+
+* `clockwork_client_poll` gives it in `ClockworkClientMessage::ntp`, to a
+  client in the engine's process and to the shm peer alike: the engine's
+  gateway writes it into the peer's reply ring before the message;
+* in a browser, an `'in:osc'` event's `timestamp` is that time, in seconds;
+* a transport is given it by `deliver`. The stream transports and the NIF
+  send the OSC alone, so a client on a socket and a NIF subscriber do not get
+  it, and `ClockworkEngine::onReply` is not given it.
+
+The number of time bytes in a frame is published where the ring is: the
+arena's table for the engine's two out rings
+(`CLOCKWORK_GEOM_RING_TIME_BYTES`), and `rep_time_bytes` in the plane header
+for the peer's reply ring. A reader that takes off another number refuses to
+attach.

@@ -44,5 +44,9 @@ public:
     // egress itself (PerformanceMetrics::egress_frames_undelivered,
     // EgressRouter.h) — so what left an egress ring and was heard by nobody
     // is said.
-    virtual bool deliver(const uint8_t* data, uint32_t size, uint32_t token) = 0;
+    //
+    // `ntp` is the engine's time when it wrote the message (ClockworkClientMessage::ntp). ShmTransport writes it
+    // into the peer's reply ring before the message, as the engine's two out rings carry it. A transport that
+    // sends its client the OSC alone ignores it.
+    virtual bool deliver(const uint8_t* data, uint32_t size, uint32_t token, uint64_t ntp) = 0;
 };

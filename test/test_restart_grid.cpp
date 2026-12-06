@@ -88,7 +88,7 @@ public:
     explicit FixtureThenPeer(ClockworkEngine& e) : mOwn(&e.onReply) {}
     ShmTransport peer;
     void attach() { mPeerIsClient = true; }
-    bool deliver(const uint8_t* d, uint32_t n, uint32_t token) override { return mPeerIsClient ? peer.deliver(d, n, token) : mOwn.deliver(d, n, token); }
+    bool deliver(const uint8_t* d, uint32_t n, uint32_t token, uint64_t ntp) override { return mPeerIsClient ? peer.deliver(d, n, token, ntp) : mOwn.deliver(d, n, token, ntp); }
 
 private:
     CallbackTransport mOwn;
@@ -197,7 +197,8 @@ public:
                 shm_peer_rep_ring(mPlane), SHM_PEER_REP_RING_SIZE,
                 &mPlane->rep_head, &mPlane->rep_tail, mRepState, ClockworkDrainMetrics{}, 0,
                 [&](uint32_t, const uint8_t* d, uint32_t n, uint32_t) {
-                    mHeard.push_back(osc_test::parseReply(d, n));
+                    // the OSC, after the engine's time (ring.h, REPLY_TIME_BYTES)
+                    if (n > REPLY_TIME_BYTES) mHeard.push_back(osc_test::parseReply(d + REPLY_TIME_BYTES, n - REPLY_TIME_BYTES));
                     return ClockworkDrainVerdict::Consume;
                 });
             break;
@@ -452,18 +453,36 @@ TEST_CASE("restart grid: a peer whose reply ring is nearly full when the rebuild
         return static_cast<uint32_t>((head - tail + static_cast<int32_t>(SHM_PEER_REP_RING_SIZE))
                                      % static_cast<int32_t>(SHM_PEER_REP_RING_SIZE));
     };
-    // Pings, answered and not read, a few at a time near the top, until
-    // fewer than a kilobyte is free.
-    int pings = 0;
-    while (used() + 1024 < SHM_PEER_REP_RING_SIZE) {
-        // Fewer than a pass takes from the plane (256 frames).
-        const uint32_t batch = std::clamp<uint32_t>((SHM_PEER_REP_RING_SIZE - 1024 - used()) / 64, 1, 128);
-        for (uint32_t i = 0; i < batch; ++i, ++pings) cell.send(restart_model::oldAsk());
+    // One turn: the pass takes the peer's commands from the plane, the old instance renders, and the pass moves
+    // its answers to the reply ring. None is read.
+    const auto turn = [&] {
         cell.delivered();
         cell.sys().advanceBy(5000);
         cell.engine().controlPass();
         REQUIRE(plane->rep_dropped.load() == 0);
+    };
+    // Sends `count` pings and takes turns until the reply ring holds `bytes` more. A block takes a bounded number
+    // of messages, so the answers to one batch can take several turns.
+    int pings = 0;
+    const auto pingFor = [&](uint32_t count, uint32_t bytes) {
+        const uint32_t full = used() + bytes;
+        for (uint32_t i = 0; i < count; ++i, ++pings) cell.send(restart_model::oldAsk());
+        for (int turns = 0; turns < 100 && used() < full; ++turns) turn();
+        REQUIRE(used() >= full);
+    };
+    // The first ping measures the room one answer takes in the reply ring.
+    const uint32_t empty = used();
+    pingFor(1, 1);
+    const uint32_t answer = used() - empty;
+    // Then batches, each answered in full before the next is sized, until fewer than a kilobyte is free.
+    while (used() + 1024 < SHM_PEER_REP_RING_SIZE) {
+        const uint32_t batch = std::clamp<uint32_t>((SHM_PEER_REP_RING_SIZE - 1024 - used()) / answer, 1, 128);
+        pingFor(batch, batch * answer);
     }
+    // And pings the old instance has been given and has not answered when the rebuild comes: the pass takes them
+    // from the plane, and no block runs before the rebuild.
+    for (int i = 0; i < 200; ++i, ++pings) cell.send(restart_model::oldAsk());
+    cell.delivered();
 
     const uint32_t before = cell.engine().generation();
     const auto swap = cell.happen();

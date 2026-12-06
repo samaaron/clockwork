@@ -59,9 +59,9 @@ public:
     // and tells it when its client has gone.
     void bindCore(ClockworkCore* core) override { if (mInner) mInner->bindCore(core); }
 
-    bool deliver(const uint8_t* data, uint32_t size, uint32_t token) override {
+    bool deliver(const uint8_t* data, uint32_t size, uint32_t token, uint64_t ntp) override {
         if (mFront && mFront->egress(data, size, token)) return true;
-        return mInner && mInner->deliver(data, size, token);
+        return mInner && mInner->deliver(data, size, token, ntp);
     }
 
 private:

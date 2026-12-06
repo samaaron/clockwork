@@ -23,7 +23,7 @@ public:
         : mOnReply(onReply) {}
 
     // A host that set no callback hears nothing.
-    bool deliver(const uint8_t* data, uint32_t size, uint32_t token) override {
+    bool deliver(const uint8_t* data, uint32_t size, uint32_t token, uint64_t /*ntp*/) override {
         if (!mOnReply || !*mOnReply) return false;
         (*mOnReply)(data, size, token);
         return true;

@@ -26,6 +26,9 @@ const SEG_MAGIC: u32 = 0x5C09_C00D; // shm_command_header::MAGIC: the command se
 const MESSAGE_MAGIC: u32 = 0xDEAD_BEEF; // ring/ring.h
 const PADDING_MAGIC: u32 = 0xBADD_CAFE;
 const MSG_HDR: usize = 16; // sizeof(Message)
+// A reply-ring frame's payload starts with the engine's time when it wrote the
+// reply (NTP 32.32, little-endian; REPLY_TIME_BYTES in ring.h). The OSC follows.
+const REPLY_TIME: usize = 8;
 
 // shm_command_header field byte offsets (all u32; see shm_segment.hpp): magic,
 // peer_offset (SEGMENT-relative), peer_header_bytes, the two ring sizes, then
@@ -54,6 +57,7 @@ const P_REP_DROPPED: usize = 36;
 const P_CMD_RING_SIZE: usize = 40;
 const P_REP_RING_SIZE: usize = 44;
 const P_REP_ROOM_WANTED: usize = 48;
+const P_REP_TIME_BYTES: usize = 52;
 const PLANE_HDR: usize = 64;
 
 // ── platform segment mapping ─────────────────────────────────────────────────
@@ -492,6 +496,12 @@ impl ShmPeer {
                 "plane geometry mismatch: header {cmd_size}/{rep_size} vs plane {p_cmd}/{p_rep}"
             ));
         }
+        // The plane gives the number of time bytes at the front of each reply
+        // frame. This reader takes off REPLY_TIME and no other number.
+        let p_time = seg.read_u32(plane + P_REP_TIME_BYTES);
+        if p_time as usize != REPLY_TIME {
+            return Err(format!("the plane's reply frames carry {p_time} time bytes; this client reads {REPLY_TIME}"));
+        }
         // The wake word: two u32 atomics, 4-aligned, inside the segment.
         let wake = seg.read_u32(HDR_WAKE_OFFSET) as usize;
         if wake % 4 != 0 || wake.checked_add(8).is_none_or(|e| e > seg.len) {
@@ -654,9 +664,10 @@ impl ShmPeer {
                 tail_a.store(head as i32, Ordering::Release);
                 break;
             }
+            // The OSC, after the engine's time. A frame with no OSC is passed over.
             let payload_size = (total - MSG_HDR as i64) as usize;
-            if payload_size > 0 {
-                f(&self.seg.read_bytes(self.rep_ring + ut as usize + MSG_HDR, payload_size));
+            if payload_size > REPLY_TIME {
+                f(&self.seg.read_bytes(self.rep_ring + ut as usize + MSG_HDR + REPLY_TIME, payload_size - REPLY_TIME));
             }
             tail_a.store(((ut + footprint) % sz) as i32, Ordering::Release);
         }

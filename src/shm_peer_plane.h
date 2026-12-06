@@ -45,6 +45,10 @@
  * the ownership fields and needs no liveness view of the peer: a dead peer
  * costs the host nothing.
  *
+ * A reply ring frame's payload is the engine's time when it wrote the reply
+ * (ring/ring.h, REPLY_TIME_BYTES) and then the OSC, as on the engine's out
+ * rings. The header gives the number of time bytes (rep_time_bytes).
+ *
  * Each command's frame carries the peer's token for it (0 for none). The host
  * drain passes it on with the command, and it comes back on the frames of the
  * reply ring that answer it. It is the peer's own number and decides nothing
@@ -95,13 +99,19 @@ struct alignas(8) ShmPeerPlaneHeader {
     // (shm_peer_reply_room, shm_peer_room_made).
     std::atomic<uint32_t> rep_room_wanted;
 
-    std::array<uint32_t, 3> _reserved;
+    // Geometry, host-written at segment create as the two sizes above are: the bytes of engine time at the front
+    // of each reply ring frame's payload (ring.h, REPLY_TIME_BYTES). A peer that reads another number refuses the
+    // plane.
+    uint32_t rep_time_bytes;
+
+    std::array<uint32_t, 2> _reserved;
 };
 static_assert(sizeof(ShmPeerPlaneHeader) == 64,
               "ShmPeerPlaneHeader must stay 64 bytes — the rings follow at fixed offsets");
 // The Rust peer (rust/clockwork-comms/src/shm.rs, P_*) reads these by offset.
 static_assert(offsetof(ShmPeerPlaneHeader, rep_tail) == 28 && offsetof(ShmPeerPlaneHeader, rep_dropped) == 36
-              && offsetof(ShmPeerPlaneHeader, rep_ring_size) == 44 && offsetof(ShmPeerPlaneHeader, rep_room_wanted) == 48,
+              && offsetof(ShmPeerPlaneHeader, rep_ring_size) == 44 && offsetof(ShmPeerPlaneHeader, rep_room_wanted) == 48
+              && offsetof(ShmPeerPlaneHeader, rep_time_bytes) == 52,
               "the Rust peer's plane offsets");
 
 constexpr uint32_t SHM_PEER_PLANE_TOTAL_SIZE =
@@ -123,6 +133,7 @@ inline uint8_t* shm_peer_rep_ring(ShmPeerPlaneHeader* h) {
 inline void shm_peer_plane_init(ShmPeerPlaneHeader* h) {
     h->cmd_ring_size = SHM_PEER_CMD_RING_SIZE;
     h->rep_ring_size = SHM_PEER_REP_RING_SIZE;
+    h->rep_time_bytes = REPLY_TIME_BYTES;
 }
 
 // Peer side: claim the plane. Returns the new generation. See the attach

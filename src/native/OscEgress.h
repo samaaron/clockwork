@@ -72,7 +72,7 @@ public:
     // ── Gateway side: deliver (only the NRT gateway calls these) ──────────────
     // Drain handler for one egress frame (OUT or NRT-out): /clockwork/debug
     // to onDebug, the interceptor, else the transport.
-    void dispatchEgress(uint32_t token, const uint8_t* osc, uint32_t oscLen);
+    void dispatchEgress(uint32_t token, uint64_t ntp, const uint8_t* osc, uint32_t oscLen);
     // Optional pre-dispatch hook; returns true to swallow the message.
     void setInterceptor(std::function<bool(const uint8_t*, uint32_t)> fn) { mInterceptor = std::move(fn); }
     // A debug line, to the host's log (onDebug).

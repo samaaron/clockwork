@@ -1075,6 +1075,8 @@ public:
                 throw std::runtime_error("Shared memory wake word outside the segment");
             auto* base = static_cast<uint8_t*>(handle_.ptr);
             peer_         = reinterpret_cast<ShmPeerPlaneHeader*>(base + header->peer_offset);
+            if (peer_->rep_time_bytes != REPLY_TIME_BYTES)
+                throw std::runtime_error("Shared memory peer plane's reply frames are not ones this build reads");
             assets_       = base + header->assets_offset;
             assets_size_  = header->assets_size;
             returns_      = base + header->returns_offset;

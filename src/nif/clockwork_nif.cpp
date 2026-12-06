@@ -155,7 +155,7 @@ public:
 
     // To every registered pid: each is the one client's own receiver, and a
     // frame missed the client when it missed any of them.
-    bool deliver(const uint8_t* data, uint32_t size, uint32_t /*token*/) override {
+    bool deliver(const uint8_t* data, uint32_t size, uint32_t /*token*/, uint64_t /*ntp*/) override {
         return mSubs->deliverOscReply(data, size).missed == 0;
     }
 private:

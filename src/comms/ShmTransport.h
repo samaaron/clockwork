@@ -49,11 +49,11 @@ public:
     }
 
     // ── IOscTransport ──────────────────────────────────────────────────────────
-    bool deliver(const uint8_t* data, uint32_t size, uint32_t token) override { return writeReply(data, size, token); }
+    bool deliver(const uint8_t* data, uint32_t size, uint32_t token, uint64_t ntp) override { return writeReply(data, size, token, ntp); }
 private:
     // Write one packet into the reply ring; drop when unbound, drop + count
     // (rep_dropped) when full.
-    bool writeReply(const uint8_t* data, uint32_t size, uint32_t token);
+    bool writeReply(const uint8_t* data, uint32_t size, uint32_t token, uint64_t ntp);
     // Points at the engine's plane slot; bound (main thread) after the egress
     // drain thread is already running, so the pointer itself is atomic.
     std::atomic<std::atomic<ShmPeerPlaneHeader*>*> mPlaneSlot{nullptr};

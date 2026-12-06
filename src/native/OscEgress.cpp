@@ -102,7 +102,7 @@ void OscEgress::debug(const char* text, uint32_t len) {
 
 // ── Gateway side: dispatch one framed message to the transport / onDebug ─────
 
-void OscEgress::dispatchEgress(uint32_t token, const uint8_t* osc, uint32_t oscLen) {
+void OscEgress::dispatchEgress(uint32_t token, uint64_t ntp, const uint8_t* osc, uint32_t oscLen) {
     // Engine pre-dispatch hook. It may consume the message by answering
     // true; the engine's current hook inspects nothing and never does.
     if (mInterceptor && mInterceptor(osc, oscLen)) return;
@@ -112,7 +112,7 @@ void OscEgress::dispatchEgress(uint32_t token, const uint8_t* osc, uint32_t oscL
     const std::function<void(const std::string&)> onDebug =
         [this](const std::string& s) { deliverDebug(s.data(), static_cast<uint32_t>(s.size())); };
     clockwork_egress_count_undelivered(
-        mCore, clockwork_route_egress(*mTransport, token, osc, oscLen, onDebug));
+        mCore, clockwork_route_egress(*mTransport, token, ntp, osc, oscLen, onDebug));
 }
 
 
