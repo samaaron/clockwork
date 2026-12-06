@@ -631,6 +631,53 @@ TEST_CASE("client abi: a copy holds the parameter table when asked, whole or mar
     clockwork_client_close(c);
 }
 
+// The engine's metrics count the messages sent to it and their bytes (osc_out_messages_sent, osc_out_bytes_sent).
+// clockwork_client_send and clockwork_client_send_commit keep the count, as clockwork_client_poll keeps the count of
+// the replies it takes. So every host that sends through the client is counted, and none counts for itself: an
+// embedder, the host of a sandboxed engine, a worklet, and ClockworkEngine::ingest, which sends through the client.
+TEST_CASE("client abi: a message sent is counted in the engine's metrics once, and one the ring refuses is not", "[client][abi][metrics]") {
+    Engine e;
+    ClockworkStatus st = CLOCKWORK_E_ARG;
+    ClockworkClient* c = openInProcess(e, &st);
+    REQUIRE(st == CLOCKWORK_OK);
+    const PerformanceMetrics& m = e.engine.getMetrics();
+    const auto messages = [&] { return m.osc_out_messages_sent.load(std::memory_order_relaxed); };
+    const auto bytes = [&] { return m.osc_out_bytes_sent.load(std::memory_order_relaxed); };
+    const uint32_t messagesBefore = messages(), bytesBefore = bytes();
+
+    // To the in ring.
+    const auto ping = osc_test::message("/dummy/ping");
+    REQUIRE(clockwork_client_send(c, ping.ptr(), ping.size(), 0) == CLOCKWORK_OK);
+    CHECK(messages() - messagesBefore == 1u);
+    CHECK(bytes() - bytesBefore == ping.size());
+
+    // To the in ring through a reservation.
+    uint8_t* room = clockwork_client_send_begin(c, ping.size(), &st);
+    REQUIRE(room != nullptr);
+    std::memcpy(room, ping.ptr(), ping.size());
+    REQUIRE(clockwork_client_send_commit(c, ping.size(), 0) == CLOCKWORK_OK);
+    CHECK(messages() - messagesBefore == 2u);
+    CHECK(bytes() - bytesBefore == 2u * ping.size());
+
+    // One of clockwork's verbs, which goes to the control ring while the engine serves it.
+    const auto sync = osc_test::message(CLOCKWORK_SYS("sync"), 7);
+    REQUIRE(clockwork_client_send(c, sync.ptr(), sync.size(), 0) == CLOCKWORK_OK);
+    CHECK(messages() - messagesBefore == 3u);
+    CHECK(bytes() - bytesBefore == 2u * ping.size() + sync.size());
+
+    // A message the ring can never hold is refused, and is not counted.
+    const auto over = messageOfBytes(clockwork::kDefaultLayout.profile.in_ring_bytes);
+    REQUIRE(clockwork_client_send(c, over.ptr(), over.size(), 0) == CLOCKWORK_E_TOO_BIG);
+    CHECK(messages() - messagesBefore == 3u);
+
+    // The engine's entry for its host's messages sends through the client: counted once.
+    REQUIRE(e.engine.ingest(ping.ptr(), ping.size(), 0) == CLOCKWORK_OK);
+    CHECK(messages() - messagesBefore == 4u);
+    CHECK(bytes() - bytesBefore == 3u * ping.size() + sync.size());
+
+    clockwork_client_close(c);
+}
+
 // A host that cannot make a copy when one is requested returns the latest copy it made (a sandboxed engine does), so
 // a reader can be returned one copy twice. The serial is how the reader tells.
 TEST_CASE("client abi: a copy's serial counts the copies made through its handle, from 1", "[client][abi][copy]") {

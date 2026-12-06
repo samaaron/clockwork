@@ -1880,16 +1880,9 @@ ClockworkStatus ClockworkEngine::ingest(const uint8_t* data, uint32_t size, uint
     const ClockworkStatus status = client ? clockwork_client_send(client, data, size, originToken)
                                           : CLOCKWORK_E_CLOSED;
     const bool written = status == CLOCKWORK_OK;
-    if (mMetrics) {
-        if (written) {
-            mMetrics->osc_out_messages_sent.fetch_add(1, std::memory_order_relaxed);
-            mMetrics->osc_out_bytes_sent.fetch_add(size, std::memory_order_relaxed);
-        } else {
-            // Backpressure / oversize frame / no instance: the message is
-            // gone — count it as a drop, never as sent.
-            mMetrics->messages_dropped.fetch_add(1, std::memory_order_relaxed);
-        }
-    }
+    // clockwork_client_send counts a message it wrote (osc_out_messages_sent, osc_out_bytes_sent). One it refused
+    // (backpressure, an oversize frame, no instance) is gone: counted here as a drop, never as sent.
+    if (mMetrics && !written) mMetrics->messages_dropped.fetch_add(1, std::memory_order_relaxed);
     if (!written) noteRefusedIn(data, size, clockwork_client_status_text(status));
     // No guest instance to take it: refuse it to the sender with the
     // standard refusal, so a transport's peer and an in-process caller get

@@ -29,6 +29,7 @@
 #include <cstring>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 // Defined in src/sandbox/sandbox_imports.c. wasm2c declares it in the generated module header, which tests don't include.
@@ -523,6 +524,45 @@ TEST_CASE("sandbox: a second request for STATE gets the newest copy with the sta
     REQUIRE(copy(0) > 0u);
     CHECK(header.state_bytes > 0u);
     CHECK(header.serial != newest);
+}
+
+// The host of a sandboxed engine sends with clockwork_client_send(), which queues the message. clockwork_tick() passes
+// it to the module's clockwork_client_send(), which writes it to the engine's ring and counts it in the engine's
+// metrics (osc_out_messages_sent, osc_out_bytes_sent). A reader has those in a copy's state. The plugin's page shows
+// them as the messages sent to the engine.
+TEST_CASE("sandbox: a message the host sends is counted in the engine's metrics", "[sandbox]") {
+    Handle e;
+    REQUIRE(e.h != nullptr);
+    ClockworkClient* c = clockwork_embed_client(e.h);
+    std::vector<uint8_t> bytes(4u << 20);
+    // The two counters, from the state in the copy made after a block: request it, render, take it.
+    const auto sent = [&]() -> std::pair<uint32_t, uint32_t> {
+        clockwork_client_copy(c, CLOCKWORK_COPY_STATE, nullptr, 0, bytes.data(), static_cast<uint32_t>(bytes.size()));
+        render(e.h, 64, 64);
+        const uint32_t n = clockwork_client_copy(c, 0, nullptr, 0, bytes.data(), static_cast<uint32_t>(bytes.size()));
+        ClockworkCopyHeader header {};
+        REQUIRE(n >= sizeof header + sizeof(ClockworkCopyState) + sizeof(ClockworkArenaHeader));
+        std::memcpy(&header, bytes.data(), sizeof header);
+        REQUIRE(header.state_bytes > 0u);
+        // The arena's bytes from its start follow the state's four words: its header, then the region.
+        const uint8_t* arena = bytes.data() + sizeof header + sizeof(ClockworkCopyState);
+        ClockworkArenaHeader table {};
+        std::memcpy(&table, arena, sizeof table);
+        const ClockworkArenaEntry* metrics = clockwork_arena_find(&table, CLOCKWORK_ARENA_CLOCKWORK_METRICS);
+        REQUIRE(metrics != nullptr);
+        uint32_t words[11] = {};
+        std::memcpy(words, arena + metrics->offset, sizeof words);
+        return { words[9], words[10] };   // oscOutMessagesSent, oscOutBytesSent (metrics_schema.h)
+    };
+
+    const auto before = sent();
+    const auto ping = osc_test::message("/dummy/ping");
+    for (uint32_t token = 1; token <= 3; ++token)
+        REQUIRE(clockwork_client_send(c, ping.ptr(), ping.size(), token) == CLOCKWORK_OK);
+    render(e.h, 64, 64);
+    const auto after = sent();
+    CHECK(after.first - before.first == 3u);
+    CHECK(after.second - before.second == 3u * ping.size());
 }
 
 extern "C" int clockwork_test_reserve(uint64_t initial_pages, uint64_t max_pages);

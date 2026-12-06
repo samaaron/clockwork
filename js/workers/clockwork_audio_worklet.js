@@ -601,22 +601,6 @@ class ClockworkProcessor extends AudioWorkletProcessor {
         return new Uint32Array(this.metricsView);
     }
 
-    // Record OSC message received (for postMessage mode metrics).
-    // In PM mode, we track what the worklet receives since there's no shared memory.
-    recordOscReceived(byteLength) {
-        if (!this.metricsView) return;
-
-        if (this.mode === 'sab') {
-            // SAB mode: use atomic operations
-            Atomics.add(this.metricsView, MetricsOffsets.OSC_OUT_MESSAGES_SENT, 1);
-            Atomics.add(this.metricsView, MetricsOffsets.OSC_OUT_BYTES_SENT, byteLength);
-        } else {
-            // PM mode: direct increment (single-threaded context)
-            this.metricsView[MetricsOffsets.OSC_OUT_MESSAGES_SENT]++;
-            this.metricsView[MetricsOffsets.OSC_OUT_BYTES_SENT] += byteLength;
-        }
-    }
-
     // Record an inbound OSC message dropped at the IN ring (ring full),
     // into the same counter the native engine's ingest uses for ingress
     // drops (messages_dropped), so the loss appears in metrics snapshots.
@@ -737,14 +721,10 @@ class ClockworkProcessor extends AudioWorkletProcessor {
             if (data.type === 'osc') {
                 if (this.mode === 'postMessage') {
                     // Write OSC message directly to ring buffer (no allocation
-                    // in process()). Count it as received only if it landed;
-                    // a full ring counts as a drop instead.
-                    if (data.oscData) {
-                        if (this.writeOscToRingBuffer(data.oscData, data.sourceId ?? 0)) {
-                            this.recordOscReceived(data.oscData.byteLength);
-                        } else {
-                            this.recordOscDropped();
-                        }
+                    // in process()). clockwork_client_send counts one that
+                    // landed (oscOutMessagesSent); a full ring is a drop.
+                    if (data.oscData && !this.writeOscToRingBuffer(data.oscData, data.sourceId ?? 0)) {
+                        this.recordOscDropped();
                     }
                 }
                 return;
@@ -763,12 +743,10 @@ class ClockworkProcessor extends AudioWorkletProcessor {
                         if (e.data.type === 'osc' && e.data.oscData) {
                             // Write OSC message directly to ring buffer (no
                             // allocation in process()). sourceId comes from the
-                            // message or the port's assignment. As above: only
-                            // a landed write counts as received.
+                            // message or the port's assignment. As above: a
+                            // write that did not land is a drop.
                             const msgSourceId = e.data.sourceId ?? this.portSourceIds.get(port) ?? 0;
-                            if (this.writeOscToRingBuffer(e.data.oscData, msgSourceId)) {
-                                this.recordOscReceived(e.data.oscData.byteLength);
-                            } else {
+                            if (!this.writeOscToRingBuffer(e.data.oscData, msgSourceId)) {
                                 this.recordOscDropped();
                             }
                         }

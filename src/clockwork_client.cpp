@@ -151,6 +151,16 @@ ClockworkStatus readTable(const uint8_t* base, uint32_t bytes, ShmReaderLayout& 
     return ShmReaderLayout::from_arena(base, bytes, L, &why) ? CLOCKWORK_OK : CLOCKWORK_E_ARG;
 }
 
+// Counts a message this handle wrote to the in ring or the control ring, in the engine's metrics. They are in the
+// arena so that an observer outside this process reads them, which is why clockwork_client_poll counts the replies
+// it takes there too. A peer's message is not counted here: the engine counts it when its pass moves the message
+// from the peer's command ring into the in ring.
+void countSent(const ClientImpl* c, uint32_t bytes) {
+    auto* pm = reinterpret_cast<PerformanceMetrics*>(c->base + c->L.metrics_offset);
+    pm->osc_out_messages_sent.fetch_add(1, std::memory_order_relaxed);
+    pm->osc_out_bytes_sent.fetch_add(bytes, std::memory_order_relaxed);
+}
+
 } // namespace
 
 extern "C" {
@@ -418,7 +428,10 @@ ClockworkStatus clockwork_client_send(ClockworkClient* handle,
             c->L.control_ring_size - CONTROL_RING_HEADER_SIZE,
             &ctl->head, &ctl->tail, &ctl->sequence, &ctl->write_lock,
             osc, bytes, token);
-        if (ok) clockwork_control_wake(c->core);   // the pass that drains it (lanes.h)
+        if (ok) {
+            countSent(c, bytes);
+            clockwork_control_wake(c->core);   // the pass that drains it (lanes.h)
+        }
         return ok ? CLOCKWORK_OK : CLOCKWORK_E_FULL;
     }
 
@@ -428,7 +441,7 @@ ClockworkStatus clockwork_client_send(ClockworkClient* handle,
     // client in another process reads the same word.
     switch (in_ring_write(c->base, c->base + c->L.in_ring_offset, c->L.in_ring_size,
                           c->control(), osc, bytes, token)) {
-        case InRingWrite::Written:    return CLOCKWORK_OK;
+        case InRingWrite::Written:    countSent(c, bytes); return CLOCKWORK_OK;
         case InRingWrite::NoInstance: return CLOCKWORK_E_NO_INSTANCE;
         case InRingWrite::TooBig:     return CLOCKWORK_E_TOO_BIG;
         case InRingWrite::Unfilled:   return CLOCKWORK_E_ARG;   // a message of no bytes
@@ -522,6 +535,7 @@ ClockworkStatus clockwork_client_send_commit(ClockworkClient* handle,
         &c->control()->in_head, &c->control()->in_sequence,
         &c->control()->in_write_lock, c->pending, bytes, token);
     c->pending = {};
+    countSent(c, bytes);
     return CLOCKWORK_OK;
 }
 
