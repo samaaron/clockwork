@@ -29,8 +29,18 @@
 namespace {
 // The engine's arena (clockwork_lanes_base).
 uint8_t* arenaBase(const engine_test::Engine& e) { return static_cast<uint8_t*>(clockwork_lanes_base(e.engine.core())); }
+
+// The offset of the first byte in [from, to) at which `a` and `b` differ, or -1 when they are the same there.
+int64_t firstDifference(const uint8_t* a, const uint8_t* b, uint32_t from, uint32_t to) {
+    for (uint32_t at = from; at < to; ++at)
+        if (a[at] != b[at]) return at;
+    return -1;
+}
 }
 
+#include <algorithm>
+#include <atomic>
+#include <mutex>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -707,7 +717,12 @@ TEST_CASE("client abi: a copy requested with the state holds every byte up to th
     // For a reader that keeps a block the size of the arena and reads it as a reader of the arena in place does
     // (clockwork_client.h, "Copies"). The scope and tap rings are left out: a reader takes those as windows. So are
     // the guest's private regions, which follow its window.
-    Engine e;
+    //
+    // Every byte is compared with the engine's memory, so nothing may write that memory meanwhile. The host
+    // drives this engine's control, so the engine starts no thread for it; the host's thread is stopped
+    // here, and no block is rendered.
+    Engine e([](ClockworkEngine::Config& cfg) { cfg.hostDrivesControl = true; });
+    e.hostControl.stop();
     ClockworkStatus st = CLOCKWORK_E_ARG;
     ClockworkClient* c = openInProcess(e, &st);
     REQUIRE(st == CLOCKWORK_OK);
@@ -752,10 +767,10 @@ TEST_CASE("client abi: a copy requested with the state holds every byte up to th
     std::memcpy(block.data(), runs, s.audio_offset);
     std::memcpy(block.data() + L.audio_end, runs + ((s.audio_offset + 7u) & ~7u), after);
 
-    // The block reads as the arena in place: nothing has run since the copy, so every byte before the audio streams
-    // and from their end to the end of the guest's window is the arena's.
-    CHECK(std::memcmp(block.data(), arena, SCOPE_START) == 0);
-    CHECK(std::memcmp(block.data() + L.audio_end, arena + L.audio_end, after) == 0);
+    // The block reads as the arena in place: every byte before the audio streams, and every byte from their end to
+    // the end of the guest's window. A failure gives the offset of the first byte that differs.
+    CHECK(firstDifference(block.data(), arena, 0, SCOPE_START) == -1);
+    CHECK(firstDifference(block.data(), arena, L.audio_end, L.guest_public_end) == -1);
     // The guest's window is in it, at its place.
     ClockworkRegion window{};
     REQUIRE(clockwork_client_region(c, CLOCKWORK_REGION_WINDOW, &window) == CLOCKWORK_OK);
@@ -795,6 +810,65 @@ TEST_CASE("client abi: a copy requested with the state holds every byte up to th
 // thread go on writing the metrics the copy reads. Under the thread sanitizer
 // this is the case that says the copy reads them as they are written, a word
 // at a time; without it, it says only that a copy can be taken meanwhile.
+TEST_CASE("client abi: a reader of copies made while the engine's threads run gets every reply once",
+          "[client][abi][copy][state]") {
+    // A native engine runs several threads. The one that takes the replies off the rings stores a ring's cursor
+    // each time it takes one, at times the thread making a copy does not choose. So a copy reads the engine's words
+    // as words, and the rings' cursors before the rings' storage (clockwork_client.h, "Copies").
+    //
+    // A reader keeps one block, writes each copy's two runs into it at their offsets, and reads the block as the
+    // arena. Here the reader is a client opened on the block, with a tap on the block's egress. Each round sends a
+    // ping and renders a block, so the engine's thread is taking the pong off the live ring while the round's copy
+    // is made. The tap must give every pong once, whatever that thread has done to the cursors.
+    Engine e;
+    ClockworkStatus st = CLOCKWORK_E_ARG;
+    ClockworkClient* c = openInProcess(e, &st);
+    REQUIRE(st == CLOCKWORK_OK);
+    const clockwork::Layout& L = clockwork::kDefaultLayout;
+    const uint32_t size = clockwork_client_copy_bytes(c, CLOCKWORK_COPY_STATE, nullptr, 0);
+    REQUIRE(size > 0);
+    std::vector<uint8_t> out(size);
+    std::vector<uint8_t> block(L.arena_bytes, 0);
+    // One copy, written into the block.
+    const auto take = [&] {
+        REQUIRE(clockwork_client_copy(c, CLOCKWORK_COPY_STATE, nullptr, 0, out.data(), size) > 0);
+        ClockworkCopyState s{};
+        std::memcpy(&s, out.data() + sizeof(ClockworkCopyHeader), sizeof s);
+        REQUIRE(s.arena_bytes == L.arena_bytes);
+        const uint32_t after = s.audio_offset + s.audio_bytes;
+        const uint8_t* const runs = out.data() + sizeof(ClockworkCopyHeader) + sizeof s;
+        std::memcpy(block.data(), runs, s.audio_offset);
+        std::memcpy(block.data() + after, runs + ((s.audio_offset + 7u) & ~7u), s.state_end - after);
+    };
+    take();
+    ClockworkClient* reader = clockwork_client_open_memory(block.data(), L.arena_bytes, &st);
+    REQUIRE(st == CLOCKWORK_OK);
+    ClockworkClientTap* tap = clockwork_client_tap_open(reader, CLOCKWORK_REGION_EGRESS, &st);
+    REQUIRE(st == CLOCKWORK_OK);
+
+    const auto ping = osc_test::message("/dummy/ping");
+    const int rounds = 40;
+    int pongs = 0;
+    const auto readBlock = [&] {
+        ClockworkClientMessage messages[8];
+        for (uint32_t n = clockwork_client_tap_poll(tap, messages, 8); n > 0; n = clockwork_client_tap_poll(tap, messages, 8))
+            for (uint32_t i = 0; i < n; ++i)
+                if (messages[i].length >= 12 && std::memcmp(messages[i].bytes, "/dummy/pong", 12) == 0) ++pongs;
+    };
+    for (int round = 0; round < rounds; ++round) {
+        REQUIRE(clockwork_client_send(c, ping.ptr(), ping.size(), 0) == CLOCKWORK_OK);
+        e.engine.pumpAudioBlock();
+        take();
+        readBlock();
+        INFO("after round " << round);
+        REQUIRE(pongs == round + 1);   // the block that took the ping answered it, and the copy made next holds the pong
+    }
+    CHECK(clockwork_client_tap_missed(tap) == 0);
+    clockwork_client_tap_close(tap);
+    clockwork_client_close(reader);
+    clockwork_client_close(c);
+}
+
 TEST_CASE("client abi: a copy is taken while the engine goes on counting", "[client][abi][copy][threads]") {
     Engine e;
     ClockworkStatus st = CLOCKWORK_E_ARG;

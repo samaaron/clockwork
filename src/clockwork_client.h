@@ -771,13 +771,18 @@ ClockworkStatus clockwork_client_scope_shape(ClockworkClient* c, ClockworkScopeS
  *   a window per want       a ClockworkCopyWindow, then frames * channels
  *                           floats, interleaved
  *
- * The state's runs are copied as they lie, so a host makes a copy with the
- * state on the engine's thread, between two blocks, where a sandbox and a
- * worklet make their copies: every region is then as it was at one moment.
- * Made on another thread while the engine renders, such a copy reads
- * regions as the engine writes them, and the parameter table in it can be
- * half of one generation and half of the next. The other parts and the
- * windows can be requested from any thread.
+ * A host makes a copy with the state on the engine's thread, between two
+ * blocks, where a sandbox and a worklet make their copies: every region a
+ * block writes is then as it was at one moment. An engine's other threads
+ * and its clients still store its words meanwhile (a ring's cursors when a
+ * message is written or taken, the metrics), so the copy reads those as
+ * words, and before the rings' storage: every message the copy's cursors
+ * give a reader is whole in the copy. The bytes at and after a ring's head
+ * may be part of a message still being written, and a reader of a ring
+ * never reads those. Made on another thread while the engine renders, such
+ * a copy reads regions as the engine writes them, and the parameter table
+ * in it can be half of one generation and half of the next. The other parts
+ * and the windows can be requested from any thread.
  *
  * A host that cannot make a copy when one is requested returns the latest
  * copy it has made, and makes the next with this request's parts and wants.

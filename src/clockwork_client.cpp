@@ -27,10 +27,12 @@
 #include "shm_tap_stream.hpp"
 #include "params/clockwork_params.h"   // ClockworkParamsHeader: the copy of the table
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstring>
+#include <iterator>
 #include <memory>
 #include <new>
 #include <vector>
@@ -996,15 +998,60 @@ uint32_t statePartBytes(const ClockworkCopyState& s) {
 // A region of the engine's 32-bit words into `to`, each read with an atomic
 // load: the engine writes them as atomics while it runs, so a copy taken
 // meanwhile reads each one whole. What is past the last whole word is
-// copied as it lies.
-void copyWords(uint8_t* to, const uint8_t* from, uint32_t bytes) {
+// copied as it lies, and so is a region that does not start on a word
+// boundary: the engine's words all do.
+void copyWords(uint8_t* to, const uint8_t* from, uint32_t bytes, std::memory_order order = std::memory_order_relaxed) {
+    if (reinterpret_cast<uintptr_t>(from) % alignof(std::atomic<uint32_t>) != 0) {
+        std::memcpy(to, from, bytes);
+        return;
+    }
     const auto* words = reinterpret_cast<const std::atomic<uint32_t>*>(from);
     const uint32_t whole = bytes / 4u;
     for (uint32_t i = 0; i < whole; ++i) {
-        const uint32_t v = words[i].load(std::memory_order_relaxed);
+        const uint32_t v = words[i].load(order);
         std::memcpy(to + i * 4u, &v, sizeof v);
     }
     std::memcpy(to + whole * 4u, from + whole * 4u, bytes - whole * 4u);
+}
+
+// One run of a copy's state part: the arena's bytes [from, from + bytes), to `to`.
+//
+// The engine's threads store its words as it runs: a ring's cursors when a message is written or taken, the
+// metrics, the control ring. Those are read as words, with acquire loads, and first. The storage of the three
+// message rings and the guest's window are bytes, and are copied after, as they lie. A ring's head is therefore
+// read before the bytes it covers: every message the copy's cursors give a reader is whole in the copy. The bytes
+// at and after a head may be part of a message a client is still writing, and a reader of a ring never reads
+// those.
+void copyStateRun(const ClientImpl* c, uint8_t* to, uint32_t from, uint32_t bytes) {
+    static constexpr uint32_t kAsBytes[] = { CLOCKWORK_ARENA_CLOCKWORK_IN_RING, CLOCKWORK_ARENA_CLOCKWORK_RT_OUT_RING,
+                                             CLOCKWORK_ARENA_CLOCKWORK_NRT_OUT_RING, CLOCKWORK_ARENA_GUEST_WINDOW };
+    struct Range { uint32_t at, end; };
+    Range asBytes[std::size(kAsBytes)];
+    uint32_t count = 0;
+    const auto* h = reinterpret_cast<const ClockworkArenaHeader*>(c->base);
+    const uint64_t end = uint64_t(from) + bytes;
+    for (const uint32_t id : kAsBytes) {
+        const ClockworkArenaEntry* e = clockwork_arena_find(h, id);
+        if (!e) continue;
+        // The part of the region in this run, on word boundaries: the words either side of it are read as words.
+        const uint64_t at = std::max<uint64_t>((uint64_t(e->offset) + 3u) & ~uint64_t(3), from);
+        const uint64_t stop = std::min<uint64_t>((uint64_t(e->offset) + e->bytes) & ~uint64_t(3), end);
+        if (at < stop) asBytes[count++] = { uint32_t(at), uint32_t(stop) };
+    }
+    std::sort(asBytes, asBytes + count, [](const Range& a, const Range& b) { return a.at < b.at; });
+    uint32_t at = from;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (asBytes[i].at < at) continue;   // two regions that overlap: the second is read with the words
+        copyWords(to + (at - from), c->base + at, asBytes[i].at - at, std::memory_order_acquire);
+        at = asBytes[i].end;
+    }
+    copyWords(to + (at - from), c->base + at, uint32_t(end) - at, std::memory_order_acquire);
+    at = from;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (asBytes[i].at < at) continue;
+        std::memcpy(to + (asBytes[i].at - from), c->base + asBytes[i].at, asBytes[i].end - asBytes[i].at);
+        at = asBytes[i].end;
+    }
 }
 
 // The parameter table into `to`, as it stood at one generation: the copy again while a define moved the word
@@ -1143,15 +1190,21 @@ uint32_t clockwork_client_copy(ClockworkClient* handle, uint32_t parts,
         at += align8(h.params_bytes);
     }
     if (parts & CLOCKWORK_COPY_STATE) {
-        // Both runs as they lie. A host requests the state on the engine's thread (clockwork_client.h, "Copies"),
-        // where nothing is written meanwhile.
+        // Both runs, each at its length and then the zeros to the next 8-byte boundary. A host requests the state
+        // on the engine's thread, between two blocks (clockwork_client.h, "Copies"): nothing a block writes moves
+        // meanwhile. The engine's other threads still store its words, and copyStateRun reads those as words.
         const ClockworkCopyState s = stateRanges(c);
         const uint32_t after = s.audio_offset + s.audio_bytes;
         h.state_bytes = statePartBytes(s);
         std::memcpy(base + at, &s, sizeof s);
         at += sizeof s;
-        put(c->base, s.audio_offset);
-        put(c->base + after, s.state_end - after);
+        auto putRun = [&](uint32_t from, uint32_t n) {
+            copyStateRun(c, base + at, from, n);
+            std::memset(base + at + n, 0, align8(n) - n);
+            at += align8(n);
+        };
+        putRun(0, s.audio_offset);
+        putRun(after, s.state_end - after);
     }
     for (uint32_t i = 0; i < count; ++i) {
         ClockworkCopyWindow w{};
