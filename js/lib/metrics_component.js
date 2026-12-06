@@ -18,7 +18,7 @@
 
 const HEADROOM_UNSET = 0xFFFFFFFF;
 
-import { rowPlatform } from './metrics_schema.js';
+import { panelRows } from './metrics_schema.js';
 
 function formatBytes(bytes) {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
@@ -88,13 +88,16 @@ class ClockworkMetrics extends HTMLElement {
   #cells = [];     // { offset, format, el, prev } — flat binding array
   #bars = [];      // { usedOffset, peakOffset, capacityOffset, fillEl, peakEl, labelEl, prevUsed, prevPeak, prevCap }
   #built = false;
+  #builtElsewhere = false;   // the panels are the ones for a client in copies mode (a host's engine)
 
   /**
    * Build DOM from schema. Called automatically on first connect,
    * or can be called with a Clockwork class to show placeholder panels before boot.
    * @param {Function} ClockworkClass - The Clockwork class (for static getMetricsSchema)
+   * @param {Object} [options]
+   * @param {boolean} [options.engineElsewhere=false] - Build the panels for a client in copies mode
    */
-  buildFromSchema(ClockworkClass) {
+  buildFromSchema(ClockworkClass, { engineElsewhere = false } = {}) {
     const schema = ClockworkClass.getMetricsSchema();
     const metrics = schema.metrics;
     const layout = schema.layout;
@@ -104,9 +107,9 @@ class ClockworkMetrics extends HTMLElement {
     this.#bars = [];
 
     for (const panel of layout.panels) {
-      // One layout serves every panel; this one shows what a browser has
-      // (rowPlatform: a native-only field or a native stat is not written here).
-      const rows = panel.rows.filter((row) => rowPlatform(row, schema) !== 'native');
+      // One layout serves every panel; this one shows the rows something
+      // writes for this page (panelRows).
+      const rows = panelRows(panel, schema, { engineElsewhere });
       if (rows.length === 0) continue;
       const panelEl = document.createElement('div');
       panelEl.className = 'ssm-panel' + (panel.class ? ` ssm-panel--${panel.class}` : '');
@@ -128,6 +131,7 @@ class ClockworkMetrics extends HTMLElement {
     }
 
     this.#built = true;
+    this.#builtElsewhere = engineElsewhere;
   }
 
   /**
@@ -140,8 +144,11 @@ class ClockworkMetrics extends HTMLElement {
     this.disconnect();
     this.#sonic = sonic;
 
-    if (!this.#built) {
-      this.buildFromSchema(sonic.constructor);
+    // A client in copies mode reads a host's engine, and the panels differ
+    // (panelRows): build them for this client's kind.
+    const engineElsewhere = sonic.mode === 'copies';
+    if (!this.#built || engineElsewhere !== this.#builtElsewhere) {
+      this.buildFromSchema(sonic.constructor, { engineElsewhere });
     }
 
     // Start update loop

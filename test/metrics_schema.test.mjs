@@ -29,7 +29,7 @@ import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
 import { renderHeader, renderRust } from "../scripts/gen-metrics-schema-header.mjs";
-import { METRICS_SCHEMA, rowPlatform } from "../js/lib/metrics_schema.js";
+import { METRICS_SCHEMA, rowPlatform, panelRows } from "../js/lib/metrics_schema.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const headerPath = join(here, "..", "src", "metrics_schema.h");
@@ -124,4 +124,24 @@ test("one layout for every panel: a row shows where something writes what it rea
     const where = new Set(panel.rows.map((r) => rowPlatform(r)));
     assert.ok(where.size > 0, `panel '${panel.title}' has no rows`);
   }
+});
+
+test("a page that reads a host's engine draws only the rows every engine writes", () => {
+  // <clockwork-metrics> draws the rows panelRows returns. A page with the engine in it (shared-memory and
+  // postMessage modes) draws the rows a browser's engine writes. A page in copies mode reads a host's engine: that
+  // engine has no AudioContext and no worklet, so nothing writes a web-only field, and the copies do not carry the
+  // native stats.
+  const panel = (title) => METRICS_SCHEMA.layout.panels.find((p) => p.title === title);
+  const labels = (title, options) => panelRows(panel(title), METRICS_SCHEMA, options).map((r) => r.label);
+  const elsewhere = { engineElsewhere: true };
+  assert.deepEqual(labels("AudioWorklet"), ["health", "glitches", "latency", "WASM errors"]);
+  assert.deepEqual(labels("AudioWorklet", elsewhere), [], "each of its rows reads a web-only field");
+  assert.deepEqual(labels("Audio"), ["clockwork", "rate", "block", "channels"]);
+  assert.deepEqual(labels("Audio", elsewhere), labels("Audio"), "every engine writes these");
+  assert.deepEqual(labels("OSC In"), ["received", "bytes", "dropped", "corrupted"]);
+  assert.deepEqual(labels("OSC In", elsewhere), ["received", "bytes", "corrupted"], "the page's worklet counts 'dropped'");
+  assert.deepEqual(labels("Clock"), ["tempo", "beat", "phase", "playing"], "'peers' is a native panel's");
+  assert.deepEqual(labels("Clock", elsewhere), ["tempo", "beat", "phase", "playing"]);
+  assert.deepEqual(labels("Device"), [], "a native panel's");
+  assert.deepEqual(labels("Device", elsewhere), []);
 });

@@ -17,7 +17,8 @@
  * fields marked `webOnly: true` have no native writer (a browser's, or the
  * JS client's own). One layout serves every panel: a row that reads a
  * native-only field or a native stat is shown natively only, one that reads
- * a web-only field on the web only (rowPlatform below).
+ * a web-only field on the web only (rowPlatform below). A page that reads a
+ * host's engine through copies shows neither kind (panelRows below).
  *
  * The `nativeStats` section describes the separate NATIVE_STATS shm segment
  * (see NATIVE_STAT_* in shared_memory.h); `index` is the u32 slot, not a
@@ -334,4 +335,19 @@ export function rowPlatform(row, schema = METRICS_SCHEMA) {
   }
   if (native && web) throw new Error(`metrics layout row '${row.label}' reads native-only and web-only fields`);
   return native ? 'native' : web ? 'web' : 'both';
+}
+
+/**
+ * The rows of `panel` that a page draws. A page with the engine in it
+ * (shared-memory and postMessage modes) draws the rows a browser's engine
+ * writes: 'web' and 'both'. A page in copies mode reads a host's engine
+ * (`engineElsewhere`): that engine has no AudioContext and no worklet, so
+ * nothing writes a web-only field, and the copies do not carry the native
+ * stats. It draws the 'both' rows. A panel with no rows left is not drawn.
+ */
+export function panelRows(panel, schema = METRICS_SCHEMA, { engineElsewhere = false } = {}) {
+  return panel.rows.filter((row) => {
+    const platform = rowPlatform(row, schema);
+    return engineElsewhere ? platform === 'both' : platform !== 'native';
+  });
 }
