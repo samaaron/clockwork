@@ -131,13 +131,19 @@ void make_copy(ClockworkCore* c) {
     const uint32_t made = w2c_clockwork_clockwork_client_copy(c->inside, c->client, parts, count ? wantsAt : 0, count, c->copyAt, c->copyBytes);
     const void* from = made ? at(c, c->copyAt, made) : nullptr;
     if (!from) return;
+    // The module wrote this header. Both buffers have the same room, so a false state_bytes puts the copy in the
+    // other buffer and writes outside neither.
+    ClockworkCopyHeader header {};
+    if (made >= sizeof header) std::memcpy(&header, from, sizeof header);
+    const bool state = header.state_bytes != 0;
     if (k.lock.test_and_set(std::memory_order_acquire)) {
         k.wanted.store(true, std::memory_order_release);
         return;
     }
     if (made <= k.room) {
-        std::memcpy(k.data, from, made);
-        k.bytes = made;
+        std::memcpy(state ? k.state : k.data, from, made);
+        (state ? k.stateBytes : k.bytes) = made;
+        k.latestHasState = state;
     }
     k.lock.clear(std::memory_order_release);
 }
@@ -247,7 +253,8 @@ ClockworkCore* clockwork_core_new(ClockworkStatus* status) {
     c->control = new (std::nothrow) ClockworkCore::ControlRing();
     c->copy.room = 4u << 20;
     c->copy.data = new (std::nothrow) uint8_t[c->copy.room];
-    if (!c->copy.data) c->copy.room = 0;
+    c->copy.state = new (std::nothrow) uint8_t[c->copy.room];
+    if (!c->copy.data || !c->copy.state) c->copy.room = 0;
     {
         std::lock_guard<std::mutex> hold(gCoresLock);
         gCores.push_back(c);
@@ -271,7 +278,7 @@ void clockwork_core_close(ClockworkCore* c) {
     }
     clockwork_sandbox_module_free(c->module);
     delete[] c->copy.data;
-    delete[] c->copy.boot;
+    delete[] c->copy.state;
     delete[] c->metrics;
     delete c->control;
     delete c;
@@ -427,18 +434,12 @@ void clockwork_init(ClockworkCore* c, double sample_rate, uint32_t block_size, u
         }
         copy_clock(c);
         copy_metrics(c);
-        // Make the first page copy now, with ARENA | METRICS: that is what a reader requests first.
-        c->copy.parts = CLOCKWORK_COPY_ARENA | CLOCKWORK_COPY_METRICS;
+        // Make the first copy now, with STATE: that is what a reader requests first, and it can request it before
+        // the host has rendered a block.
+        c->copy.parts = CLOCKWORK_COPY_STATE;
         c->copy.count = 0;
         c->copy.wanted.store(true, std::memory_order_release);
         make_copy(c);
-        ClockworkCore::Copy& k = c->copy;
-        while (k.lock.test_and_set(std::memory_order_acquire)) {}
-        delete[] k.boot;
-        k.boot = k.bytes ? new (std::nothrow) uint8_t[k.bytes] : nullptr;
-        k.bootBytes = k.boot ? k.bytes : 0;
-        if (k.boot) std::memcpy(k.boot, k.data, k.bytes);
-        k.lock.clear(std::memory_order_release);
     };
     c->rate = sample_rate;
     c->inChannels = input_channels;

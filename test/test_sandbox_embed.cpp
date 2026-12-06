@@ -15,6 +15,7 @@
 #include "lanes/lanes_internal.h"
 #include "clockwork_clock_state.h"   // SC_FLAG_HOST_TIMELINE
 #include "clockwork_config.h"   // clockwork_log
+#include "clockwork_arena.h"
 #include "clockwork_embed.h"
 #include "sandbox_imports.h"
 
@@ -214,33 +215,39 @@ TEST_CASE("sandbox: clockwork_client_wait returns when a reply arrives", "[sandb
 }
 
 // The plugin's page draws from clockwork_client_copy(). It requests its first copy before any block has rendered,
-// and that copy must contain the arena tables or the page cannot start.
-TEST_CASE("sandbox: the first clockwork_client_copy has ARENA and METRICS, and later copies have the parts last requested", "[sandbox]") {
+// and that copy must contain the state, which has the arena's tables, or the page cannot start.
+TEST_CASE("sandbox: the first clockwork_client_copy has the state, and later copies have the parts last requested", "[sandbox]") {
     Handle e;
     REQUIRE(e.h != nullptr);
     ClockworkClient* c = clockwork_embed_client(e.h);
-    const uint32_t first = clockwork_client_copy_bytes(c, CLOCKWORK_COPY_ARENA | CLOCKWORK_COPY_METRICS, nullptr, 0);
-    REQUIRE(first >= sizeof(ClockworkCopyHeader));
+    const uint32_t first = clockwork_client_copy_bytes(c, CLOCKWORK_COPY_STATE, nullptr, 0);
+    REQUIRE(first >= sizeof(ClockworkCopyHeader) + sizeof(ClockworkCopyState));
     std::vector<uint8_t> bytes(first);
-    REQUIRE(clockwork_client_copy(c, CLOCKWORK_COPY_ARENA | CLOCKWORK_COPY_METRICS, nullptr, 0, bytes.data(), first) == first);
+    REQUIRE(clockwork_client_copy(c, CLOCKWORK_COPY_STATE, nullptr, 0, bytes.data(), first) == first);
     ClockworkCopyHeader header {};
     std::memcpy(&header, bytes.data(), sizeof header);
     CHECK(header.magic == CLOCKWORK_COPY_MAGIC);
     CHECK(header.bytes == first);
-    CHECK(header.arena_bytes > 0u);
-    CHECK(header.metrics_bytes > 0u);
+    REQUIRE(header.state_bytes > sizeof(ClockworkCopyState));
+    // The state starts with the arena's header: a reader finds every region from it.
+    ClockworkCopyState state {};
+    std::memcpy(&state, bytes.data() + sizeof header, sizeof state);
+    ClockworkArenaHeader arena {};
+    std::memcpy(&arena, bytes.data() + sizeof header + sizeof state, sizeof arena);
+    CHECK(arena.magic == CLOCKWORK_ARENA_MAGIC);
+    CHECK(arena.arena_bytes == state.arena_bytes);
+    CHECK(state.state_end <= state.arena_bytes);
 
-    // Request METRICS only: the copy made after the next block must not contain the arena tables.
-    clockwork_client_copy_bytes(c, CLOCKWORK_COPY_METRICS, nullptr, 0);
+    // Request windows only: the copy made after the next block must not contain the state.
+    clockwork_client_copy_bytes(c, 0, nullptr, 0);
     render(e.h, 64, 64);
-    const uint32_t next = clockwork_client_copy_bytes(c, CLOCKWORK_COPY_METRICS, nullptr, 0);
+    const uint32_t next = clockwork_client_copy_bytes(c, 0, nullptr, 0);
     REQUIRE(next >= sizeof(ClockworkCopyHeader));
     bytes.assign(next, 0);
-    REQUIRE(clockwork_client_copy(c, CLOCKWORK_COPY_METRICS, nullptr, 0, bytes.data(), next) == next);
+    REQUIRE(clockwork_client_copy(c, 0, nullptr, 0, bytes.data(), next) == next);
     std::memcpy(&header, bytes.data(), sizeof header);
     CHECK(header.magic == CLOCKWORK_COPY_MAGIC);
-    CHECK(header.arena_bytes == 0u);
-    CHECK(header.metrics_bytes > 0u);
+    CHECK(header.state_bytes == 0u);
 }
 
 // In the plugin, client threads run while the host renders: one sends, another waits, polls and reads the clock
@@ -469,10 +476,11 @@ TEST_CASE("sandbox: a trapped engine renders silence, reports the fault and reje
     CHECK(takeReply(c, 6, "/dummy/pong"));
 }
 
-// A plugin's editor can be closed and opened again. The new page requests ARENA in its first clockwork_client_copy()
-// after the old page had been requesting METRICS only, so the latest copy has no arena tables. The copy returned
-// must still contain them, or the page reports "The host's first copy has no arena tables" and does not start.
-TEST_CASE("sandbox: a copy requested with ARENA has the arena tables even after copies made without them", "[sandbox]") {
+// A plugin's editor can be closed and opened again, and the host may not be rendering then. The new page requests
+// STATE until a copy has the state. Its first request gets the latest copy, which has none: the old page's last
+// requests were for windows only. Its second gets the newest copy that has the state, because no block has ended
+// since the first. When a block has ended, the latest copy has the state as it is then.
+TEST_CASE("sandbox: a second request for STATE gets the newest copy with the state when no block has ended since the first", "[sandbox]") {
     Handle e;
     REQUIRE(e.h != nullptr);
     ClockworkClient* c = clockwork_embed_client(e.h);
@@ -485,22 +493,36 @@ TEST_CASE("sandbox: a copy requested with ARENA has the arena tables even after 
         return n;
     };
 
-    // The first page: ARENA once, then METRICS only on every frame.
-    REQUIRE(copy(CLOCKWORK_COPY_ARENA | CLOCKWORK_COPY_METRICS) > 0u);
+    // The first page: STATE, a block, then windows only on every frame.
+    REQUIRE(copy(CLOCKWORK_COPY_STATE) > 0u);
+    REQUIRE(header.state_bytes > 0u);           // the copy clockwork_init() made
+    const uint32_t atInit = header.serial;
+    render(e.h, 64, 64);
+    REQUIRE(copy(0) > 0u);
+    REQUIRE(header.state_bytes > 0u);           // the copy made after that block, for the first request
+    const uint32_t newest = header.serial;
+    REQUIRE(newest != atInit);
     for (int frame = 0; frame < 4; ++frame) {
-        copy(CLOCKWORK_COPY_METRICS);
         render(e.h, 64, 64);
+        REQUIRE(copy(0) > 0u);
     }
-    REQUIRE(copy(CLOCKWORK_COPY_METRICS) > 0u);
-    REQUIRE(header.arena_bytes == 0u);   // the latest copy has no arena tables
+    REQUIRE(header.state_bytes == 0u);          // the latest copy has no state
 
-    // The second page's first request.
-    const uint32_t size = clockwork_client_copy_bytes(c, CLOCKWORK_COPY_ARENA | CLOCKWORK_COPY_METRICS, nullptr, 0);
-    const uint32_t n = copy(CLOCKWORK_COPY_ARENA | CLOCKWORK_COPY_METRICS);
-    REQUIRE(n >= sizeof header);
-    CHECK(n == size);
-    CHECK(header.magic == CLOCKWORK_COPY_MAGIC);
-    CHECK(header.arena_bytes > 0u);
+    // The second page, while the host does not render.
+    REQUIRE(copy(CLOCKWORK_COPY_STATE) > 0u);
+    CHECK(header.state_bytes == 0u);            // the latest copy
+    const uint32_t size = clockwork_client_copy_bytes(c, CLOCKWORK_COPY_STATE, nullptr, 0);
+    REQUIRE(copy(CLOCKWORK_COPY_STATE) == size);
+    CHECK(header.state_bytes > 0u);
+    CHECK(header.serial == newest);             // the newest with the state, not the one clockwork_init() made
+    REQUIRE(copy(CLOCKWORK_COPY_STATE) == size);
+    CHECK(header.serial == newest);             // and the same copy again while no block ends
+
+    // The host renders again: the latest copy is the one made for those requests.
+    render(e.h, 64, 64);
+    REQUIRE(copy(0) > 0u);
+    CHECK(header.state_bytes > 0u);
+    CHECK(header.serial != newest);
 }
 
 extern "C" int clockwork_test_reserve(uint64_t initial_pages, uint64_t max_pages);

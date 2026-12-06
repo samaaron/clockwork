@@ -126,13 +126,16 @@ pub struct ClockworkScopeShape {
 
 /// Copies, for a reader that cannot map the engine's memory (clockwork_client.h, "Copies").
 pub const CLOCKWORK_COPY_MAGIC: u32 = 0x5950_4F43;
-pub const CLOCKWORK_COPY_VERSION: u32 = 1;
+pub const CLOCKWORK_COPY_VERSION: u32 = 2;
 /// The arena's header and tables.
 pub const CLOCKWORK_COPY_ARENA: u32 = 1 << 0;
 /// The metrics, the guest's window and the metrics history, back to back.
 pub const CLOCKWORK_COPY_METRICS: u32 = 1 << 1;
 /// The parameter table's region, whole or with its generation word odd.
 pub const CLOCKWORK_COPY_PARAMS: u32 = 1 << 2;
+/// The arena up to the end of the guest's window, without its audio streams: a [`ClockworkCopyState`], then the
+/// bytes before the audio streams and the bytes after them.
+pub const CLOCKWORK_COPY_STATE: u32 = 1 << 3;
 /// A want's source: a tap slot.
 pub const CLOCKWORK_COPY_TAP: u32 = 1;
 /// A want's source: the device's scope ([`crate::arena::CLOCKWORK_TAP_OUT`] / [`crate::arena::CLOCKWORK_TAP_IN`]).
@@ -159,6 +162,19 @@ pub struct ClockworkCopyHeader {
     pub metrics_bytes: u32,
     pub windows: u32,
     pub params_bytes: u32,
+    pub state_bytes: u32,
+    pub serial: u32,
+}
+
+/// The front of a copy's state part; the arena's bytes before the audio streams follow, then its bytes from the end
+/// of the audio streams to `state_end`, the end of the guest's window.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ClockworkCopyState {
+    pub arena_bytes: u32,
+    pub audio_offset: u32,
+    pub audio_bytes: u32,
+    pub state_end: u32,
 }
 
 /// The front of a window in a copy; `frames * channels` floats follow.

@@ -752,8 +752,41 @@ ClockworkStatus clockwork_client_scope_shape(ClockworkClient* c, ClockworkScopeS
  *                           when a define kept writing while it was copied,
  *                           with its generation word odd, which a reader of
  *                           the table takes as "read again"
+ *   CLOCKWORK_COPY_STATE    the arena up to the end of the guest's window,
+ *                           without its audio streams (the scope and tap
+ *                           rings, which a reader takes as windows): a
+ *                           ClockworkCopyState, then the arena's bytes
+ *                           before the audio streams, then its bytes from
+ *                           the end of the audio streams to the end of the
+ *                           guest's window. The guest's private regions,
+ *                           which follow its window, are not in it. A
+ *                           reader keeps a block of arena_bytes,
+ *                           writes each run at its offset, and reads the
+ *                           block as a reader of the arena in place does: the
+ *                           tables, the metrics and their history, the
+ *                           parameter table, the rings and their cursors, the
+ *                           guest's window. It holds everything the three
+ *                           parts above hold, so a reader requests it or
+ *                           them.
  *   a window per want       a ClockworkCopyWindow, then frames * channels
  *                           floats, interleaved
+ *
+ * The state's runs are copied as they lie, so a host makes a copy with the
+ * state on the engine's thread, between two blocks, where a sandbox and a
+ * worklet make their copies: every region is then as it was at one moment.
+ * Made on another thread while the engine renders, such a copy reads
+ * regions as the engine writes them, and the parameter table in it can be
+ * half of one generation and half of the next. The other parts and the
+ * windows can be requested from any thread.
+ *
+ * A host that cannot make a copy when one is requested returns the latest
+ * copy it has made, and makes the next with this request's parts and wants.
+ * A sandboxed engine is such a host: only its render thread reads its
+ * memory, so its copies are made as a block ends. A copy can therefore hold
+ * other parts than the request named, and a reader takes from each copy the
+ * parts its header gives. A reader that starts requests STATE until a copy
+ * holds the state. It can be returned one copy twice, and tells by the
+ * header's serial.
  *
  * A window is the newest `frames` frames of a tap slot or a scope slot, at
  * most its ring's length: it ends where the writer has reached, keeps the
@@ -763,12 +796,13 @@ ClockworkStatus clockwork_client_scope_shape(ClockworkClient* c, ClockworkScopeS
  * written, and a slot there is no such thing as, is a window of no channels.
  */
 #define CLOCKWORK_COPY_MAGIC   0x59504F43u   /* "COPY", little-endian */
-#define CLOCKWORK_COPY_VERSION 1u
+#define CLOCKWORK_COPY_VERSION 2u
 
 enum {
     CLOCKWORK_COPY_ARENA   = 1u << 0,
     CLOCKWORK_COPY_METRICS = 1u << 1,
     CLOCKWORK_COPY_PARAMS  = 1u << 2,
+    CLOCKWORK_COPY_STATE   = 1u << 3,
 };
 
 typedef enum ClockworkCopySource {
@@ -792,7 +826,20 @@ typedef struct ClockworkCopyHeader {
     uint32_t metrics_bytes;   /* 0 when not asked for */
     uint32_t windows;         /* one a want, in the order wanted */
     uint32_t params_bytes;    /* 0 when not asked for */
+    uint32_t state_bytes;     /* the state part, its ClockworkCopyState included; 0 when not requested */
+    uint32_t serial;          /* counts the copies made through the handle, from 1 */
 } ClockworkCopyHeader;
+
+/* The front of the state part. The arena's bytes [0, audio_offset) follow it,
+ * then, on the next 8-byte boundary, its bytes [audio_offset + audio_bytes,
+ * state_end). */
+typedef struct ClockworkCopyState {
+    uint32_t arena_bytes;     /* the whole arena: what a reader's block must hold */
+    uint32_t audio_offset;    /* where the audio streams start (CLOCKWORK_AREA_CLOCKWORK_AUDIO) */
+    uint32_t audio_bytes;     /* the audio streams, which are not copied */
+    uint32_t state_end;       /* where the copied state ends: the end of the guest's window
+                               * (CLOCKWORK_AREA_GUEST_PUBLIC), or of clockwork's half for a guest with none */
+} ClockworkCopyState;
 
 typedef struct ClockworkCopyWindow {
     uint32_t source;          /* as wanted */
@@ -805,14 +852,17 @@ typedef struct ClockworkCopyWindow {
 } ClockworkCopyWindow;
 
 /* The most bytes a copy of `parts` and `count` wants can take: what `out`
- * must hold. 0 for a null handle. */
+ * must hold. 0 for a null handle. Over a sandboxed engine it is the size of
+ * the copy clockwork_client_copy() would return now. The engine can make a
+ * larger one before that call, which then returns 0: read the size again. */
 uint32_t clockwork_client_copy_bytes(ClockworkClient* c, uint32_t parts,
                                      const ClockworkCopyWant* wants, uint32_t count);
 
 /* Make the copy in `out`. Returns the bytes written; 0, with nothing promised
  * of `out`, for a null handle, a part this version does not know, or `bytes`
- * fewer than clockwork_client_copy_bytes says. It only reads: any thread,
- * any handle, a reader's too. */
+ * fewer than clockwork_client_copy_bytes returns. Of the engine's memory
+ * it only reads: any handle, a reader's too, and any thread, but for a copy
+ * with the state (above). */
 uint32_t clockwork_client_copy(ClockworkClient* c, uint32_t parts,
                                const ClockworkCopyWant* wants, uint32_t count,
                                void* out, uint32_t bytes);

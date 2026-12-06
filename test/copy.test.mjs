@@ -21,11 +21,14 @@ import assert from "node:assert/strict";
 
 import { readTapSlot, tapSlotViews, SLOT } from "../js/lib/tap_slot.js";
 import { readScopeSlot, scopeSlotViews, SCOPE_SLOT } from "../js/lib/scope_slot.js";
-import { readCopy, encodeWants, CopyReader, COPY_PART, COPY_SOURCE } from "../js/lib/copy.js";
+import { readCopy, placeState, encodeWants, CopyReader, COPY, COPY_PART, COPY_SOURCE } from "../js/lib/copy.js";
 import { readArena } from "../js/lib/arena.js";
 import { readParams } from "../js/lib/params.js";
 import { Clockwork } from "../js/clockwork.js";
-import { bootEngine, haveWasm, testIf } from "./engine_boot.mjs";
+import { bootEngine, block, haveWasm, testIf } from "./engine_boot.mjs";
+import { engineRings, RingTap } from "../js/lib/ring.js";
+import * as osc from "../js/lib/osc_fast.js";
+import { engineTimeReader } from "../js/lib/sample_clock.js";
 
 const maybe = testIf(haveWasm, "dist/wasm/clockwork.wasm");
 
@@ -157,22 +160,12 @@ maybe("the C copy holds what JavaScript reads in place", async () => {
   assert.deepEqual([empty.arena, empty.metrics, empty.windows.length], [null, null, 0], "nothing asked for, nothing copied");
 });
 
-maybe("a Clockwork whose engine is elsewhere reads the copies its host hands it", async (t) => {
-  const { x, memory, arenaBase, constants: bc, handle } = await bootEngine();
-  const buffer = memory.buffer;
-  const tap = tapSlotViews(buffer, arenaBase + bc.TAPS_START + bc.TAPS_HEADER_SIZE + 2 * bc.TAP_SLOT_SIZE,
-    { headerBytes: bc.TAP_SLOT_HEADER_SIZE, ringFrames: bc.TAP_RING_FRAMES, channels: bc.TAP_CHANNELS });
-  const scope = scopeSlotViews(buffer, arenaBase + bc.SCOPE_START + bc.SCOPE_OUT_SLOT * bc.SCOPE_SLOT_SIZE,
-    { headerBytes: bc.SCOPE_HEADER_SIZE, frames: bc.SCOPE_FRAMES, channels: bc.SCOPE_CHANNELS });
-  writeTap(tap, 5000);
-  writeScope(scope, 9000);
-  new Uint32Array(buffer, arenaBase + bc.METRICS_START, 1)[0] = 0xC0FFEE;   // no block has run: a word to see
-
-  // the host: what a plugin does over its own scheme, here a call into the engine
-  const asked = [];
-  const host = {
+// The host of a Clockwork in copies mode. A plugin answers over its custom scheme; this one calls into the engine.
+// `requests` gets each request's parts and wants.
+function hostOf({ x, memory, handle }, requests = []) {
+  return {
     async fetch(parts, wants) {
-      asked.push({ parts, wants: [...wants] });
+      requests.push({ parts, wants: [...wants] });
       const wantsAt = x.clockwork_worklet_alloc(Math.max(4, wants.byteLength));
       new Uint32Array(memory.buffer, wantsAt, wants.length).set(wants);
       const count = wants.length / 3;
@@ -184,10 +177,116 @@ maybe("a Clockwork whose engine is elsewhere reads the copies its host hands it"
       return out;
     },
   };
-  const engine = new Clockwork({ mode: "copies", copies: host });
+}
+
+// Polls `read` every 10 ms for 2 s and returns its first truthy result.
+async function eventually(read, what) {
+  for (let i = 0; i < 200; i++) {
+    const got = read();
+    if (got) return got;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.fail(`${what} never came`);
+}
+
+// Writes `bytes` to the engine's ingress ring with clockwork_client_send, as a client of the host does.
+function sendToEngine({ x, memory, handle }, bytes, token) {
+  const at = x.clockwork_worklet_alloc(bytes.length);
+  new Uint8Array(memory.buffer, at, bytes.length).set(bytes);
+  const status = x.clockwork_client_send(handle, at, bytes.length, token);
+  x.clockwork_worklet_free(at);
+  assert.equal(status, 0, "the engine's ring took the message");
+}
+
+maybe("in copies mode the messages into and out of the engine are raised as events, from the page's block of the arena", async (t) => {
+  const booted = await bootEngine();
+  const { x, memory, arenaBase, constants: bc } = booted;
+  // The same rings watched in place, as shared-memory mode's workers watch them. The events must equal these.
+  const inPlace = engineRings(memory.buffer, arenaBase, bc);
+  const watching = { ingress: new RingTap(inPlace.ingress), egress: new RingTap(inPlace.egress), nrtEgress: new RingTap(inPlace.nrtEgress) };
+
+  const requests = [];
+  const engine = new Clockwork({ mode: "copies", copies: hostOf(booted, requests) });
+  t.after(() => engine.destroy());
+  const sent = [], heard = [], heardBytes = [];
+  engine.on("out:osc", (e) => sent.push(e));
+  engine.on("in", (msg) => heard.push(msg));
+  engine.on("in:osc", (e) => heardBytes.push({ sequence: e.sequence, bytes: [...e.oscData] }));
+  await engine.init();
+  // The rings are watched from the second copy that holds the state, and a frame later the client has taken it.
+  await eventually(() => requests.filter((a) => a.parts === COPY_PART.STATE).length >= 3, "three copies with the state");
+
+  // Two messages into the engine, then blocks for it to take them and answer the sync.
+  const status = osc.copyEncoded(osc.encodeMessage("/clockwork/unknown-verb-for-the-log", [{ type: "int", value: 7 }]));
+  const sync = osc.copyEncoded(osc.encodeMessage("/clockwork/sync", [{ type: "int", value: 42 }]));
+  sendToEngine(booted, status, 11);
+  sendToEngine(booted, sync, 12);
+  for (let i = 0; i < 4; i++) block(x);
+
+  await eventually(() => sent.length >= 2 && heard.some((m) => m[0] === "/clockwork/synced"), "the two messages sent and the sync's answer");
+  // what went in: the bytes, the sender's token and the ring's sequence numbers, as a tap in place has them
+  const wentIn = [];
+  watching.ingress.poll(0, (token, offset, length, sequence) => wentIn.push({ token, sequence, bytes: [...inPlace.ingress.bytes.subarray(offset, offset + length)] }));
+  assert.deepEqual(sent.map((e) => ({ token: e.sourceId, sequence: e.sequence, bytes: [...e.oscData] })), wentIn);
+  assert.deepEqual(wentIn.map((m) => m.token), [11, 12]);
+  // each has the engine's time at the copy that brought it: after the engine's first block, and not after its time now
+  const engineNow = engineTimeReader()({ sharedBuffer: memory.buffer, arenaBase, bufferConstants: bc });
+  assert.ok(engineNow > 0, "the engine has published a block");
+  assert.ok(sent.every((e) => e.timestamp > 0 && e.timestamp <= engineNow), `timestamps ${sent.map((e) => e.timestamp)} against the engine's ${engineNow}`);
+  // what came out: every frame on the two egress rings, in each ring's order, byte for byte
+  const cameOut = [];
+  for (const name of ["egress", "nrtEgress"]) {
+    watching[name].poll(0, (token, offset, length, sequence) => { if (length) cameOut.push({ sequence, bytes: [...inPlace[name].bytes.subarray(offset, offset + length)] }); });
+  }
+  assert.ok(cameOut.length > 0, "the engine answered on an egress ring");
+  assert.deepEqual(heardBytes, cameOut, "the 'in:osc' events are the egress rings' frames");
+  assert.deepEqual(heard.find((m) => m[0] === "/clockwork/synced").slice(1), [42], "and the sync's answer is raised as 'in'");
+
+});
+
+maybe("in copies mode the rings are watched from a state made after the client started, whichever copy its host returns first", async (t) => {
+  // A host that cannot copy when a copy is requested (a sandboxed engine) returns the latest copy it made. To a
+  // client that starts, that can be an old one, and more than once. This host returns a copy made before a message
+  // went into the engine, twice, and from then on the engine's state as it is.
+  const booted = await bootEngine();
+  const live = hostOf(booted);
+  const old = await live.fetch(COPY_PART.STATE, encodeWants([]));
+  sendToEngine(booted, osc.copyEncoded(osc.encodeMessage("/clockwork/unknown-verb-before", [{ type: "int", value: 1 }])), 21);
+  for (let i = 0; i < 4; i++) block(booted.x);
+
+  let fetched = 0;
+  const engine = new Clockwork({ mode: "copies", copies: { fetch: async (parts, wants) => (fetched++ < 2 ? old.slice(0) : live.fetch(parts, wants)) } });
+  t.after(() => engine.destroy());
+  const sent = [];
+  engine.on("out:osc", (e) => sent.push(e.sourceId));
+  await engine.init();
+  // The client requests one copy at a time: when it requests the fifth, it has taken two of the engine's state as it is.
+  await eventually(() => fetched >= 5, "copies of the engine's state as it is");
+
+  sendToEngine(booted, osc.copyEncoded(osc.encodeMessage("/clockwork/unknown-verb-after", [{ type: "int", value: 2 }])), 22);
+  for (let i = 0; i < 4; i++) block(booted.x);
+  await eventually(() => sent.includes(22), "the message sent after the client started");
+  assert.deepEqual(sent, [22], "the message that went in before the client started is not raised");
+});
+
+maybe("a Clockwork whose engine is elsewhere reads the copies its host returns", async (t) => {
+  const { x, memory, arenaBase, constants: bc, handle } = await bootEngine();
+  const buffer = memory.buffer;
+  const tap = tapSlotViews(buffer, arenaBase + bc.TAPS_START + bc.TAPS_HEADER_SIZE + 2 * bc.TAP_SLOT_SIZE,
+    { headerBytes: bc.TAP_SLOT_HEADER_SIZE, ringFrames: bc.TAP_RING_FRAMES, channels: bc.TAP_CHANNELS });
+  const scope = scopeSlotViews(buffer, arenaBase + bc.SCOPE_START + bc.SCOPE_OUT_SLOT * bc.SCOPE_SLOT_SIZE,
+    { headerBytes: bc.SCOPE_HEADER_SIZE, frames: bc.SCOPE_FRAMES, channels: bc.SCOPE_CHANNELS });
+  writeTap(tap, 5000);
+  writeScope(scope, 9000);
+  new Uint32Array(buffer, arenaBase + bc.METRICS_START, 1)[0] = 0xC0FFEE;   // no block has run: a word to see
+  // and bytes to see in the guest's window, which this engine's guest leaves empty
+  if (bc.GUEST_WINDOW_SIZE >= 4) new Uint8Array(buffer, arenaBase + bc.GUEST_WINDOW_START, 4).set([0x53, 0x43, 0x4E, 0x54]);
+
+  const requests = [];
+  const engine = new Clockwork({ mode: "copies", copies: hostOf({ x, memory, handle }, requests) });
   t.after(() => engine.destroy());   // its copies stop with it, pass or fail
   await engine.init();
-  assert.equal(asked[0].parts & COPY_PART.ARENA, COPY_PART.ARENA, "the first copy asks for the arena's tables");
+  assert.equal(requests[0].parts, COPY_PART.STATE, "the first copy requests the engine's state");
 
   const until = async (read, what) => {
     for (let i = 0; i < 200; i++) {
@@ -202,16 +301,25 @@ maybe("a Clockwork whose engine is elsewhere reads the copies its host hands it"
   assert.equal(await until(() => engine.getTapActivations(2), "the activations"), 1);
   const metrics = await until(() => engine.getMetricsArray()?.[0] === 0xC0FFEE ? engine.getMetricsArray() : null, "the metrics");
   assert.equal(metrics[0], 0xC0FFEE, "the metrics are the engine's");
-  const last = asked.at(-1);
+  const last = requests.at(-1);
   assert.deepEqual(new Set(chunks(last.wants).map((w) => w.join(":"))),
     new Set([`${COPY_SOURCE.TAP}:2:1500`, `${COPY_SOURCE.SCOPE}:${bc.SCOPE_OUT_SLOT}:2048`]),
     "it asks for what was read, at the most that was asked for");
-  // The parameter table (docs/PARAMS.md), for a panel in such a page: asked for once it is read, and the engine's own bytes.
-  assert.ok(!asked.some((a) => a.parts & COPY_PART.PARAMS), "no table copied before one is read");
+  // The parameter table (docs/PARAMS.md), for a panel in such a page: it is in the state, read from the page's block.
   const table = await until(() => engine.params(), "the parameter table");
   const inPlace = readParams(buffer, arenaBase + bc.PARAMS_START, 8, bc.PARAMS_SIZE);
   assert.deepEqual([table.capacity, table.generation, table.torn], [inPlace.capacity, inPlace.generation, false], "the table is the engine's");
-  assert.ok(asked.some((a) => a.parts & COPY_PART.PARAMS), "the table was asked for");
+  assert.ok(requests.every((a) => (a.parts & ~COPY_PART.STATE) === 0), "no copy requests the arena's tables, the metrics or the table as parts");
+  // Every region of the state that the client reads for a page, against the engine's memory read in place: the
+  // guest's window, the parameter table's region and all of the metrics' words.
+  const same8 = (got, want, what) => assert.equal(Buffer.compare(Buffer.from(got.buffer, got.byteOffset, got.byteLength), Buffer.from(want.buffer, want.byteOffset, want.byteLength)), 0, what);
+  const view = (r) => new Uint8Array(r.buffer, r.offset, r.size);
+  same8(view(engine.readWindow()), new Uint8Array(buffer, arenaBase + bc.GUEST_WINDOW_START, bc.GUEST_WINDOW_SIZE), "the guest's window");
+  same8(view(engine.readParamsRegion()), new Uint8Array(buffer, arenaBase + bc.PARAMS_START, bc.PARAMS_SIZE), "the parameter table's region");
+  const words = bc.METRICS_SIZE >> 2;
+  assert.deepEqual([...engine.getMetricsArray().subarray(0, words)], [...new Uint32Array(buffer, arenaBase + bc.METRICS_START, words)], "every word of the metrics");
+  // The state is requested about 15 times a second, not with every frame.
+  assert.ok(requests.filter((a) => a.parts === 0).length > 0, "every copy requested the state");
   assert.throws(() => engine.send("/status"), /copies mode/, "it sends nothing: the engine is its host's");
   await assert.rejects(engine.enableMidi(), /copies mode/);
 
@@ -230,9 +338,9 @@ maybe("a Clockwork whose engine is elsewhere reads the copies its host hands it"
 test("a copy's parameter table is read, and asked for only while it is read", () => {
   // header, then a table part of 24 bytes (to the next 8), no windows
   const table = Uint8Array.from({ length: 21 }, (_, i) => i + 1);
-  const buffer = new ArrayBuffer(32 + 24);
-  new Uint32Array(buffer, 0, 8).set([0x59504F43, 1, 32 + 24, 7, 0, 0, 0, table.length]);
-  new Uint8Array(buffer, 32, table.length).set(table);
+  const buffer = new ArrayBuffer(COPY.HEADER_BYTES + 24);
+  new Uint32Array(buffer, 0, 8).set([COPY.MAGIC, COPY.VERSION, COPY.HEADER_BYTES + 24, 7, 0, 0, 0, table.length]);
+  new Uint8Array(buffer, COPY.HEADER_BYTES, table.length).set(table);
   const copy = readCopy(buffer);
   assert.deepEqual([...new Uint8Array(copy.params)], [...table], "the table's bytes, and no more");
 
@@ -246,6 +354,49 @@ test("a copy's parameter table is read, and asked for only while it is read", ()
   now = 1500;
   assert.equal(reader.wants().params, false, "a table not read for a while is let go");
   assert.equal(COPY_PART.PARAMS, 4);
+});
+
+test("a copy's state is the arena's bytes before and after the audio streams, each placed at its offset", () => {
+  // An arena of 72 bytes whose audio streams are its bytes 20 to 43 and whose state ends at byte 64 (the last 8 are
+  // the guest's private bytes). The state part: four words, the 20 bytes before (to the next 8), the 20 bytes after.
+  // A window follows it.
+  const arena = 72, audioOffset = 20, audioBytes = 24, stateEnd = 64;
+  const after = stateEnd - audioOffset - audioBytes;
+  const stateBytes = COPY.STATE_HEADER_BYTES + 24 + after;
+  const windowAt = COPY.HEADER_BYTES + 64;   // the state part, to the next 8
+  const bytes = windowAt + COPY.WINDOW_HEADER_BYTES;
+  const buffer = new ArrayBuffer(bytes);
+  new Uint32Array(buffer, 0, 10).set([COPY.MAGIC, COPY.VERSION, bytes, 7, 0, 0, 1, 0, stateBytes, 41]);
+  new Uint32Array(buffer, COPY.HEADER_BYTES, 4).set([arena, audioOffset, audioBytes, stateEnd]);
+  const bytesOf = new Uint8Array(buffer);
+  for (let i = 0; i < audioOffset; i++) bytesOf[COPY.HEADER_BYTES + COPY.STATE_HEADER_BYTES + i] = 100 + i;
+  for (let i = 0; i < after; i++) bytesOf[COPY.HEADER_BYTES + COPY.STATE_HEADER_BYTES + 24 + i] = 200 + i;
+  new Uint32Array(buffer, windowAt, 2).set([COPY_SOURCE.TAP, 3]);
+
+  const copy = readCopy(buffer);
+  assert.deepEqual([copy.state.arenaBytes, copy.state.audioOffset, copy.state.audioBytes, copy.state.stateEnd], [arena, audioOffset, audioBytes, stateEnd]);
+  assert.equal(copy.arena, null);
+  assert.equal(copy.metrics, null);
+  assert.equal(copy.serial, 41, "the header's count of copies made");
+  assert.deepEqual(copy.windows.map((w) => [w.source, w.slot, w.window]), [[COPY_SOURCE.TAP, 3, null]], "the window after the state is read");
+
+  // a reader's block of the arena: the runs are written where they lie in the arena, and the audio streams are not touched
+  const block = new Uint8Array(arena).fill(7);
+  placeState(block, copy.state);
+  assert.deepEqual([...block.subarray(0, 20)], Array.from({ length: 20 }, (_, i) => 100 + i));
+  assert.deepEqual([...block.subarray(20, 44)], new Array(24).fill(7));
+  assert.deepEqual([...block.subarray(44, 64)], Array.from({ length: 20 }, (_, i) => 200 + i));
+  assert.deepEqual([...block.subarray(64)], new Array(8).fill(7), "the bytes after the state's end are not touched");
+  assert.equal(readCopy(buffer.slice(0)).state.before.byteLength, 20);
+  assert.equal(COPY_PART.STATE, 8);
+
+  // a state part cut short is refused
+  const short = buffer.slice(0);
+  new Uint32Array(short, 0, 10)[8] = stateBytes - 8;
+  assert.throws(() => readCopy(short), /a copy's state holds fewer bytes than its header gives/);
+  const outside = buffer.slice(0);
+  new Uint32Array(outside, COPY.HEADER_BYTES, 4)[3] = arena + 8;
+  assert.throws(() => readCopy(outside), /a copy's state ends outside its arena/);
 });
 
 test("a reader asks for what it read lately and no more", () => {

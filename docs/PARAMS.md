@@ -122,12 +122,16 @@ cold boot only. A rebuild keeps it, as it keeps the metrics, so every value
 survives a guest's restart and a guest that declares again finds its slots
 and values where it left them.
 
-A page that cannot share the memory (postMessage mode, a plugin's web view) reads
-the table from a copy: `CLOCKWORK_COPY_PARAMS`, a part of `clockwork_client_copy`
-(clockwork_client.h, "Copies"), the region's bytes as they stood at one generation.
-A copy made while a define kept writing carries an odd generation word, which a
-reader takes as "read again", so every reader reads the same bytes on every route.
-The part is copied only while the page reads the table.
+A page that cannot share the memory reads the table from a copy
+(`clockwork_client_copy`; clockwork_client.h, "Copies"). In postMessage mode the
+copy has the part `CLOCKWORK_COPY_PARAMS`: the region's bytes as they stood at one
+generation. A copy made while a define kept writing carries an odd generation word,
+which a reader takes as "read again", so every reader reads the same bytes on every
+route. The part is copied only while the page reads the table. A page in a host's
+web view (copies mode) reads the table from the copy's state,
+`CLOCKWORK_COPY_STATE`, which its host makes on the engine's thread between two
+blocks: the region with the rest of the engine's public memory, as they stood at
+one moment.
 
 Its bytes, each part 16-aligned, little-endian on every target the engine runs on:
 

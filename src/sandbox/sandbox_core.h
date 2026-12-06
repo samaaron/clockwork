@@ -107,26 +107,28 @@ struct ClockworkCore {
     uint32_t metricsWords = 0;
     std::atomic<uint32_t>* metrics = nullptr;
 
-    // The copy that clockwork_client_copy() returns. Only clockwork_tick() can read module memory, so it makes the
-    // copies: one in clockwork_init() with ARENA | METRICS (what a reader requests first), then one per block
+    // The copies that clockwork_client_copy() returns. Only clockwork_tick() can read module memory, so it makes the
+    // copies: one in clockwork_init() with STATE (what a reader requests first), then one per block
     // while `wanted` is set, with the parts and wants of the latest clockwork_client_copy() call. That call
-    // returns the latest copy, so the first call after the wants change gets a copy made for the previous wants.
-    // The copy's header lists the parts it contains.
+    // returns the latest copy, so the first call after the parts or wants change gets a copy made for the
+    // previous ones. The copy's header lists the parts it contains.
     struct Copy {
         static constexpr uint32_t kWants = 256;
-        std::atomic_flag lock = ATOMIC_FLAG_INIT;     // spin lock around data; clockwork_tick() only try-locks it
         std::atomic<bool> wanted { false };
-        uint32_t parts = 0;                           // parts, wants and count are protected by lock
+        std::atomic_flag lock = ATOMIC_FLAG_INIT;     // spin lock around every field below; clockwork_tick() only try-locks it
+        uint32_t parts = 0;                           // of the latest request, with wants and count
         ClockworkCopyWant wants[kWants] {};
         uint32_t count = 0;
-        uint32_t bytes = 0;                           // valid bytes in data; 0 before the first copy
+        // Two buffers of `room` bytes each: the newest copy made without the state, and the newest made with it.
+        // The second is kept for a reader that starts while the latest copy has no state and the host is not
+        // rendering, such as a plugin's editor opened a second time (sandbox_client.cpp's copy_for).
         uint8_t* data = nullptr;
+        uint32_t bytes = 0;                           // valid bytes in data; 0 before the first copy without the state
+        uint8_t* state = nullptr;
+        uint32_t stateBytes = 0;                      // valid bytes in state; 0 before the first copy with it
+        bool latestHasState = false;                  // which of the two buffers holds the latest copy
+        bool returnedForState = false;                // the latest clockwork_client_copy() call that returned a copy had requested STATE
         uint32_t room = 0;
-        // The copy clockwork_init() made (ARENA | METRICS), kept for a reader that starts later, such as a plugin's
-        // editor opened a second time. Its first request includes ARENA, and the latest copy has the arena tables
-        // only if the previous request included ARENA. Protected by lock.
-        uint8_t* boot = nullptr;
-        uint32_t bootBytes = 0;
     } copy;
 
     // Control side (lanes_internal.h): the embed layer uses it to answer gamepad requests off the audio thread.

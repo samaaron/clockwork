@@ -631,6 +631,119 @@ TEST_CASE("client abi: a copy holds the parameter table when asked, whole or mar
     clockwork_client_close(c);
 }
 
+// A host that cannot make a copy when one is requested returns the latest copy it made (a sandboxed engine does), so
+// a reader can be returned one copy twice. The serial is how the reader tells.
+TEST_CASE("client abi: a copy's serial counts the copies made through its handle, from 1", "[client][abi][copy]") {
+    Engine e;
+    ClockworkStatus st = CLOCKWORK_E_ARG;
+    ClockworkClient* c = openInProcess(e, &st);
+    REQUIRE(st == CLOCKWORK_OK);
+    const uint32_t size = clockwork_client_copy_bytes(c, CLOCKWORK_COPY_ARENA, nullptr, 0);
+    REQUIRE(size >= sizeof(ClockworkCopyHeader));
+    std::vector<uint8_t> out(size);
+    ClockworkCopyHeader h{};
+    for (uint32_t made = 1; made <= 3; ++made) {
+        REQUIRE(clockwork_client_copy(c, CLOCKWORK_COPY_ARENA, nullptr, 0, out.data(), size) > 0);
+        std::memcpy(&h, out.data(), sizeof h);
+        CHECK(h.serial == made);
+    }
+    // A copy that is not made, because `out` is too small for it, is not counted.
+    REQUIRE(clockwork_client_copy(c, CLOCKWORK_COPY_ARENA, nullptr, 0, out.data(), size - 1) == 0);
+    REQUIRE(clockwork_client_copy(c, CLOCKWORK_COPY_ARENA, nullptr, 0, out.data(), size) > 0);
+    std::memcpy(&h, out.data(), sizeof h);
+    CHECK(h.serial == 4u);
+    clockwork_client_close(c);
+}
+
+TEST_CASE("client abi: a copy requested with the state holds every byte up to the end of the guest's window but the audio streams",
+          "[client][abi][copy][state]") {
+    // For a reader that keeps a block the size of the arena and reads it as a reader of the arena in place does
+    // (clockwork_client.h, "Copies"). The scope and tap rings are left out: a reader takes those as windows. So are
+    // the guest's private regions, which follow its window.
+    Engine e;
+    ClockworkStatus st = CLOCKWORK_E_ARG;
+    ClockworkClient* c = openInProcess(e, &st);
+    REQUIRE(st == CLOCKWORK_OK);
+    const clockwork::Layout& L = clockwork::kDefaultLayout;
+    const uint8_t* const arena = arenaBase(e);
+
+    // A message in the ring before the copy is made, so the ring's region is not all zeros.
+    const auto message = messageOfBytes(64);
+    REQUIRE(clockwork_client_send(c, message.ptr(), message.size(), 0) == CLOCKWORK_OK);
+
+    const ClockworkCopyWant want = { CLOCKWORK_COPY_TAP, 0, 8 };
+    const uint32_t size = clockwork_client_copy_bytes(c, CLOCKWORK_COPY_STATE, &want, 1);
+    const uint32_t windowOnly = clockwork_client_copy_bytes(c, 0, &want, 1);
+    const uint32_t audio = L.audio_end - SCOPE_START;
+    const uint32_t after = L.guest_public_end - L.audio_end;
+    REQUIRE(L.guest_public_end < L.arena_bytes);   // the guest's config and persistent bytes follow its window
+    REQUIRE(size == windowOnly + sizeof(ClockworkCopyState) + ((SCOPE_START + 7u) & ~7u) + ((after + 7u) & ~7u));
+    std::vector<uint8_t> out(size + 8, 0xAA);
+    const uint32_t n = clockwork_client_copy(c, CLOCKWORK_COPY_STATE, &want, 1, out.data(), size);
+    REQUIRE(n > 0);
+    REQUIRE(n <= size);
+    CHECK(out[size] == 0xAA);
+
+    ClockworkCopyHeader h{};
+    std::memcpy(&h, out.data(), sizeof h);
+    CHECK(h.version == CLOCKWORK_COPY_VERSION);
+    CHECK(h.bytes == n);
+    CHECK(h.arena_bytes == 0);
+    CHECK(h.metrics_bytes == 0);
+    CHECK(h.params_bytes == 0);
+    REQUIRE(h.state_bytes == sizeof(ClockworkCopyState) + ((SCOPE_START + 7u) & ~7u) + after);
+    ClockworkCopyState s{};
+    std::memcpy(&s, out.data() + sizeof h, sizeof s);
+    CHECK(s.arena_bytes == L.arena_bytes);
+    CHECK(s.audio_offset == SCOPE_START);
+    CHECK(s.audio_bytes == audio);
+    CHECK(s.state_end == L.guest_public_end);
+
+    // A reader's block: the two runs written at their offsets, the audio streams left as zeros.
+    std::vector<uint8_t> block(s.arena_bytes, 0);
+    const uint8_t* const runs = out.data() + sizeof h + sizeof s;
+    std::memcpy(block.data(), runs, s.audio_offset);
+    std::memcpy(block.data() + L.audio_end, runs + ((s.audio_offset + 7u) & ~7u), after);
+
+    // The block reads as the arena in place: nothing has run since the copy, so every byte before the audio streams
+    // and from their end to the end of the guest's window is the arena's.
+    CHECK(std::memcmp(block.data(), arena, SCOPE_START) == 0);
+    CHECK(std::memcmp(block.data() + L.audio_end, arena + L.audio_end, after) == 0);
+    // The guest's window is in it, at its place.
+    ClockworkRegion window{};
+    REQUIRE(clockwork_client_region(c, CLOCKWORK_REGION_WINDOW, &window) == CLOCKWORK_OK);
+    CHECK(static_cast<const uint8_t*>(window.base) - arena == L.guest_window_start);
+    CHECK(L.guest_window_start + window.bytes == s.state_end);
+    const auto* tables = reinterpret_cast<const ClockworkArenaHeader*>(block.data());
+    CHECK(tables->magic == CLOCKWORK_ARENA_MAGIC);
+    CHECK(tables->arena_bytes == L.arena_bytes);
+    ClockworkRegion params{};
+    REQUIRE(clockwork_client_region(c, CLOCKWORK_REGION_PARAMS, &params) == CLOCKWORK_OK);
+    CHECK(clockwork_params_header(block.data() + (static_cast<const uint8_t*>(params.base) - arena)) != nullptr);
+    // The message is in the copied ring, and the ring's write position with it.
+    const RingCursors* const cursors = clockwork::cursors_in(block.data(), L);
+    CHECK(cursors->in_head.load() == clockwork::cursors_in(const_cast<uint8_t*>(arena), L)->in_head.load());
+    CHECK(cursors->in_head.load() > 0);
+    bool ringHoldsBytes = false;
+    for (uint32_t i = 0; i < L.profile.in_ring_bytes && !ringHoldsBytes; ++i) ringHoldsBytes = block[L.in_ring_start + i] != 0;
+    CHECK(ringHoldsBytes);
+
+    // The window that was wanted follows the state.
+    ClockworkCopyWindow w{};
+    std::memcpy(&w, out.data() + sizeof h + ((h.state_bytes + 7u) & ~7u), sizeof w);
+    CHECK(w.source == CLOCKWORK_COPY_TAP);
+    CHECK(w.slot == 0);
+
+    // Not requested: not there.
+    const uint32_t bare = clockwork_client_copy(c, 0, &want, 1, out.data(), size);
+    REQUIRE(bare > 0);
+    std::memcpy(&h, out.data(), sizeof h);
+    CHECK(h.state_bytes == 0);
+    CHECK(bare == sizeof h + sizeof w);
+
+    clockwork_client_close(c);
+}
+
 // A copy is taken while the engine runs: its audio thread and its control
 // thread go on writing the metrics the copy reads. Under the thread sanitizer
 // this is the case that says the copy reads them as they are written, a word

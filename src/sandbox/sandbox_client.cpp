@@ -158,36 +158,41 @@ ClockworkStatus clockwork_client_scope_shape(ClockworkClient*, ClockworkScopeSha
     return CLOCKWORK_E_ABSENT;
 }
 
-// Picks the copy to return for a request: the latest copy, unless the request includes ARENA and the latest copy
-// was made without it. Then it is the copy clockwork_init() made, which has the arena tables. If that copy's
-// generation is out of date, the reader requests ARENA again, and by then clockwork_tick() has made a copy with it.
-// Call with k.lock held.
+// Picks the copy to return for a request. That is the latest copy, with one exception. A request with STATE gets
+// the newest copy that has the state when the latest copy has none and the latest clockwork_client_copy() call
+// that returned a copy had requested STATE too. clockwork_tick() has then kept no copy since that call: the host
+// is not rendering, or no block has ended yet. A reader that starts requests STATE until a copy has the state, so
+// its second request returns one, however old, whether or not the host renders. Call with k.lock held.
 static const uint8_t* copy_for(const ClockworkCore::Copy& k, uint32_t parts, uint32_t& bytes) {
-    bytes = k.bytes;
-    if (!(parts & CLOCKWORK_COPY_ARENA) || !k.boot) return k.data;
-    ClockworkCopyHeader latest {};
-    if (k.bytes >= sizeof latest) std::memcpy(&latest, k.data, sizeof latest);
-    if (latest.arena_bytes != 0) return k.data;
-    bytes = k.bootBytes;
-    return k.boot;
+    const bool second = (parts & CLOCKWORK_COPY_STATE) && k.returnedForState && k.stateBytes;
+    const bool state = k.latestHasState || second;
+    bytes = state ? k.stateBytes : k.bytes;
+    return state ? k.state : k.data;
 }
 
-// clockwork_tick() makes the copies (sandbox_core.h). This returns the latest one (see copy_for) and records
-// `parts` and `wants` for the copy made after the next block.
+// Records `parts` and `wants` for the copy clockwork_tick() makes after the next block. Call with k.lock held.
+static void want(ClockworkCore::Copy& k, uint32_t parts, const ClockworkCopyWant* wants, uint32_t count) {
+    k.parts = parts;
+    k.count = count;
+    if (count) std::memcpy(k.wants, wants, count * sizeof(ClockworkCopyWant));
+}
+
+// clockwork_tick() makes the copies (sandbox_core.h). This returns the size of the copy clockwork_client_copy()
+// would return now (see copy_for), and records the request as that call does.
 uint32_t clockwork_client_copy_bytes(ClockworkClient* c, uint32_t parts, const ClockworkCopyWant* wants, uint32_t count) {
     if (!c || count > ClockworkCore::Copy::kWants || (count && !wants)) return 0;
     ClockworkCore::Copy& k = c->core->copy;
     while (k.lock.test_and_set(std::memory_order_acquire)) {}
     uint32_t bytes = 0;
     copy_for(k, parts, bytes);
-    k.parts = parts;
-    k.count = count;
-    if (count) std::memcpy(k.wants, wants, count * sizeof(ClockworkCopyWant));
+    want(k, parts, wants, count);
     k.lock.clear(std::memory_order_release);
     k.wanted.store(true, std::memory_order_release);
     return bytes;
 }
 
+// Returns 0 when the copy picked is larger than `bytes`. clockwork_tick() can have made a larger copy since the
+// caller read the size, and the caller then reads the size again.
 uint32_t clockwork_client_copy(ClockworkClient* c, uint32_t parts, const ClockworkCopyWant* wants, uint32_t count,
                                void* out, uint32_t bytes) {
     if (!c || !out || count > ClockworkCore::Copy::kWants || (count && !wants)) return 0;
@@ -199,10 +204,9 @@ uint32_t clockwork_client_copy(ClockworkClient* c, uint32_t parts, const Clockwo
     if (have && have <= bytes) {
         std::memcpy(out, from, have);
         made = have;
+        k.returnedForState = (parts & CLOCKWORK_COPY_STATE) != 0;
     }
-    k.parts = parts;
-    k.count = count;
-    if (count) std::memcpy(k.wants, wants, count * sizeof(ClockworkCopyWant));
+    want(k, parts, wants, count);
     k.lock.clear(std::memory_order_release);
     k.wanted.store(true, std::memory_order_release);
     return made;

@@ -71,6 +71,9 @@ struct ClientImpl {
     ClockworkDrainState drain{};      // the OUT ring: the audio thread's replies
     ClockworkDrainState nrtDrain{};   // the NRT-out ring: the gateway's replies and broadcasts
 
+    // Copies made through this handle (clockwork_client_copy): the latest one's serial.
+    std::atomic<uint32_t> copies{0};
+
     // An open send reservation, between begin and commit. One handle is for
     // one thread, so this needs no protection of its own — and the ring's
     // write lock is held for as long as it is set.
@@ -939,6 +942,43 @@ uint32_t metricsPartBytes(const ClientImpl* c) {
     return c->L.metrics_bytes + c->L.window_bytes + c->L.metrics_history_bytes;
 }
 
+// The whole arena's size, as its header gives it, and never more than the memory this handle was opened over.
+uint32_t arenaBytes(const ClientImpl* c) {
+    const auto* h = reinterpret_cast<const ClockworkArenaHeader*>(c->base);
+    return h->arena_bytes <= c->bytes ? h->arena_bytes : c->bytes;
+}
+
+// What a state part holds of the arena, from the arena's area table (clockwork_arena.h): [0, audio_offset) and
+// [audio_offset + audio_bytes, state_end). The audio streams are the area CLOCKWORK_AREA_CLOCKWORK_AUDIO. The state
+// ends where the guest's window does (CLOCKWORK_AREA_GUEST_PUBLIC), so the guest's private regions after it are
+// left out. A guest with no window in the arena: the state ends with clockwork's half. An arena with no audio
+// streams before that end: one run, with the audio streams empty at its end.
+ClockworkCopyState stateRanges(const ClientImpl* c) {
+    const auto* h = reinterpret_cast<const ClockworkArenaHeader*>(c->base);
+    const uint32_t arena = arenaBytes(c);
+    const auto inArena = [&](const ClockworkArenaAreaEntry* a) {
+        return a && a->space == CLOCKWORK_SPACE_ARENA && a->base_hi == 0 && a->bytes_hi == 0
+            && a->base_lo <= arena && a->bytes_lo <= arena - a->base_lo;
+    };
+    ClockworkCopyState s{};
+    s.arena_bytes = arena;
+    const ClockworkArenaAreaEntry* window = clockwork_arena_area(h, CLOCKWORK_AREA_GUEST_PUBLIC);
+    s.state_end = inArena(window) ? window->base_lo + window->bytes_lo : (h->clockwork_bytes <= arena ? h->clockwork_bytes : arena);
+    const ClockworkArenaAreaEntry* audio = clockwork_arena_area(h, CLOCKWORK_AREA_CLOCKWORK_AUDIO);
+    if (inArena(audio) && audio->base_lo + audio->bytes_lo <= s.state_end) {
+        s.audio_offset = audio->base_lo;
+        s.audio_bytes = audio->bytes_lo;
+    } else {
+        s.audio_offset = s.state_end;
+    }
+    return s;
+}
+
+// A state part's bytes: its ClockworkCopyState, the run before the audio streams padded to 8 bytes, the run after.
+uint32_t statePartBytes(const ClockworkCopyState& s) {
+    return static_cast<uint32_t>(sizeof s + align8(s.audio_offset) + (s.state_end - s.audio_offset - s.audio_bytes));
+}
+
 // A region of the engine's 32-bit words into `to`, each read with an atomic
 // load: the engine writes them as atomics while it runs, so a copy taken
 // meanwhile reads each one whole. What is past the last whole word is
@@ -991,6 +1031,7 @@ uint64_t copyBytes(const ClientImpl* c, uint32_t parts, const ClockworkCopyWant*
     if (parts & CLOCKWORK_COPY_ARENA) n += align8(arenaPartBytes(c));
     if (parts & CLOCKWORK_COPY_METRICS) n += align8(metricsPartBytes(c));
     if (parts & CLOCKWORK_COPY_PARAMS) n += align8(c->L.params_bytes);
+    if (parts & CLOCKWORK_COPY_STATE) n += align8(statePartBytes(stateRanges(c)));
     for (uint32_t i = 0; i < count; ++i)
         n += sizeof(ClockworkCopyWindow) + align8(windowFloats(c, wants[i]) * sizeof(float));
     return n;
@@ -1047,7 +1088,7 @@ uint32_t clockwork_client_copy(ClockworkClient* handle, uint32_t parts,
                                void* out, uint32_t bytes) {
     auto* c = reinterpret_cast<ClientImpl*>(handle);
     if (!c || !out || (count && !wants)) return 0;
-    if (parts & ~uint32_t(CLOCKWORK_COPY_ARENA | CLOCKWORK_COPY_METRICS | CLOCKWORK_COPY_PARAMS)) return 0;
+    if (parts & ~uint32_t(CLOCKWORK_COPY_ARENA | CLOCKWORK_COPY_METRICS | CLOCKWORK_COPY_PARAMS | CLOCKWORK_COPY_STATE)) return 0;
     if (copyBytes(c, parts, wants, count) > bytes) return 0;
 
     auto* base = static_cast<uint8_t*>(out);
@@ -1056,6 +1097,7 @@ uint32_t clockwork_client_copy(ClockworkClient* handle, uint32_t parts,
     h.version = CLOCKWORK_COPY_VERSION;
     h.generation = arenaGenerationLoad(c->base);
     h.windows = count;
+    h.serial = c->copies.fetch_add(1, std::memory_order_relaxed) + 1;
     uint64_t at = sizeof h;
     // Each part, then the zeros to the next 8-byte boundary: a copy's bytes are all written.
     auto put = [&](const uint8_t* from, uint32_t n) {
@@ -1085,6 +1127,17 @@ uint32_t clockwork_client_copy(ClockworkClient* handle, uint32_t parts,
         copyParams(c, base + at);
         std::memset(base + at + h.params_bytes, 0, align8(h.params_bytes) - h.params_bytes);
         at += align8(h.params_bytes);
+    }
+    if (parts & CLOCKWORK_COPY_STATE) {
+        // Both runs as they lie. A host requests the state on the engine's thread (clockwork_client.h, "Copies"),
+        // where nothing is written meanwhile.
+        const ClockworkCopyState s = stateRanges(c);
+        const uint32_t after = s.audio_offset + s.audio_bytes;
+        h.state_bytes = statePartBytes(s);
+        std::memcpy(base + at, &s, sizeof s);
+        at += sizeof s;
+        put(c->base, s.audio_offset);
+        put(c->base + after, s.state_end - after);
     }
     for (uint32_t i = 0; i < count; ++i) {
         ClockworkCopyWindow w{};

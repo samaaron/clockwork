@@ -24,14 +24,19 @@ import { AudioHealthMonitor } from "./lib/audio_health_monitor.js";
 import { AudioCapture } from "./lib/audio_capture.js";
 import { tapSlotViews, tapSlotLive, tapSlotActivations, readTapSlot } from "./lib/tap_slot.js";
 import { scopeSlotViews, readScopeSlot } from "./lib/scope_slot.js";
-import { CopyReader, readCopy, encodeWants, COPY_PART, COPY_SOURCE } from "./lib/copy.js";
+import { CopyReader, readCopy, placeState, encodeWants, COPY_PART, COPY_SOURCE } from "./lib/copy.js";
 import { readArena, regionBytes, readGeneration, instanceGeneration, REGION, REGION_NAMES } from "./lib/arena.js";
 import { ParamsReader, readParams } from "./lib/params.js";
 import { ringCursorsReader } from "./lib/ring_cursors_reader.js";
-import { ringMaxMessage } from "./lib/ring.js";
+import { ringMaxMessage, engineRings, RingTap } from "./lib/ring.js";
+import { engineTimeReader } from "./lib/sample_clock.js";
 import { IN_WRITE_LOCK } from "./lib/ring_cursor_offsets.js";
 import { IN_BUFFER_USED_BYTES, OUT_BUFFER_USED_BYTES, NRT_OUT_BUFFER_USED_BYTES, IN_BUFFER_PEAK_BYTES, OUT_BUFFER_PEAK_BYTES, NRT_OUT_BUFFER_PEAK_BYTES, CTX_IN_BUFFER_CAPACITY, CTX_OUT_BUFFER_CAPACITY, CTX_NRT_OUT_BUFFER_CAPACITY } from "./lib/metrics_offsets.js";
 import * as oscFast from "./lib/osc_fast.js";
+// Copies mode: the least time between two copies that hold the engine's state. About 15 a second: often enough for
+// counters, tables and the log of messages, which are read at that rate or slower. Audio windows are requested with
+// every frame the page draws.
+const STATE_COPY_MS = 66;
 // Timeout waiting for the engine's synced reply
 const SYNC_TIMEOUT_MS = 10000;
 // Timeout waiting for AudioWorklet initialization
@@ -242,6 +247,14 @@ export class Clockwork {
   #wantsTold = "";          // what the worklet was last told to copy (postMessage)
   #wantsTimer = null;
   #copiesArena = null;      // the generation word whose tables are held (copies)
+  // Copies mode. The page's block of the engine's arena: each copy's state is written into it at the arena's
+  // offsets (placeState), and it is read as shared-memory mode reads the arena in place. The audio streams' bytes
+  // in it are never written: taps and scopes come as windows.
+  #mirror = null;
+  #mirrorRings = null;      // the engine's rings in the block, each with a RingTap: { ring, tap }
+  #mirrorClock = engineTimeReader();   // the engine's time at the state in the block, as the other modes' workers read it
+  #stateSerial = 0;         // the serial of the copy whose state is in the block
+  #stateRequested = -Infinity;  // when a copy with the state was last requested (performance.now())
 
   /* Guest options are the product's to validate — clockwork enforces its own
    * rules (128-frame blocks and the rest) through its own `audio` options.
@@ -344,7 +357,7 @@ export class Clockwork {
     // After the declaration is resolved, because the reader needs what this
     // guest says it exposes. None is a normal answer.
     this.#metricsReader = new MetricsReader({
-      mode: mode === 'copies' ? 'postMessage' : mode,   // either way the metrics are a copy's
+      mode: mode === 'copies' ? 'sab' : mode,   // copies: read in place, from the page's block of the arena
       guestMetrics: this.#guestMetrics,
     });
 
@@ -605,10 +618,17 @@ export class Clockwork {
     const epoch = this.#lifeEpoch;
     this.#setEngineState('booting', 'init');
     try {
-      const copy = readCopy(await this.#config.copies.fetch(COPY_PART.ARENA | COPY_PART.METRICS, encodeWants([])));
-      if (epoch !== this.#lifeEpoch) throw new Error("shut down while starting");
-      this.#takeCopy(copy);
-      if (!this.#metricsReader.bufferConstants) throw new Error("the host's first copy has no arena tables");
+      // A host that makes its copies on the engine's thread returns the latest one, made for the request before
+      // this one, which can be without the state. Request it again, for up to 2 seconds.
+      this.#mirror = this.#mirrorRings = null;
+      for (let tries = 0; !this.#mirror; tries++) {
+        if (tries === 200) throw new Error("the host's copies have no state");
+        if (tries) await new Promise((resolve) => setTimeout(resolve, 10));
+        this.#stateRequested = performance.now();
+        const copy = readCopy(await this.#config.copies.fetch(COPY_PART.STATE, encodeWants([])));
+        if (epoch !== this.#lifeEpoch) throw new Error("shut down while starting");
+        this.#takeCopy(copy);
+      }
       this.#initialized = true;
       this.#initializing = false;
       this.bootStats.initDuration = performance.now() - this.bootStats.initStartTime;
@@ -624,8 +644,10 @@ export class Clockwork {
     }
   }
 
-  // A copy, taken: the arena's tables when it carries them, its metrics, its windows.
+  // A copy, taken: its state into the page's block (copies mode), or the arena's tables and metrics when it carries
+  // those parts (the worklet's copies, postMessage mode), and its windows.
   #takeCopy(copy) {
+    if (copy.state) this.#takeState(copy);
     if (copy.arena) {
       const bc = readArena(copy.arena, 0).constants;
       this.#metricsReader.initSharedViews(null, 0, bc);
@@ -633,6 +655,66 @@ export class Clockwork {
     }
     this.#copies.take(copy);
     if (copy.metrics) this.#metricsReader.updateSnapshot(copy.metrics);
+  }
+
+  // A copy's state, written into the page's block. The arena's tables are read from the block the first time, and
+  // again when the engine's generation has moved or the arena is another size. Then the messages that have gone
+  // through the rings since the last copy are raised as events.
+  #takeState(copy) {
+    const { state } = copy;
+    // A host that returns the latest copy it made can return one copy twice. Its state is in the block already.
+    if (this.#mirror && copy.serial === this.#stateSerial) return;
+    this.#stateSerial = copy.serial;
+    const fresh = !this.#mirror || this.#mirror.byteLength !== state.arenaBytes;
+    if (fresh) this.#mirror = new ArrayBuffer(state.arenaBytes);
+    placeState(new Uint8Array(this.#mirror), state);
+    if (fresh || copy.generation !== this.#copiesArena) {
+      const bc = readArena(this.#mirror, 0).constants;
+      this.#metricsReader.initSharedViews(this.#mirror, 0, bc);
+      this.#copiesArena = copy.generation;
+      if (fresh) {
+        this.#mirrorRings = null;
+        return;
+      }
+    }
+    if (!this.#mirrorRings) {
+      // The rings are watched from the second state taken. The first can be old: a sandboxed engine returns the
+      // newest state it has copied, and it may have copied that for an earlier reader. A tap opened on an old
+      // state would raise every message since then. The second state was copied after this client's first
+      // request. A tap starts at its ring's present write position, so the events are of what happens from here on.
+      const bc = this.#metricsReader.bufferConstants;
+      const rings = engineRings(this.#mirror, 0, bc);
+      this.#mirrorRings = Object.fromEntries(Object.entries(rings).map(([name, ring]) => [name, { ring, tap: new RingTap(ring) }]));
+      return;
+    }
+    this.#raiseRingEvents();
+  }
+
+  // The messages written to the block's rings since they were last walked. One that went into the engine is raised
+  // as shared-memory mode's log worker raises it ('out:osc' and the events decoded from it). One that came out of
+  // the engine is raised as a reply is ('in' and its decoded events, 'debug' for the engine's log lines). Each has
+  // the engine's render time at this copy as its timestamp.
+  #raiseRingEvents() {
+    if (!this.#mirrorRings) return;
+    const seenAt = this.#mirrorClock({ sharedBuffer: this.#mirror, arenaBase: 0, bufferConstants: this.#metricsReader.bufferConstants });
+    const { ingress, egress, nrtEgress } = this.#mirrorRings;
+    const sent = [];
+    ingress.tap.poll(0, (token, offset, length, sequence) => {
+      sent.push({ sourceId: token, oscData: ingress.ring.bytes.slice(offset, offset + length), sequence, timestamp: seenAt });
+    });
+    if (sent.length) this.#deliverOscLog(sent);
+    for (const { ring, tap } of [egress, nrtEgress]) {
+      tap.poll(0, (token, offset, length, sequence) => {
+        if (length) this.#deliverInbound(ring.bytes.slice(offset, offset + length), sequence, seenAt);
+      });
+    }
+  }
+
+  // Whether anything listens for the messages into or out of the engine: in copies mode the state is requested
+  // while something does, as it is while its counters or tables are read.
+  #listensForMessages() {
+    const e = this.#eventEmitter;
+    return ['out:osc', 'out', 'out:text', 'out:html', 'in', 'in:osc', 'in:text', 'in:html', 'debug'].some((name) => e.hasListeners(name));
   }
 
   // Each frame the page draws, a copy of what it read lately, one at a time; nothing while nothing is read, or while
@@ -644,8 +726,13 @@ export class Clockwork {
       if (epoch !== this.#lifeEpoch) return;
       const { wants, metrics, params } = this.#copies.wants();
       const stale = this.#copies.generation !== this.#copiesArena;
-      if (wants.length || metrics || params || stale) {
-        const parts = (metrics ? COPY_PART.METRICS : 0) | (stale ? COPY_PART.ARENA : 0) | (params ? COPY_PART.PARAMS : 0);
+      // The state while it is read or listened to, and at once when the engine's generation has moved, but no
+      // more often than every STATE_COPY_MS. The windows with every frame.
+      const now = performance.now();
+      const state = (metrics || params || stale || this.#listensForMessages()) && (stale || now - this.#stateRequested >= STATE_COPY_MS);
+      if (wants.length || state) {
+        if (state) this.#stateRequested = now;
+        const parts = state ? COPY_PART.STATE : 0;
         try {
           const copy = readCopy(await this.#config.copies.fetch(parts, encodeWants(wants)));
           if (epoch === this.#lifeEpoch) this.#takeCopy(copy);
@@ -1246,10 +1333,10 @@ export class Clockwork {
     const bc = this.#metricsReader.bufferConstants;
     if (!bc) return null;
 
-    if (this.#config.mode !== 'sab') {
+    this.#copies?.metrics();   // read: the next copies hold it
+    if (this.#config.mode === 'postMessage') {
       // The copy's metrics part is METRICS followed by the window, copied as
       // one unit, so the window starts where the metrics end.
-      this.#copies.metrics();
       const snapshot = this.#metricsReader.getSnapshotBuffer();
       if (!snapshot) return null;
       return { buffer: snapshot, offset: bc.METRICS_SIZE, size: bc.GUEST_WINDOW_SIZE };
@@ -1337,6 +1424,7 @@ export class Clockwork {
     const bc = this.#metricsReader.bufferConstants;
     if (!bc || !bc.PARAMS_SIZE) return null;
     const sab = this.#metricsReader.sharedBuffer;
+    if (this.#mirror) this.#copies.params();   // read: the next copies hold the state, which has the table
     if (!sab) {
       const table = this.#copies.params();
       if (this.#config.mode === 'postMessage') this.#tellWorkletWants();
@@ -1441,7 +1529,7 @@ export class Clockwork {
     if (!bc || bc.TAPS_START == null || bc.TAP_SLOT_COUNT == null) return null;
     if (tapNum < 0 || tapNum >= bc.TAP_SLOT_COUNT) return null;
 
-    if (!this.#metricsReader.sharedBuffer) return this.#fromCopies(() => this.#copies.window(COPY_SOURCE.TAP, tapNum, frames));
+    if (this.#copies) return this.#fromCopies(() => this.#copies.window(COPY_SOURCE.TAP, tapNum, frames));
     return readTapSlot(this.#getTapSlotViews(tapNum), frames);
   }
 
@@ -1460,7 +1548,7 @@ export class Clockwork {
     const bc = this.#metricsReader.bufferConstants;
     if (!bc || bc.TAPS_START == null || bc.TAP_SLOT_COUNT == null) return null;
     if (tapNum < 0 || tapNum >= bc.TAP_SLOT_COUNT) return null;
-    if (!this.#metricsReader.sharedBuffer) return this.#fromCopies(() => this.#copies.activations(COPY_SOURCE.TAP, tapNum));
+    if (this.#copies) return this.#fromCopies(() => this.#copies.activations(COPY_SOURCE.TAP, tapNum));
     return tapSlotActivations(this.#getTapSlotViews(tapNum));
   }
 
@@ -1474,7 +1562,7 @@ export class Clockwork {
 
     const bc = this.#metricsReader.bufferConstants;
     if (!bc || bc.TAPS_START == null || bc.TAP_SLOT_COUNT == null) return [];
-    if (!this.#metricsReader.sharedBuffer) return this.#copies.live(COPY_SOURCE.TAP);
+    if (this.#copies) return this.#copies.live(COPY_SOURCE.TAP);
 
     const taps = [];
     for (let i = 0; i < bc.TAP_SLOT_COUNT; i++) {
@@ -1502,7 +1590,7 @@ export class Clockwork {
     if (!this.#initialized) return null;
     const bc = this.#metricsReader.bufferConstants;
     if (!bc || bc.SCOPE_START == null || slot < 0 || slot >= bc.SCOPE_SLOTS) return null;
-    if (!this.#metricsReader.sharedBuffer) return this.#fromCopies(() => this.#copies.window(COPY_SOURCE.SCOPE, slot, frames));
+    if (this.#copies) return this.#fromCopies(() => this.#copies.window(COPY_SOURCE.SCOPE, slot, frames));
     const views = scopeSlotViews(this.#metricsReader.sharedBuffer, this.#metricsReader.arenaBase + bc.SCOPE_START + slot * bc.SCOPE_SLOT_SIZE,
       { headerBytes: bc.SCOPE_HEADER_SIZE, frames: bc.SCOPE_FRAMES, channels: bc.SCOPE_CHANNELS });
     return readScopeSlot(views, frames);
@@ -2412,40 +2500,7 @@ export class Clockwork {
       this.#eventEmitter.emit('error', new Error(`${workerName}: ${error}`));
     });
 
-    this.#osc.onOscLog((entries) => {
-      for (const entry of entries) {
-        const scheduledTime = oscFast.getBundleTimeTag(entry.oscData) || null;
-        this.#eventEmitter.emit('out:osc', {
-          oscData: entry.oscData,
-          sourceId: entry.sourceId,
-          sequence: entry.sequence,
-          timestamp: entry.timestamp,
-          scheduledTime,
-        });
-
-        const needsDecode = this.#eventEmitter.hasListeners('out') ||
-          this.#eventEmitter.hasListeners('out:text') ||
-          this.#eventEmitter.hasListeners('out:html') ||
-          this.#config.debug || this.#config.debugOscOut;
-        if (needsDecode) {
-          try {
-            const msg = oscFast.decodePacket(entry.oscData);
-            this.#eventEmitter.emit('out', msg);
-
-            if (this.#eventEmitter.hasListeners('out:text') || this.#config.debug || this.#config.debugOscOut) {
-              const maxLen = this.#config.activityEvent.oscOutMaxLineLength ?? this.#config.activityEvent.maxLineLength;
-              const text = formatOscText(msg, maxLen);
-              this.#eventEmitter.emit('out:text', { text, sequence: entry.sequence, timestamp: entry.timestamp, scheduledTime });
-            }
-
-            if (this.#eventEmitter.hasListeners('out:html')) {
-              const html = formatBundleHtml(msg, entry.sequence, entry.timestamp, this.#logStart(entry.timestamp), entry.sourceId);
-              this.#eventEmitter.emit('out:html', { html, sequence: entry.sequence, timestamp: entry.timestamp });
-            }
-          } catch (e) { /* skip decoded events on decode failure */ }
-        }
-      }
-    });
+    this.#osc.onOscLog((entries) => this.#deliverOscLog(entries));
 
     if (this.#config.debug || this.#config.debugOscIn) {
       this.on('in:text', ({ text }) => console.log(`[← OSC] ${text}`));
@@ -2511,6 +2566,43 @@ export class Clockwork {
       },
     });
     await this.#front.init();
+  }
+
+  // Messages that went into the engine, as the transport's log gives them (and, in copies mode, the page's block of
+  // the arena): 'out:osc' for each, and the events decoded from it when they have listeners.
+  #deliverOscLog(entries) {
+    for (const entry of entries) {
+      const scheduledTime = oscFast.getBundleTimeTag(entry.oscData) || null;
+      this.#eventEmitter.emit('out:osc', {
+        oscData: entry.oscData,
+        sourceId: entry.sourceId,
+        sequence: entry.sequence,
+        timestamp: entry.timestamp,
+        scheduledTime,
+      });
+
+      const needsDecode = this.#eventEmitter.hasListeners('out') ||
+        this.#eventEmitter.hasListeners('out:text') ||
+        this.#eventEmitter.hasListeners('out:html') ||
+        this.#config.debug || this.#config.debugOscOut;
+      if (needsDecode) {
+        try {
+          const msg = oscFast.decodePacket(entry.oscData);
+          this.#eventEmitter.emit('out', msg);
+
+          if (this.#eventEmitter.hasListeners('out:text') || this.#config.debug || this.#config.debugOscOut) {
+            const maxLen = this.#config.activityEvent.oscOutMaxLineLength ?? this.#config.activityEvent.maxLineLength;
+            const text = formatOscText(msg, maxLen);
+            this.#eventEmitter.emit('out:text', { text, sequence: entry.sequence, timestamp: entry.timestamp, scheduledTime });
+          }
+
+          if (this.#eventEmitter.hasListeners('out:html')) {
+            const html = formatBundleHtml(msg, entry.sequence, entry.timestamp, this.#logStart(entry.timestamp), entry.sourceId);
+            this.#eventEmitter.emit('out:html', { html, sequence: entry.sequence, timestamp: entry.timestamp });
+          }
+        } catch (e) { /* skip decoded events on decode failure */ }
+      }
+    }
   }
 
   /*

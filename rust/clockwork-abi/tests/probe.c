@@ -77,6 +77,10 @@ int main(void) {
     F(ClockworkCopyHeader, magic); F(ClockworkCopyHeader, version); F(ClockworkCopyHeader, bytes);
     F(ClockworkCopyHeader, generation); F(ClockworkCopyHeader, arena_bytes); F(ClockworkCopyHeader, metrics_bytes);
     F(ClockworkCopyHeader, windows); F(ClockworkCopyHeader, params_bytes);
+    F(ClockworkCopyHeader, state_bytes); F(ClockworkCopyHeader, serial);
+    S(ClockworkCopyState);
+    F(ClockworkCopyState, arena_bytes); F(ClockworkCopyState, audio_offset); F(ClockworkCopyState, audio_bytes);
+    F(ClockworkCopyState, state_end);
     S(ClockworkCopyWindow);
     F(ClockworkCopyWindow, source); F(ClockworkCopyWindow, slot); F(ClockworkCopyWindow, channels);
     F(ClockworkCopyWindow, frames); F(ClockworkCopyWindow, activations); F(ClockworkCopyWindow, _reserved);
