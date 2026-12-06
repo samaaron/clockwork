@@ -131,7 +131,7 @@ export const CLOCK_DRIFT_US = 50;
 // the clock's anchors at 63 included: what the reader copies from the SAB
 // before the context writes its own slots over 51-52 (METRICS_SIZE / 4 in
 // shared_memory.h).
-export const SAB_METRICS_WORDS = 80;   // METRICS_SIZE / 4: the engine's block, 77 fields in use
+export const SAB_METRICS_WORDS = 80;   // the words clockwork writes in the engine's metrics, 77 in use; the guest's counters follow them
 
 // =============================================================================
 // Context metrics [51-52, 64-67] (written by main thread into merged array only)
@@ -215,6 +215,9 @@ export const CTX_HAS_PLAYBACK_STATS = 90;    // 1 if Chrome playbackStats availa
  */
 export const GUEST_METRICS_BASE = 91;
 export const GUEST_METRICS_COUNT = 32;
+// Where the guest's counters are in the ENGINE's metrics: the last words, after the ones clockwork writes
+// (SAB_METRICS_WORDS). The guest sets them through DspHost::metric (src/dsp_api.h).
+export const ENGINE_GUEST_METRICS_BASE = SAB_METRICS_WORDS;
 
 // Merged array size (slots 0-62 from SAB/snapshot, 50-52 and 64-67 context, 68-74 audio, 91+ the guest's)
 export const MERGED_ARRAY_SIZE = GUEST_METRICS_BASE + GUEST_METRICS_COUNT;  // 123

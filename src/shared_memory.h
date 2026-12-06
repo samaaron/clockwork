@@ -55,7 +55,9 @@ constexpr uint32_t IN_ARRIVALS_CAPACITY    = 1024;
 constexpr uint32_t IN_ARRIVALS_HEADER_SIZE = 16;
 constexpr uint32_t IN_ARRIVAL_SIZE         = 16;
 constexpr uint32_t IN_ARRIVALS_SIZE        = IN_ARRIVALS_HEADER_SIZE + IN_ARRIVALS_CAPACITY * IN_ARRIVAL_SIZE;
-constexpr uint32_t METRICS_SIZE       = 320;   // Performance metrics: 80 fields * 4 bytes = 320 bytes (multiple of 8); 77 in use
+// The guest's counters, the last words of the metrics (DspHost::metric, dsp_api.h's CLOCKWORK_GUEST_METRICS).
+constexpr uint32_t GUEST_METRICS_WORDS = 32;
+constexpr uint32_t METRICS_SIZE       = 448;   // Performance metrics: clockwork's 80 fields (77 in use), then the guest's 32; 4 bytes each (a multiple of 8)
 constexpr uint32_t GLOBAL_OFFSET_SIZE = 4;     // Global timing offset in milliseconds (int32, atomic) - for multi-system sync (Ableton Link, NTP, etc.)
 constexpr uint32_t CLOCK_STATE_SIZE = 40; // ClockworkClock session state: 3 atomic uint64 + 3 atomic uint32 + 4 padding = 40 bytes
 
@@ -852,7 +854,12 @@ struct alignas(4) PerformanceMetrics {
     // reader checks before it offers the user something the engine cannot do.
     std::atomic<uint32_t> subsystems;                // 76
     std::atomic<uint32_t> reserved[3];               // 77-79: room for what comes next, 0
+    // The guest's counters, which it sets through DspHost::metric and names for its clients. Clockwork reads
+    // none of them. Zeroed when a guest instance is made.
+    std::atomic<uint32_t> guest[GUEST_METRICS_WORDS];   // 80-111
 };
+static_assert(offsetof(PerformanceMetrics, guest) == 80u * sizeof(uint32_t),
+              "the guest's counters follow clockwork's 80 words: a reader finds counter N at word 80 + N");
 
 // The session clock — ClockworkClockState, its snapshot and readClockworkClock()
 // — lives in clockwork_clock_state.h (included above). The size check stays

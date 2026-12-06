@@ -58,7 +58,7 @@ fn every_struct_is_the_header_s_size_and_every_field_is_at_the_header_s_offset()
         guest_config, guest_config_bytes, fp_env,
     });
     expect!(mine, DspHost { ctx, emit_osc, log, open_sink, send_sink, free_bytes, asset_release,
-        alloc_bytes, tap_open, tap_write, tap_close, flush_schedule, param_define, param_value, param_set });
+        alloc_bytes, tap_open, tap_write, tap_close, flush_schedule, param_define, param_value, param_set, metric });
     {
         use lanes::ClockworkBlockTime;
         expect!(mine, ClockworkBlockTime {
@@ -122,7 +122,7 @@ fn every_struct_is_the_header_s_size_and_every_field_is_at_the_header_s_offset()
         guest_bytes, area_count, area_bytes, entry_count, entry_bytes, state, generation, reserved,
         areas, entries,
     });
-    let consts: [(&str, i64); 37] = [
+    let consts: [(&str, i64); 38] = [
         ("CLOCKWORK_E_NO_INSTANCE", ClockworkStatus::E_NO_INSTANCE.0 as i64),
         ("CLOCKWORK_E_TIMEOUT", ClockworkStatus::E_TIMEOUT.0 as i64),
         ("CLOCKWORK_WAIT_FOREVER", CLOCKWORK_WAIT_FOREVER as i64),
@@ -158,6 +158,7 @@ fn every_struct_is_the_header_s_size_and_every_field_is_at_the_header_s_offset()
         ("CLOCKWORK_ARENA_GUEST_PERSIST", ClockworkArenaRegion::GUEST_PERSIST.0 as i64),
         ("CLOCKWORK_ARENA_CLOCKWORK_IN_ARRIVALS", ClockworkArenaRegion::CLOCKWORK_IN_ARRIVALS.0 as i64),
         ("CLOCKWORK_GEOM_ARRIVALS_HEADER_BYTES", geom::ARRIVALS_HEADER_BYTES as i64),
+        ("CLOCKWORK_GUEST_METRICS", CLOCKWORK_GUEST_METRICS as i64),
         ("CLOCKWORK_GEOM_TAP_TRACK_FIRST", geom::TAP_TRACK_FIRST as i64),
         ("CLOCKWORK_TAP_IN", CLOCKWORK_TAP_IN as i64),
     ];

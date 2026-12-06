@@ -311,6 +311,7 @@ export class MetricsReader {
    */
   updateMergedArray(context = {}) {
     const arr = this.#mergedArray;
+    let engineWords = null;   // the engine's metrics, with the guest's counters after clockwork's words
 
     // Copy slots 0-49 from SAB or snapshot
     if (this.#mode === 'postMessage') {
@@ -319,6 +320,7 @@ export class MetricsReader {
         const words = Math.min(MetricsOffsets.SAB_METRICS_WORDS, this.#cachedSnapshotBuffer.byteLength >> 2);
         const view = new Uint32Array(this.#cachedSnapshotBuffer, 0, words);
         arr.set(view);
+        engineWords = new Uint32Array(this.#cachedSnapshotBuffer, 0, this.#cachedSnapshotBuffer.byteLength >> 2);
       }
       // PM mode: overlay transport metrics into the merged array
       if (context.transportMetrics) {
@@ -330,7 +332,9 @@ export class MetricsReader {
         }
       }
     } else if (this.#metricsView) {
-      arr.set(this.#metricsView);
+      // The words clockwork writes. The engine's block goes on with the guest's counters, which are merged below.
+      for (let i = 0; i < MetricsOffsets.SAB_METRICS_WORDS; i++) arr[i] = this.#metricsView[i];
+      engineWords = this.#metricsView;
     }
 
     // The page's own subsystems (MIDI, game controller input), which the
@@ -347,13 +351,16 @@ export class MetricsReader {
     const stateEnum = { unknown: 0, running: 1, suspended: 2, closed: 3, interrupted: 4 };
     arr[MetricsOffsets.CTX_AUDIO_CONTEXT_STATE] = stateEnum[stateStr] ?? 0;
 
-    // The guest's own numbers, by declared name into the declared slot. A
-    // value for a name that was never declared has nowhere to go and is
-    // dropped; a declared name with no value this tick reads zero.
+    // The guest's numbers, by declared name into the declared slot. A number comes from the page's client
+    // when it gives one for that name (what only the client knows: a pool it keeps in the page). Otherwise it is
+    // the counter the guest set in the engine (DspHost::metric), which every reader on every target sees alike.
+    // A value for a name that was never declared has nowhere to go and is dropped; a declared name that neither
+    // gives reads zero.
     const guestValues = context.guestMetrics || {};
     for (const [name, def] of Object.entries(this.#guestMetrics)) {
       const v = guestValues[name];
-      arr[MetricsOffsets.GUEST_METRICS_BASE + def.slot] = Number.isFinite(v) ? v : 0;
+      const counter = engineWords?.[MetricsOffsets.ENGINE_GUEST_METRICS_BASE + def.slot];
+      arr[MetricsOffsets.GUEST_METRICS_BASE + def.slot] = Number.isFinite(v) ? v : (counter ?? 0);
     }
 
 

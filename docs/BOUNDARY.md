@@ -70,6 +70,8 @@ param_define(ctx, entries, count, declare, replace or retire parameters
              slots)
 param_value(ctx, slot)            a parameter's value now
 param_set(ctx, slot, value)       set a parameter's value as the guest
+metric(ctx, slot, value)          set one of the guest's counters in the
+                                  engine's metrics
 ```
 
 Not all callbacks can be called from all threads:
@@ -87,6 +89,7 @@ Not all callbacks can be called from all threads:
 | `flush_schedule` | `dsp_process` and `dsp_osc`, where the schedule is driven |
 | `param_define` | `dsp_new`, and the guest's own calls on the audio thread; never another thread |
 | `param_value` / `param_set` | the audio thread; neither allocates or blocks |
+| `metric` | any, including the audio thread; one store |
 
 `emit_osc` and `send_sink` both return non-zero on accept; a full ring or sink
 drops and counts rather than blocking, so a refusal is visible.
@@ -679,9 +682,17 @@ new Clockwork({
 ```
 
 `slot` indexes the reserved guest range (js/lib/guest_metrics.js checks it
-where it is supplied); the client fills values from `clientMetrics()`, and
-`getMetricsSchema()` reports clockwork's schema with the guest's folded in.
-`test/guest_metrics.test.mjs` exercises the check.
+where it is supplied), and `getMetricsSchema()` reports clockwork's schema
+with the guest's folded in. `test/guest_metrics.test.mjs` exercises the check.
+
+A declared metric's value has one of two sources. The guest sets a counter in
+the engine with `DspHost::metric(ctx, slot, value)`: the engine's metrics end
+with `CLOCKWORK_GUEST_METRICS` (32) words that are the guest's, which clockwork
+names and reads none of, and which reach every reader the metrics reach, on
+every target. Or the page's client gives the value from `clientMetrics()`, for
+what only the client knows (a pool it keeps in the page). Where the client
+gives a value for a name, that is the one reported; otherwise it is the
+engine's counter. A new guest instance starts with its counters at 0.
 
 `request(verb, args, { reply, error, match, timeoutMs })` is the
 request/reply shape every guest's verbs share (`/tau/spawn` → `/tau/spawned`,

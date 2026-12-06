@@ -157,7 +157,14 @@ pub struct DspHost {
     >,
     pub param_value: Option<unsafe extern "C" fn(ctx: *mut c_void, slot: u32) -> f32>,
     pub param_set: Option<unsafe extern "C" fn(ctx: *mut c_void, slot: u32, value: f32) -> c_int>,
+    /// Sets one of the guest's counters, the last [`CLOCKWORK_GUEST_METRICS`]
+    /// words of the engine's metrics, which clockwork names and reads none
+    /// of. A slot past the last is ignored. Callable from the audio thread.
+    pub metric: Option<unsafe extern "C" fn(ctx: *mut c_void, slot: u32, value: u32)>,
 }
+
+/// The counters a guest has in the engine's metrics (`DspHost::metric`).
+pub const CLOCKWORK_GUEST_METRICS: u32 = 32;
 
 /// What `dsp_describe` answers. Static: describable before any instance.
 #[repr(C)]

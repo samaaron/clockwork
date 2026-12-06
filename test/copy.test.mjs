@@ -29,6 +29,7 @@ import { bootEngine, block, haveWasm, testIf, sendToEngine } from "./engine_boot
 import { engineRings, RingTap } from "../js/lib/ring.js";
 import * as osc from "../js/lib/osc_fast.js";
 import { arrivalsReader } from "../js/lib/arrivals.js";
+import { SAB_METRICS_WORDS } from "../js/lib/metrics_offsets.js";
 
 const maybe = testIf(haveWasm, "dist/wasm/clockwork.wasm");
 
@@ -340,8 +341,10 @@ maybe("a Clockwork whose engine is elsewhere reads the copies its host returns",
   const view = (r) => new Uint8Array(r.buffer, r.offset, r.size);
   same8(view(engine.readWindow()), new Uint8Array(buffer, arenaBase + bc.GUEST_WINDOW_START, bc.GUEST_WINDOW_SIZE), "the guest's window");
   same8(view(engine.readParamsRegion()), new Uint8Array(buffer, arenaBase + bc.PARAMS_START, bc.PARAMS_SIZE), "the parameter table's region");
-  const words = bc.METRICS_SIZE >> 2;
-  assert.deepEqual([...engine.getMetricsArray().subarray(0, words)], [...new Uint32Array(buffer, arenaBase + bc.METRICS_START, words)], "every word of the metrics");
+  // The words of the metrics that Clockwork writes. The engine's block goes on with the guest's counters, which the client
+  // reports under their declared names (guest_metrics.test.mjs).
+  const words = SAB_METRICS_WORDS;
+  assert.deepEqual([...engine.getMetricsArray().subarray(0, words)], [...new Uint32Array(buffer, arenaBase + bc.METRICS_START, words)], "every one of clockwork's words of the metrics");
   // The state is requested about 15 times a second, not with every frame.
   assert.ok(requests.filter((a) => a.parts === 0).length > 0, "every copy requested the state");
   assert.throws(() => engine.send("/status"), /copies mode/, "it sends nothing: the engine is its host's");

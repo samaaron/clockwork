@@ -50,6 +50,7 @@
  *   /dummy/tone
  *   /dummy/echo
  *   /dummy/ping                 -> /dummy/pong
+ *   /dummy/metric ,ii <slot> <value>   sets one of the guest's counters (DspHost::metric)
  *   /dummy/flush                drops what clockwork holds for it ahead of time
  *   /dummy/when                 -> /dummy/when-was ,h <timetag>
  *   /dummy/log ,s <text>        -> DspHost::log, framed as /clockwork/debug
@@ -1132,6 +1133,12 @@ void dsp_osc(struct Dsp* dsp,
         uint32_t slot = 0; float v = 0.f;
         if (readIntFloat(bytes, len, "/dummy/param/tell", &slot, &v) && d->host.param_set)
             d->host.param_set(d->host.ctx, slot, v);
+        return;
+    }
+    if (addressIs(bytes, len, "/dummy/metric")) {
+        uint32_t slot = 0, value = 0;
+        if (readTwoInts(bytes, len, "/dummy/metric", &slot, &value) && d->host.metric)
+            d->host.metric(d->host.ctx, slot, value);
         return;
     }
     if (addressIs(bytes, len, "/dummy/ping")) {

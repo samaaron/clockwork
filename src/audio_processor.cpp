@@ -1205,6 +1205,15 @@ extern "C" {
         return clockwork_param_set(static_cast<ClockworkCore*>(ctx), slot, value, CLOCKWORK_PARAM_DEFINER_GUEST);
     }
 
+    // DspHost::metric: one of the guest's counters, the last words of the metrics (shared_memory.h,
+    // PerformanceMetrics::guest). Clockwork stores the value and reads none of them.
+    static_assert(GUEST_METRICS_WORDS == CLOCKWORK_GUEST_METRICS, "the metrics hold as many counters as the boundary gives a guest");
+    static void dsp_host_metric(void* ctx, uint32_t slot, uint32_t value) {
+        if (slot >= GUEST_METRICS_WORDS) return;
+        uint8_t* const base = clockwork::arena_base(static_cast<ClockworkCore*>(ctx));
+        if (base) clockwork::metrics_in(base)->guest[slot].store(value, std::memory_order_relaxed);
+    }
+
     // What the guest is handed: the callbacks, with its core as their context.
     static DspHost dsp_host_for(ClockworkCore* core) {
         return DspHost{ core, &dsp_host_emit_osc, &dsp_host_log,
@@ -1213,7 +1222,8 @@ extern "C" {
                         &dsp_host_alloc_bytes,
                         &dsp_host_tap_open, &dsp_host_tap_write,
                         &dsp_host_tap_close, &dsp_host_flush_schedule,
-                        &dsp_host_param_define, &dsp_host_param_value, &dsp_host_param_set };
+                        &dsp_host_param_define, &dsp_host_param_value, &dsp_host_param_set,
+                        &dsp_host_metric };
     }
 
 #if CLOCKWORK_SYNTH
@@ -2903,6 +2913,9 @@ extern "C" {
         try {
             std::array<char, DSP_REFUSAL_BYTES> why{};
             clockwork::Guest& g = st.guest;
+            // A new instance starts with its counters at 0 (DspHost::metric): the previous instance's do not carry over.
+            for (auto& counter : clockwork::metrics_in(clockwork::arena_base(core))->guest)
+                counter.store(0, std::memory_order_relaxed);
             { GuestCallScope guest(GuestCall::Boot); g.instance = dsp_new(&config, &host, why.data(), why.size()); }
             why.back() = '\0';   // a guest that filled it to the end
             if (!g.instance) {

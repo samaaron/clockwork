@@ -30,6 +30,7 @@ int main(void) {
     F(DspHost, send_sink); F(DspHost, free_bytes); F(DspHost, asset_release);
     F(DspHost, alloc_bytes); F(DspHost, tap_open); F(DspHost, tap_write); F(DspHost, tap_close);
     F(DspHost, flush_schedule); F(DspHost, param_define); F(DspHost, param_value); F(DspHost, param_set);
+    F(DspHost, metric);
     S(ClockworkBlockTime);
     F(ClockworkBlockTime, struct_bytes); F(ClockworkBlockTime, output_latency_frames); F(ClockworkBlockTime, audio_frames);
     F(ClockworkBlockTime, wall_ntp); F(ClockworkBlockTime, monotonic_secs); F(ClockworkBlockTime, link_host_micros);
@@ -172,6 +173,7 @@ int main(void) {
     printf("const CLOCKWORK_ARENA_GUEST_PERSIST %d\n", (int)CLOCKWORK_ARENA_GUEST_PERSIST);
     printf("const CLOCKWORK_ARENA_CLOCKWORK_IN_ARRIVALS %d\n", (int)CLOCKWORK_ARENA_CLOCKWORK_IN_ARRIVALS);
     printf("const CLOCKWORK_GEOM_ARRIVALS_HEADER_BYTES %d\n", (int)CLOCKWORK_GEOM_ARRIVALS_HEADER_BYTES);
+    printf("const CLOCKWORK_GUEST_METRICS %d\n", (int)CLOCKWORK_GUEST_METRICS);
     printf("const CLOCKWORK_GEOM_TAP_TRACK_FIRST %d\n", (int)CLOCKWORK_GEOM_TAP_TRACK_FIRST);
     printf("const CLOCKWORK_AREA_GUEST_PRIVATE %d\n", (int)CLOCKWORK_AREA_GUEST_PRIVATE);
     printf("const CLOCKWORK_AREA_GUEST_MEMORY_BULK %d\n", (int)CLOCKWORK_AREA_GUEST_MEMORY_BULK);

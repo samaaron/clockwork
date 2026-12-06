@@ -246,6 +246,9 @@ typedef struct DspTapHandle {
     uint32_t max_frames;
 } DspTapHandle;
 
+/* The counters a guest has in the engine's metrics (DspHost::metric). */
+#define CLOCKWORK_GUEST_METRICS 32u
+
 /* What the DSP may call back into. Every entry may be NULL; a DSP must check.
    `ctx` is clockwork's own and is passed back untouched. */
 typedef struct DspHost {
@@ -415,6 +418,16 @@ typedef struct DspHost {
                             const uint8_t* text, uint32_t text_bytes, uint32_t* slots);
     float   (*param_value)(void* ctx, uint32_t slot);
     int     (*param_set)(void* ctx, uint32_t slot, float value);
+
+    /* The guest's counters. The engine's metrics end with
+     * CLOCKWORK_GUEST_METRICS words that are the guest's: clockwork gives
+     * them no names and reads none of them, and they reach every reader the
+     * metrics reach (shared memory, a worklet's snapshots, a copy). This
+     * sets counter `slot` to `value`; a slot past the last is ignored. What
+     * a counter means is the guest's to declare to its clients
+     * (js/lib/guest_metrics.js: a name and a slot). Every counter is 0 when
+     * dsp_new is called. Callable from the audio thread: it is one store. */
+    void    (*metric)(void* ctx, uint32_t slot, uint32_t value);
 } DspHost;
 
 /* ── What the DSP says about itself ─────────────────────────────────────── */
