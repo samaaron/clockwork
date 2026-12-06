@@ -545,6 +545,7 @@ add_executable(clockwork_engine_tests
     test_guest_reconfigure.cpp
     test_control_plane_liveness.cpp
     test_ingest_overload.cpp
+    test_in_arrivals.cpp
     test_callback_watchdog.cpp
     test_headless_pacing.cpp
     test_audio_gap.cpp

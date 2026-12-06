@@ -151,3 +151,13 @@ export function block(x) {
   x.clockwork_tick(bootedCore, blockTime, 2, 0);
   blockFrames += 128;
 }
+
+// Writes `bytes`, one OSC message, to the engine's in ring with clockwork_client_send, as a client of the engine
+// does. `token` comes back on the engine's answers.
+export function sendToEngine({ x, memory, handle }, bytes, token = 0) {
+  const at = x.clockwork_worklet_alloc(bytes.length);
+  new Uint8Array(memory.buffer, at, bytes.length).set(bytes);
+  const status = x.clockwork_client_send(handle, at, bytes.length, token);
+  x.clockwork_worklet_free(at);
+  assert.equal(status, 0, "the engine's ring took the message");
+}

@@ -25,10 +25,10 @@ import { readCopy, placeState, encodeWants, CopyReader, COPY, COPY_PART, COPY_SO
 import { readArena } from "../js/lib/arena.js";
 import { readParams } from "../js/lib/params.js";
 import { Clockwork } from "../js/clockwork.js";
-import { bootEngine, block, haveWasm, testIf } from "./engine_boot.mjs";
+import { bootEngine, block, haveWasm, testIf, sendToEngine } from "./engine_boot.mjs";
 import { engineRings, RingTap } from "../js/lib/ring.js";
 import * as osc from "../js/lib/osc_fast.js";
-import { engineTimeReader } from "../js/lib/sample_clock.js";
+import { arrivalsReader } from "../js/lib/arrivals.js";
 
 const maybe = testIf(haveWasm, "dist/wasm/clockwork.wasm");
 
@@ -189,14 +189,38 @@ async function eventually(read, what) {
   assert.fail(`${what} never came`);
 }
 
-// Writes `bytes` to the engine's ingress ring with clockwork_client_send, as a client of the host does.
-function sendToEngine({ x, memory, handle }, bytes, token) {
-  const at = x.clockwork_worklet_alloc(bytes.length);
-  new Uint8Array(memory.buffer, at, bytes.length).set(bytes);
-  const status = x.clockwork_client_send(handle, at, bytes.length, token);
-  x.clockwork_worklet_free(at);
-  assert.equal(status, 0, "the engine's ring took the message");
+// The engine's records of when it took each message off its in ring, read where they lie.
+function arrivalsIn({ memory, arenaBase, constants: bc }) {
+  return arrivalsReader(memory.buffer, arenaBase + bc.IN_ARRIVALS_START,
+    { capacity: bc.IN_ARRIVALS_CAPACITY, recordBytes: bc.IN_ARRIVALS_RECORD_BYTES, headerBytes: bc.IN_ARRIVALS_HEADER_BYTES });
 }
+
+maybe("in copies mode a message is raised once the engine has taken it, with the time of the block that took it", async (t) => {
+  // A copy of the engine's state can hold a message that is on the ring and not yet taken, and the page sees a
+  // message some copies after the engine took it. Either way its timestamp is the time of the block that took it,
+  // so a bundle's time tag less the timestamp is how far ahead of its time the engine had it.
+  const booted = await bootEngine();
+  const requests = [];
+  const engine = new Clockwork({ mode: "copies", copies: hostOf(booted, requests) });
+  t.after(() => engine.destroy());
+  const sent = [];
+  engine.on("out:osc", (e) => sent.push(e));
+  await engine.init();
+  await eventually(() => requests.length >= 3, "three copies with the state");
+
+  // On the ring, and no block runs: the client takes copies that hold the message and raises nothing.
+  sendToEngine(booted, osc.copyEncoded(osc.encodeMessage("/clockwork/unknown-verb-held", [{ type: "int", value: 1 }])), 31);
+  const copies = requests.length;
+  await eventually(() => requests.length >= copies + 3, "three more copies");
+  assert.equal(sent.length, 0, "the engine has not taken the message");
+
+  // A block takes it, and more blocks run before the next copy.
+  for (let i = 0; i < 6; i++) block(booted.x);
+  await eventually(() => sent.length >= 1, "the message, once a block has taken it");
+  assert.equal(sent[0].sourceId, 31);
+  assert.ok(sent[0].timestamp > 0, "the engine had published a block");
+  assert.equal(sent[0].timestamp, arrivalsIn(booted).timeOf(sent[0].sequence), "the time of the block that took it, not of the copy");
+});
 
 maybe("in copies mode the messages into and out of the engine are raised as events, from the page's block of the arena", async (t) => {
   const booted = await bootEngine();
@@ -229,10 +253,10 @@ maybe("in copies mode the messages into and out of the engine are raised as even
   watching.ingress.poll(0, (token, offset, length, sequence) => wentIn.push({ token, sequence, bytes: [...inPlace.ingress.bytes.subarray(offset, offset + length)] }));
   assert.deepEqual(sent.map((e) => ({ token: e.sourceId, sequence: e.sequence, bytes: [...e.oscData] })), wentIn);
   assert.deepEqual(wentIn.map((m) => m.token), [11, 12]);
-  // each has the engine's time at the copy that brought it: after the engine's first block, and not after its time now
-  const engineNow = engineTimeReader()({ sharedBuffer: memory.buffer, arenaBase, bufferConstants: bc });
-  assert.ok(engineNow > 0, "the engine has published a block");
-  assert.ok(sent.every((e) => e.timestamp > 0 && e.timestamp <= engineNow), `timestamps ${sent.map((e) => e.timestamp)} against the engine's ${engineNow}`);
+  // each has the time of the block that took it, as the engine's records give it where they lie
+  const arrivals = arrivalsIn(booted);
+  assert.deepEqual(sent.map((e) => e.timestamp), sent.map((e) => arrivals.timeOf(e.sequence)), "each timestamp is the time of the block that took the message");
+  assert.ok(sent.every((e) => e.timestamp > 0), "and the engine had published a block");
   // what came out: every frame on the two egress rings, in each ring's order, byte for byte
   const cameOut = [];
   for (const name of ["egress", "nrtEgress"]) {

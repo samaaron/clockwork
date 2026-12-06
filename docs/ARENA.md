@@ -95,7 +95,7 @@ map reads them from the table rather than inferring them:
 A **public** region is a data contract: stable, versioned by this table,
 read by hand by any reader in a client process — a GUI, a spider, the web
 client, a Rust host. A **transport** region is touched only through the
-client code (the client ABI, or `js/lib/ring.js` on a browser thread
+client code (the client ABI, or `js/lib/ring.js` and `js/lib/arrivals.js` on a browser thread
 outside the worklet) and never parsed by anyone else. The areas say the
 same thing for whole runs of memory: everything in `clockwork-state`,
 `clockwork-audio` and `guest-public` is public, nothing else is, and
@@ -121,6 +121,7 @@ The regions:
 | `clockwork-in-ring` | transport | client | transport | block | fast | OSC into the engine |
 | `clockwork-rt-out-ring` | transport | clockwork | transport | block | fast | replies written inside the tick |
 | `clockwork-nrt-out-ring` | transport | clockwork | transport | change | fast | replies from the control thread |
+| `clockwork-in-arrivals` | transport | clockwork | transport | block | fast | when the engine took the in ring's messages: one record for each block that took any, holding the sequence number of the last message it took and the block's time; the newest 1024 are kept (`shared_memory.h`, `InArrival`). A reader with a message's sequence number finds the block that took it, and so how far ahead of its time tag a bundle arrived |
 | `guest-window` | guest-public | guest | public | change | bulk | whatever the guest publishes (SuperSonic: its node tree); its identity is in the entry's geometry |
 | `guest-config` | guest-private | host | guest + host | boot | bulk | the host's settings for the guest, copied at boot |
 | `guest-persist` | guest-private | guest | guest | change | bulk | what the guest keeps across a rebuild |

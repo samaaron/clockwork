@@ -122,7 +122,7 @@ fn every_struct_is_the_header_s_size_and_every_field_is_at_the_header_s_offset()
         guest_bytes, area_count, area_bytes, entry_count, entry_bytes, state, generation, reserved,
         areas, entries,
     });
-    let consts: [(&str, i64); 35] = [
+    let consts: [(&str, i64); 37] = [
         ("CLOCKWORK_E_NO_INSTANCE", ClockworkStatus::E_NO_INSTANCE.0 as i64),
         ("CLOCKWORK_E_TIMEOUT", ClockworkStatus::E_TIMEOUT.0 as i64),
         ("CLOCKWORK_WAIT_FOREVER", CLOCKWORK_WAIT_FOREVER as i64),
@@ -156,6 +156,8 @@ fn every_struct_is_the_header_s_size_and_every_field_is_at_the_header_s_offset()
         ("CLOCKWORK_ARENA_CLOCKWORK_TAPS", ClockworkArenaRegion::CLOCKWORK_TAPS.0 as i64),
         ("CLOCKWORK_OWNER_HOST", ClockworkArenaOwner::HOST.0 as i64),
         ("CLOCKWORK_ARENA_GUEST_PERSIST", ClockworkArenaRegion::GUEST_PERSIST.0 as i64),
+        ("CLOCKWORK_ARENA_CLOCKWORK_IN_ARRIVALS", ClockworkArenaRegion::CLOCKWORK_IN_ARRIVALS.0 as i64),
+        ("CLOCKWORK_GEOM_ARRIVALS_HEADER_BYTES", geom::ARRIVALS_HEADER_BYTES as i64),
         ("CLOCKWORK_GEOM_TAP_TRACK_FIRST", geom::TAP_TRACK_FIRST as i64),
         ("CLOCKWORK_TAP_IN", CLOCKWORK_TAP_IN as i64),
     ];

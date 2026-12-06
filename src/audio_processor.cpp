@@ -1944,6 +1944,12 @@ extern "C" {
     // arena begins them afresh.
     static void reset_rt_out_ring(ClockworkCore* core) { clockwork_lanes_reset_rt_out_ring(core); }
     static void reset_nrt_out_ring(ClockworkCore* core) { clockwork_lanes_reset_nrt_out_ring(core); }
+    // No block has taken a message: no records, and the region's capacity in the header.
+    static void reset_in_arrivals(ClockworkCore* core) {
+        uint8_t* const at = clockwork::arena_base(core) + clockwork::layout_of(core).in_arrivals_start;
+        memset(at, 0, IN_ARRIVALS_SIZE);
+        reinterpret_cast<InArrivalsHeader*>(at)->capacity = IN_ARRIVALS_CAPACITY;
+    }
     // The ids are the clients', shared between them: a new arena starts them.
     static void reset_node_id_counter(ClockworkCore* core) {
         reset_words(core, clockwork::layout_of(core).node_id_counter_start, NODE_ID_COUNTER_SIZE);
@@ -1996,13 +2002,14 @@ extern "C" {
         // so the enum and the list stay held to each other.
         { CLOCKWORK_ARENA_CLOCKWORK_CONTROL_RING,    nullptr },
         { CLOCKWORK_ARENA_CLOCKWORK_PARAMS,          &reset_params },
+        { CLOCKWORK_ARENA_CLOCKWORK_IN_ARRIVALS,     &reset_in_arrivals },
     };
     // Every region the enum names, once. The ids are 1..N and contiguous
     // (clockwork_arena.h: "stable numbers, in the order they lie"), so a
     // region added to the enum without a reset here does not compile, and
     // one listed twice does not either. The test holds the TABLE to this
     // list; this holds the list to the enum.
-    static constexpr uint32_t kRegionLast = CLOCKWORK_ARENA_CLOCKWORK_PARAMS;
+    static constexpr uint32_t kRegionLast = CLOCKWORK_ARENA_CLOCKWORK_IN_ARRIVALS;
     static constexpr bool region_resets_cover_every_region() {
         if (sizeof(kRegionResets) / sizeof(kRegionResets[0]) != kRegionLast) return false;
         for (uint32_t id = 1; id <= kRegionLast; ++id) {
@@ -3277,6 +3284,20 @@ extern "C" {
     // generation it was written for; above it, from a writer that reads no
     // generation word, for want of an instance. Holding it would replay it
     // into whatever build comes next. Nothing is rendered.
+    // Records that a block took `taken` messages off the in ring, when it took any: the sequence number of the last
+    // one, which the drain keeps, and the block's time (shared_memory.h, InArrival). The record is written before
+    // the count that makes it a reader's to read.
+    static void note_in_arrival(uint8_t* base, const clockwork::Layout& L, uint32_t taken,
+                                const ClockworkDrainState& drain, clockwork::Timetag blockTime) {
+        if (!taken) return;
+        auto* const header = reinterpret_cast<InArrivalsHeader*>(base + L.in_arrivals_start);
+        const uint64_t count = header->count.load(std::memory_order_relaxed);
+        InArrival& record = reinterpret_cast<InArrival*>(header + 1)[count % IN_ARRIVALS_CAPACITY];
+        record.sequence.store(static_cast<uint32_t>(drain.lastSeq), std::memory_order_relaxed);
+        record.ntp.store(blockTime.ntp(), std::memory_order_relaxed);
+        header->count.store(count + 1, std::memory_order_release);
+    }
+
     static void drain_without_guest(clockwork::CoreState& st) {
         clockwork::Ingress* const in = &st.ingress;
         uint8_t* const base = st.arena.laid_out();
@@ -3287,7 +3308,7 @@ extern "C" {
         constexpr uint32_t MAX_MESSAGES_PER_FRAME = 32;
         const auto blockTime = clockwork::Timetag::fromNtp(st.clock.block_ntp.load(std::memory_order_relaxed));
         ClockworkDrainStop stop = ClockworkDrainStop::Empty;
-        clockwork_drain_ring(
+        const uint32_t taken = clockwork_drain_ring(
             base + L.in_ring_start, L.profile.in_ring_bytes,
             &cursors->in_head, &cursors->in_tail, in->drain,
             ClockworkDrainMetrics{ &metrics->messages_processed, nullptr,
@@ -3308,6 +3329,7 @@ extern "C" {
                 return refused ? ClockworkDrainVerdict::Consume : ClockworkDrainVerdict::Retain;
             },
             &stop);
+        note_in_arrival(base, L, taken, in->drain, blockTime);
     }
 
     // A host that replaces the engine's memory rather than rebuild in it —
@@ -3589,7 +3611,7 @@ extern "C" {
             }
 
             ClockworkDrainStop stop = ClockworkDrainStop::Empty;
-            clockwork_drain_ring(
+            const uint32_t taken = clockwork_drain_ring(
                 base + L.in_ring_start, L.profile.in_ring_bytes,
                 &cursors->in_head, &cursors->in_tail, in.drain,
                 ClockworkDrainMetrics{ &metrics->messages_processed, nullptr,
@@ -3624,6 +3646,7 @@ extern "C" {
                     return ClockworkDrainVerdict::Consume;
                 },
                 &stop);
+            note_in_arrival(base, L, taken, in.drain, currentOscTime);
 
             // The walker resyncs and counts on corruption; policy — rate-
             // limited logging and the status flag — stays the engine's.

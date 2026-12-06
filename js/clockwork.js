@@ -30,6 +30,7 @@ import { ParamsReader, readParams } from "./lib/params.js";
 import { ringCursorsReader } from "./lib/ring_cursors_reader.js";
 import { ringMaxMessage, engineRings, RingTap } from "./lib/ring.js";
 import { engineTimeReader } from "./lib/sample_clock.js";
+import { arrivalsReader, sequenceAfter } from "./lib/arrivals.js";
 import { IN_WRITE_LOCK } from "./lib/ring_cursor_offsets.js";
 import { IN_BUFFER_USED_BYTES, OUT_BUFFER_USED_BYTES, NRT_OUT_BUFFER_USED_BYTES, IN_BUFFER_PEAK_BYTES, OUT_BUFFER_PEAK_BYTES, NRT_OUT_BUFFER_PEAK_BYTES, CTX_IN_BUFFER_CAPACITY, CTX_OUT_BUFFER_CAPACITY, CTX_NRT_OUT_BUFFER_CAPACITY } from "./lib/metrics_offsets.js";
 import * as oscFast from "./lib/osc_fast.js";
@@ -254,6 +255,8 @@ export class Clockwork {
   #mirrorRings = null;      // the engine's rings in the block, each with a RingTap: { ring, tap }
   #mirrorClock = engineTimeReader();   // the engine's time at the state in the block, as the other modes' workers read it
   #stateSerial = 0;         // the serial of the copy whose state is in the block
+  #mirrorArrivals = null;   // when the engine took each message off its in ring, from the block (lib/arrivals.js)
+  #mirrorWaiting = [];      // messages seen on the block's in ring that the engine had not taken yet
   #stateRequested = -Infinity;  // when a copy with the state was last requested (performance.now())
 
   /* Guest options are the product's to validate — clockwork enforces its own
@@ -685,6 +688,9 @@ export class Clockwork {
       const bc = this.#metricsReader.bufferConstants;
       const rings = engineRings(this.#mirror, 0, bc);
       this.#mirrorRings = Object.fromEntries(Object.entries(rings).map(([name, ring]) => [name, { ring, tap: new RingTap(ring) }]));
+      this.#mirrorArrivals = bc.IN_ARRIVALS_SIZE ? arrivalsReader(this.#mirror, bc.IN_ARRIVALS_START,
+        { capacity: bc.IN_ARRIVALS_CAPACITY, recordBytes: bc.IN_ARRIVALS_RECORD_BYTES, headerBytes: bc.IN_ARRIVALS_HEADER_BYTES }) : null;
+      this.#mirrorWaiting = [];
       return;
     }
     this.#raiseRingEvents();
@@ -692,16 +698,26 @@ export class Clockwork {
 
   // The messages written to the block's rings since they were last walked. One that went into the engine is raised
   // as shared-memory mode's log worker raises it ('out:osc' and the events decoded from it). One that came out of
-  // the engine is raised as a reply is ('in' and its decoded events, 'debug' for the engine's log lines). Each has
-  // the engine's render time at this copy as its timestamp.
+  // the engine is raised as a reply is ('in' and its decoded events, 'debug' for the engine's log lines), with the
+  // engine's time at this copy as its timestamp.
   #raiseRingEvents() {
     if (!this.#mirrorRings) return;
     const seenAt = this.#mirrorClock({ sharedBuffer: this.#mirror, arenaBase: 0, bufferConstants: this.#metricsReader.bufferConstants });
     const { ingress, egress, nrtEgress } = this.#mirrorRings;
-    const sent = [];
+    // A message that went into the engine is raised once a block has taken it, and its timestamp is that block's
+    // time (lib/arrivals.js): a bundle's time tag less it is how far ahead of its time the engine had the bundle.
+    // One still on the ring waits for a later state. One the engine took with no record kept, or dropped, or took
+    // in an arena without the records, has timestamp 0.
     ingress.tap.poll(0, (token, offset, length, sequence) => {
-      sent.push({ sourceId: token, oscData: ingress.ring.bytes.slice(offset, offset + length), sequence, timestamp: seenAt });
+      this.#mirrorWaiting.push({ sourceId: token, oscData: ingress.ring.bytes.slice(offset, offset + length), sequence });
     });
+    const arrivals = this.#mirrorArrivals, newest = arrivals ? arrivals.newest() : null;
+    const sent = [];
+    while (this.#mirrorWaiting.length && (!arrivals || (newest !== null && !sequenceAfter(this.#mirrorWaiting[0].sequence, newest)))) {
+      const message = this.#mirrorWaiting.shift();
+      message.timestamp = arrivals?.timeOf(message.sequence) ?? 0;
+      sent.push(message);
+    }
     if (sent.length) this.#deliverOscLog(sent);
     for (const { ring, tap } of [egress, nrtEgress]) {
       tap.poll(0, (token, offset, length, sequence) => {
