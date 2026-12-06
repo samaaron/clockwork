@@ -28,7 +28,7 @@ import { Clockwork } from "../js/clockwork.js";
 import { bootEngine, block, haveWasm, testIf, sendToEngine } from "./engine_boot.mjs";
 import { engineRings, RingTap } from "../js/lib/ring.js";
 import * as osc from "../js/lib/osc_fast.js";
-import { arrivalsReader } from "../js/lib/arrivals.js";
+import { ringTimesReader } from "../js/lib/ring_times.js";
 import { SAB_METRICS_WORDS } from "../js/lib/metrics_offsets.js";
 
 const maybe = testIf(haveWasm, "dist/wasm/clockwork.wasm");
@@ -192,7 +192,7 @@ async function eventually(read, what) {
 
 // The engine's records of when it took each message off its in ring, read where they lie.
 function arrivalsIn({ memory, arenaBase, constants: bc }) {
-  return arrivalsReader(memory.buffer, arenaBase + bc.IN_ARRIVALS_START,
+  return ringTimesReader(memory.buffer, arenaBase + bc.IN_ARRIVALS_START,
     { capacity: bc.IN_ARRIVALS_CAPACITY, recordBytes: bc.IN_ARRIVALS_RECORD_BYTES, headerBytes: bc.IN_ARRIVALS_HEADER_BYTES });
 }
 

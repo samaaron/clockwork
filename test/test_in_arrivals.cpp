@@ -3,7 +3,7 @@
 /*
  * test_in_arrivals.cpp — the engine records when it took each message off the in ring.
  *
- * A block that takes messages writes one record in the arena (shared_memory.h, InArrival): the sequence number of
+ * A block that takes messages writes one record in the arena (shared_memory.h, RingTimeRecord): the sequence number of
  * the last message it took, and the block's time on the engine's clock. A reader that holds a message's sequence number
  * finds from the records which block took it. That is how a log of what was sent to the engine gives each bundle's
  * lead time (its time tag less the time of the block that took it) to the block, however late the reader looks.
@@ -28,8 +28,8 @@ struct Sender {
     Engine e;
     uint8_t* const base = static_cast<uint8_t*>(clockwork_lanes_base(e.engine.core()));
     const RingCursors* const cursors = clockwork::cursors_in(base, clockwork::kDefaultLayout);
-    const InArrivalsHeader* const header =
-        reinterpret_cast<const InArrivalsHeader*>(base + clockwork::kDefaultLayout.in_arrivals_start);
+    const RingTimesHeader* const header =
+        reinterpret_cast<const RingTimesHeader*>(base + clockwork::kDefaultLayout.in_arrivals_start);
     ClockworkClient* client = nullptr;
     const osc_test::Packet ping = osc_test::message("/dummy/ping");
 
@@ -44,8 +44,8 @@ struct Sender {
 
     uint64_t count() const { return header->count.load(std::memory_order_acquire); }
     // Record number `i`, counting from the first one written.
-    const InArrival& record(uint64_t i) const {
-        return reinterpret_cast<const InArrival*>(header + 1)[i % IN_ARRIVALS_CAPACITY];
+    const RingTimeRecord& record(uint64_t i) const {
+        return reinterpret_cast<const RingTimeRecord*>(header + 1)[i % RING_TIMES_CAPACITY];
     }
     // The sequence number the next message written to the in ring takes.
     uint32_t nextSequence() const { return static_cast<uint32_t>(cursors->in_sequence.load()); }
@@ -65,7 +65,7 @@ struct Sender {
 TEST_CASE("in arrivals: a block that takes messages records the last one's sequence number and the block's time, and a block that takes none records nothing",
           "[engine][arrivals]") {
     Sender s;
-    REQUIRE(s.header->capacity == IN_ARRIVALS_CAPACITY);
+    REQUIRE(s.header->capacity == RING_TIMES_CAPACITY);
     const uint64_t before = s.count();
 
     const uint32_t first = s.nextSequence();
@@ -110,7 +110,7 @@ TEST_CASE("in arrivals: the newest records are kept, each written over the one a
     Sender s;
     const uint64_t before = s.count();
     const uint32_t first = s.nextSequence();
-    const uint32_t blocks = IN_ARRIVALS_CAPACITY + 3u;
+    const uint32_t blocks = RING_TIMES_CAPACITY + 3u;
     uint64_t took = 0;
     for (uint32_t i = 0; i < blocks; ++i) {
         s.send(1);
@@ -121,5 +121,5 @@ TEST_CASE("in arrivals: the newest records are kept, each written over the one a
     CHECK(s.record(before + blocks - 1).sequence.load() == first + blocks - 1u);
     CHECK(s.record(before + blocks - 1).ntp.load() == took);
     for (uint32_t i = 0; i < 3; ++i)
-        CHECK(s.record(before + i).sequence.load() == first + IN_ARRIVALS_CAPACITY + i);
+        CHECK(s.record(before + i).sequence.load() == first + RING_TIMES_CAPACITY + i);
 }

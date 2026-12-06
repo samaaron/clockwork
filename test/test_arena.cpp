@@ -124,7 +124,9 @@ const Expect kExpect[] = {
     { CLOCKWORK_ARENA_CLOCKWORK_CONTROL_RING,    clockwork::kDefaultLayout.control_ring_start,    CONTROL_RING_SIZE,    CLOCKWORK_OWNER_CLIENT,    TRANSPORT,   CHANGE, FAST, ARENA,   CLOCKWORK_AREA_CLOCKWORK_TRANSPORT },
     // When each block took the in ring's messages. Cold boot, with the in ring: the ring's sequence numbers run on
     // across a rebuild, and so do the records of them.
-    { CLOCKWORK_ARENA_CLOCKWORK_IN_ARRIVALS,     clockwork::kDefaultLayout.in_arrivals_start,     IN_ARRIVALS_SIZE,     CLOCKWORK_OWNER_CLOCKWORK, TRANSPORT,   BLOCK,  FAST, COLD,    CLOCKWORK_AREA_CLOCKWORK_TRANSPORT },
+    { CLOCKWORK_ARENA_CLOCKWORK_IN_ARRIVALS,     clockwork::kDefaultLayout.in_arrivals_start,     RING_TIMES_SIZE,     CLOCKWORK_OWNER_CLOCKWORK, TRANSPORT,   BLOCK,  FAST, COLD,    CLOCKWORK_AREA_CLOCKWORK_TRANSPORT },
+    // When each block wrote the RT out ring's messages. Cold boot, with that ring and its sequence numbers.
+    { CLOCKWORK_ARENA_CLOCKWORK_OUT_DEPARTURES,  clockwork::kDefaultLayout.out_departures_start,  RING_TIMES_SIZE,     CLOCKWORK_OWNER_CLOCKWORK, TRANSPORT,   BLOCK,  FAST, COLD,    CLOCKWORK_AREA_CLOCKWORK_TRANSPORT },
     // guest-public
     { CLOCKWORK_ARENA_GUEST_WINDOW,              clockwork::kDefaultLayout.guest_window_start,    clockwork::kDefaultLayout.profile.window_bytes,    CLOCKWORK_OWNER_GUEST,     PUB,         CHANGE, BULK, REBUILD, CLOCKWORK_AREA_GUEST_PUBLIC },
     // guest-private
@@ -227,10 +229,18 @@ TEST_CASE("arena: the geometry a reader walks by is in the table", "[arena]") {
     // The in ring's arrivals: a reader finds the header and each record by these.
     const auto* arrivals = entry(a, CLOCKWORK_ARENA_CLOCKWORK_IN_ARRIVALS);
     REQUIRE(arrivals != nullptr);
-    CHECK(arrivals->geom[CLOCKWORK_GEOM_ARRIVALS_CAPACITY]     == IN_ARRIVALS_CAPACITY);
-    CHECK(arrivals->geom[CLOCKWORK_GEOM_ARRIVALS_RECORD_BYTES] == sizeof(InArrival));
-    CHECK(arrivals->geom[CLOCKWORK_GEOM_ARRIVALS_HEADER_BYTES] == sizeof(InArrivalsHeader));
-    CHECK(arrivals->bytes == sizeof(InArrivalsHeader) + IN_ARRIVALS_CAPACITY * sizeof(InArrival));
+    CHECK(arrivals->geom[CLOCKWORK_GEOM_RING_TIMES_CAPACITY]     == RING_TIMES_CAPACITY);
+    CHECK(arrivals->geom[CLOCKWORK_GEOM_RING_TIMES_RECORD_BYTES] == sizeof(RingTimeRecord));
+    CHECK(arrivals->geom[CLOCKWORK_GEOM_RING_TIMES_HEADER_BYTES] == sizeof(RingTimesHeader));
+    CHECK(arrivals->bytes == sizeof(RingTimesHeader) + RING_TIMES_CAPACITY * sizeof(RingTimeRecord));
+    // The RT out ring's departures are laid out the same, straight after them.
+    const auto* departures = entry(a, CLOCKWORK_ARENA_CLOCKWORK_OUT_DEPARTURES);
+    REQUIRE(departures != nullptr);
+    CHECK(departures->geom[CLOCKWORK_GEOM_RING_TIMES_CAPACITY]     == RING_TIMES_CAPACITY);
+    CHECK(departures->geom[CLOCKWORK_GEOM_RING_TIMES_RECORD_BYTES] == sizeof(RingTimeRecord));
+    CHECK(departures->geom[CLOCKWORK_GEOM_RING_TIMES_HEADER_BYTES] == sizeof(RingTimesHeader));
+    CHECK(departures->bytes == arrivals->bytes);
+    CHECK(departures->offset == arrivals->offset + arrivals->bytes);
 }
 
 TEST_CASE("arena: one tap slot index space, the guest's slots then the track taps", "[arena]") {

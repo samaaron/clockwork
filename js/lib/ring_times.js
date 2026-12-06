@@ -1,18 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-Clockwork-Commercial
 // Copyright (c) 2026 Sam Aaron
 /*
- * arrivals.js — when the engine took a message off its in ring.
+ * ring_times.js — when the engine took a message off its in ring, and when it wrote one to its RT out ring.
  *
- * The engine keeps records in its arena (the in-arrivals region; src/shared_memory.h, InArrival). A block that
- * takes messages off the in ring writes one: the sequence number of the last message it took, and the block's time
- * on the engine's clock, which a bundle's time tag is held against. So a message was taken by the oldest record
- * whose sequence number is at or after the message's, and a bundle's time tag less that record's time is how far
- * ahead of its time the engine had it, to the block.
+ * The engine keeps records in two regions of its arena (src/shared_memory.h, RingTimeRecord). A block that takes
+ * messages off the in ring writes one arrival: the sequence number of the last message it took, and the block's
+ * time on the engine's clock, which a bundle's time tag is held against. A block that writes messages to the RT out
+ * ring writes one departure: the sequence number of the last message it wrote, and the block's time. So a message's
+ * block is the oldest record whose sequence number is at or after the message's. For a message sent to the engine,
+ * a bundle's time tag less that time is how far ahead of its time the engine had it, to the block. For a reply, it
+ * is when the guest wrote it.
  *
- * The region is a 16-byte header (the count of records written, a u64, then the capacity) and 16-byte records
+ * A region is a 16-byte header (the count of records written, a u64, then the capacity) and 16-byte records
  * (sequence, a spare word, the time as NTP 32.32). Record i is in slot i % capacity, so the newest `capacity` are
- * kept. Each region's place and sizes come from the arena's table (arena.js: IN_ARRIVALS_START and the three
- * geometry numbers).
+ * kept. Each region's place and sizes come from the arena's table (arena.js: IN_ARRIVALS_START or
+ * OUT_DEPARTURES_START, and the three geometry numbers).
  */
 
 /** Whether sequence number `a` comes after `b`. They are 32 bits and wrap. */
@@ -24,11 +26,11 @@ export function sequenceAfter(a, b) {
  * A reader over the region at `byteOffset` in `buffer`: the arena's memory, or a block that holds a copy of the
  * arena's state.
  * @returns {{ timeOf(sequence: number): number|null, newest(): number|null }}
- *   timeOf: the time (NTP seconds) of the block that took the message with this sequence number. null when no
- *   block has taken it yet, and when the record that would show which block took it has been written over.
- *   newest: the sequence number of the last message the engine has taken, or null when it has taken none.
+ *   timeOf: the time (NTP seconds) of the block that took, or wrote, the message with this sequence number. null
+ *   when no block has yet, and when the record that would show which block did has been written over.
+ *   newest: the sequence number of the last message recorded, or null when none has been.
  */
-export function arrivalsReader(buffer, byteOffset, { capacity, recordBytes, headerBytes }) {
+export function ringTimesReader(buffer, byteOffset, { capacity, recordBytes, headerBytes }) {
   const words = new Uint32Array(buffer, byteOffset, (headerBytes + capacity * recordBytes) >> 2);
   const count = () => Atomics.load(words, 0) + Atomics.load(words, 1) * 4294967296;
   const slot = (i) => (headerBytes + (i % capacity) * recordBytes) >> 2;

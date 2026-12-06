@@ -219,7 +219,10 @@ enum ClockworkArenaRegion {
     /* ── clockwork-transport, continued: a later addition keeps its number ── */
     CLOCKWORK_ARENA_CLOCKWORK_IN_ARRIVALS     = 20,  /* when the engine took the in ring's messages: a header,
                                                         then a record for each block that took any
-                                                        (shared_memory.h, InArrival) */
+                                                        (shared_memory.h, RingTimeRecord) */
+    CLOCKWORK_ARENA_CLOCKWORK_OUT_DEPARTURES  = 21,  /* when the engine wrote the RT out ring's messages:
+                                                        the same header, then a record for each block that
+                                                        wrote any */
 };
 
 /* The two scope slots, as slot indices into the scope: what left for the
@@ -248,10 +251,10 @@ enum ClockworkArenaGeom {
     CLOCKWORK_GEOM_PARAMS_CAPACITY     = 0,
     CLOCKWORK_GEOM_PARAMS_ENTRY_BYTES  = 1,
     CLOCKWORK_GEOM_PARAMS_HEADER_BYTES = 2,
-    /* the in ring's arrivals: records, a record's bytes, the header's bytes */
-    CLOCKWORK_GEOM_ARRIVALS_CAPACITY     = 0,
-    CLOCKWORK_GEOM_ARRIVALS_RECORD_BYTES = 1,
-    CLOCKWORK_GEOM_ARRIVALS_HEADER_BYTES = 2,
+    /* the in ring's arrivals and the RT out ring's departures: records, a record's bytes, the header's bytes */
+    CLOCKWORK_GEOM_RING_TIMES_CAPACITY     = 0,
+    CLOCKWORK_GEOM_RING_TIMES_RECORD_BYTES = 1,
+    CLOCKWORK_GEOM_RING_TIMES_HEADER_BYTES = 2,
     /* clock anchors: byte offsets within the region */
     CLOCKWORK_GEOM_ANCHOR_GLOBAL       = 0,   /* i32, milliseconds */
     /* scope */
