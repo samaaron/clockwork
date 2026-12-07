@@ -797,6 +797,15 @@ extern "C" {
         clockwork::CoreState* st = clockwork::state(core);
         return st && emit_osc_out(*st, token, osc, len);
     }
+    // Whether RT-out has room now for a frame carrying `osc_bytes` of OSC: the frame's header, the reply time and
+    // the OSC, as ring_buffer_write lays them down. For the audio thread, which is RT-out's only writer: room
+    // found here is still there when it writes.
+    static bool rt_out_has_room(const clockwork::CoreState& st, const RingCursors* cursors, uint32_t osc_bytes) {
+        const uint32_t footprint = (static_cast<uint32_t>(sizeof(Message)) + REPLY_TIME_BYTES + osc_bytes + 3u) & ~3u;
+        return ring_fits(static_cast<uint32_t>(cursors->out_head.load(std::memory_order_relaxed)),
+                         static_cast<uint32_t>(cursors->out_tail.load(std::memory_order_acquire)),
+                         st.arena.layout.profile.rt_out_ring_bytes, footprint);
+    }
 
     // The core's state behind a host callback's context, which is the core.
     static clockwork::CoreState& state_of(void* ctx) {
@@ -3280,11 +3289,7 @@ extern "C" {
         if (!cursors) return false;
         clockwork_sys_refuse(payload, size, reason, generation,
             [&made, &st, token, cursors](const uint8_t* d, uint32_t n) {
-                const uint32_t footprint =
-                    (static_cast<uint32_t>(sizeof(Message)) + n + 3u) & ~3u;
-                made = ring_fits(static_cast<uint32_t>(cursors->out_head.load(std::memory_order_relaxed)),
-                                 static_cast<uint32_t>(cursors->out_tail.load(std::memory_order_acquire)),
-                                 st.arena.layout.profile.rt_out_ring_bytes, footprint)
+                made = rt_out_has_room(st, cursors, n)
                     && emit_osc_out(st, token, d, n);
             });
         return made;

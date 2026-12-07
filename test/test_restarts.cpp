@@ -29,6 +29,7 @@
 #include "audio_processor.h"
 #include "core_state.h"
 #include "dsp_api.h"
+#include "ring/ring.h"   // ring_fits, Message, REPLY_TIME_BYTES
 
 #include <catch2/catch_test_macros.hpp>
 #include "clock/timetag.h"
@@ -38,6 +39,13 @@
 #include <cstring>
 #include <string>
 #include <vector>
+
+// RT-out writer (audio_processor.cpp), for a case that writes a frame of a chosen size.
+extern bool ring_buffer_write(
+    uint8_t* buffer_start, uint32_t buffer_size,
+    std::atomic<int32_t>* head, std::atomic<int32_t>* tail, std::atomic<int32_t>* sequence,
+    uint32_t token, uint64_t ntp, const void* data, uint32_t data_size,
+    std::atomic<uint32_t>* status_flags, PerformanceMetrics* metrics);
 
 namespace {
 
@@ -404,6 +412,78 @@ TEST_CASE("restarts: more waiting at a cold restart than the instance's ring can
     }
     CHECK(refused == waiting);
     CHECK(answered == 0);
+    CHECK(metrics_refused() == refusedBefore);
+}
+
+// The room check (rt_out_has_room, audio_processor.cpp) measures a refusal as ring_buffer_write lays it down: the
+// frame header, the reply time, the OSC. A check that left the reply time out would pass a refusal when the ring has
+// room for the rest of it and not for the whole, the write would then refuse it, and every block the refusal waited
+// would count one refused frame.
+//
+// The case leaves the ring with exactly that room. Frames never wrap: refusals are written up to the end of the ring
+// and then on from the start of it, towards the tail. With the tail at a multiple of the footprint of a refusal they
+// stop one refusal before the tail, and the ring keeps one byte free, so the room left is one refusal less that
+// byte. The case puts the tail there by writing and reading one frame of the size that takes, before the restart.
+TEST_CASE("restarts: a refusal that waits in a ring with room for it less the reply time is not counted as a refused frame",
+          "[restarts][transport]") {
+    const auto ping = osc_test::message("/dummy/ping");
+    const uint32_t ring = clockwork::kDefaultLayout.profile.rt_out_ring_bytes;
+    auto* cursors = region<RingCursors>(clockwork::kDefaultLayout.ring_cursors_start);
+    const auto head = [&] { return static_cast<uint32_t>(cursors->out_head.load()); };
+    const auto tail = [&] { return static_cast<uint32_t>(cursors->out_tail.load()); };
+    const auto footprint = [](uint32_t osc) { return (static_cast<uint32_t>(sizeof(Message)) + REPLY_TIME_BYTES + osc + 3u) & ~3u; };
+
+    // One restart with one ping waiting gives the footprint of a refusal of /dummy/ping, and how far a cold restart
+    // moves the tail (coldRestart reads the frames destroy_dsp writes).
+    settle();
+    const uint32_t tailBefore = tail();
+    REQUIRE(lanes_test::ingress(ping.ptr(), ping.size(), kClient));
+    coldRestart();
+    const uint32_t moved = (tail() + ring - tailBefore) % ring;
+    const auto one = lanes_test::tickUntil(4, CLOCKWORK_SYS("error"));
+    const auto* refusal = findAddress(one, CLOCKWORK_SYS("error"));
+    REQUIRE(refusal != nullptr);
+    const uint32_t each = footprint(static_cast<uint32_t>(refusal->data.size()));
+
+    // The frame that puts the tail at a multiple of `each` after the next restart: an OSC message with no arguments,
+    // with an address as long as the frame needs. Written and read.
+    settle();
+    uint32_t first = (each - (tail() + moved) % each) % each;
+    while (first < footprint(8)) first += each;
+    std::vector<uint8_t> osc(first - sizeof(Message) - REPLY_TIME_BYTES, 0);
+    std::memset(osc.data(), 0x66, osc.size() - 5);
+    osc[0] = 0x2f;
+    osc[osc.size() - 4] = 0x2c;
+    REQUIRE(ring_buffer_write(arena() + clockwork::kDefaultLayout.rt_out_ring_start, ring, &cursors->out_head,
+                              &cursors->out_tail, &cursors->out_sequence, 0, 0, osc.data(),
+                              static_cast<uint32_t>(osc.size()), nullptr, nullptr));
+    REQUIRE(lanes_test::drainRt().size() == 1);
+
+    // More refusals waiting than the ring holds.
+    int waiting = 0;
+    while (waiting < 4000 && lanes_test::ingress(ping.ptr(), ping.size(), kClient)) ++waiting;
+    REQUIRE(static_cast<uint32_t>(waiting) * each > ring);
+    coldRestart();
+    CAPTURE(each, ring, moved, first, head(), tail());
+    REQUIRE(tail() % each == 0);
+    REQUIRE(tail() >= 2 * each);
+    const uint32_t refusedBefore = metrics_refused();
+
+    // Nobody reads. The refusals stop one before the tail, and the next waits there.
+    for (int i = 0; i < 400; ++i) lanes_test::tick();
+    REQUIRE(head() == tail() - each);
+    REQUIRE(ring_fits(head(), tail(), ring, each - REPLY_TIME_BYTES));
+    REQUIRE_FALSE(ring_fits(head(), tail(), ring, each));
+    CHECK(metrics_refused() == refusedBefore);
+
+    // Read, and every refusal arrives.
+    int refused = 0;
+    for (int i = 0; i < 4000 && refused < waiting; ++i) {
+        lanes_test::tick();
+        for (const auto& f : lanes_test::drainRt())
+            if (osc_test::parseAddress(f.data.data(), static_cast<uint32_t>(f.data.size())) == CLOCKWORK_SYS("error")) ++refused;
+    }
+    CHECK(refused == waiting);
     CHECK(metrics_refused() == refusedBefore);
 }
 
