@@ -131,7 +131,7 @@
  *       notice in `copyright`, or names a copy of upstream's file kept in the
  *       tree. Without --notices the documents have none of this.
  *
- *   node scripts/sbom.mjs scan <document>...
+ *   node scripts/sbom.mjs scan [--unbuilt] <document>...
  *       Looks every component of the documents up in the advisory databases
  *       and fails on any advisory not accepted by docs/vex.cdx.json. Crates
  *       and npm packages are looked up by purl; vendored code by the upstream
@@ -158,6 +158,12 @@
  *         --build` checks the rule against the build. The scan fails on a
  *         document that lists the component and has no record of that
  *         check, which is every document written without --build.
+ *
+ *       scan --unbuilt is for documents written without --build, before
+ *       there is a build: a release can look its components up first and
+ *       stop on a new advisory before it builds anything. It asks for no
+ *       record of a clockwork:compiles_only check, and is otherwise the
+ *       same scan. The build's own documents are still scanned without it.
  *
  * Every command takes `--root <dir>` to run on another project's list
  * (project() below says what that list states). A project that pins other
@@ -1418,7 +1424,7 @@ function isDate(text) {
 // command exits non-zero on any problem. The lookups are parameters so the
 // tests can stand in for the network. `today` is the date review dates are compared with, as YYYY-MM-DD (UTC).
 export async function scan(files, { osv = osvQuery, nvd = nvdSearch, tag = tagCommit, vex = readVex(), root = ROOT,
-                                    today = new Date().toISOString().slice(0, 10) } = {}) {
+                                    today = new Date().toISOString().slice(0, 10), unbuilt = false } = {}) {
   const problems = [];
   const lines = [];
   // Distinct components across the documents, by name and version.
@@ -1477,7 +1483,7 @@ export async function scan(files, { osv = osvQuery, nvd = nvdSearch, tag = tagCo
       if (s) {
         for (const m of matching) used.add(m);
         accepted++;
-        const basis = [prop(s, "compiles_only") !== undefined ? "rule checked against the build" : null,
+        const basis = [prop(s, "compiles_only") !== undefined ? (unbuilt ? "rule to be checked against the build" : "rule checked against the build") : null,
                        prop(s, "review_by") !== undefined ? `review by ${prop(s, "review_by")}` : null].filter(Boolean);
         return `${id} (${[s.analysis.state, ...basis].join(", ")})`;
       }
@@ -1499,7 +1505,8 @@ export async function scan(files, { osv = osvQuery, nvd = nvdSearch, tag = tagCo
     if (by === undefined && rule === undefined) problems.push(`${about} has neither a clockwork:review_by date nor a clockwork:compiles_only rule`);
     if (by !== undefined && !isDate(by)) problems.push(`${about}: clockwork:review_by is "${by}", not a date written YYYY-MM-DD`);
     else if (by !== undefined && by < today) problems.push(`${about}: the review was due by ${by}`);
-    if (rule === undefined) continue;
+    // Documents written before there is a build record no check: the scan of the build's own documents asks for it.
+    if (rule === undefined || unbuilt) continue;
     for (const ref of refs) {
       for (const d of documents) {
         if (d.refs.has(ref) && !d.checked.some((value) => value.startsWith(`${s.id} ${ref}: ${rule} (`))) {
@@ -1572,14 +1579,15 @@ async function main() {
   else if (cmd === "target" && args.length >= 1) {
     if (dir && args[0] === "all") throw new Error("--build names one target's build: give that target, not all");
     writeTargets(proj, args[0], args[1] ? resolve(args[1]) : join(proj.root, "build", "sbom"), args[2], build);
-  } else if (cmd === "scan" && args.length >= 1) {
-    const { lines, problems } = await scan(args.map((a) => resolve(a)), { vex: readVex(proj), root: proj.root });
+  } else if (cmd === "scan" && args.filter((a) => a !== "--unbuilt").length >= 1) {
+    const { lines, problems } = await scan(args.filter((a) => a !== "--unbuilt").map((a) => resolve(a)),
+                                           { vex: readVex(proj), root: proj.root, unbuilt: args.includes("--unbuilt") });
     for (const l of lines) console.log(l);
     for (const p of problems) console.error(`sbom: ${p}`);
     process.exit(problems.length ? 1 : 0);
   } else {
     console.error("usage: sbom.mjs [--root <dir>] check | target <name>|all [outdir] [version] [--option NAME=ON|OFF]... [--variant <label>] [--notices]"
-      + " | target <name> [outdir] [version] --build <dir> [--compiled <file>]... [--notices] | scan <document>...");
+      + " | target <name> [outdir] [version] --build <dir> [--compiled <file>]... [--notices] | scan [--unbuilt] <document>...");
     process.exit(2);
   }
 }

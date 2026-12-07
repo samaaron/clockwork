@@ -261,6 +261,16 @@ test("a statement with a clockwork:compiles_only rule accepts an advisory only i
     assert.deepEqual(r.problems, [`${basename(d)}: lists third, and records no check of CVE-2000-0002's clockwork:compiles_only rule (${rule}); a document written with --build records it`]);
   }
 
+  // scan --unbuilt is for documents written before there is a build (target without --build): it looks every
+  // component up and asks for no record of the rule's check, and its report says the check is still to come
+  const early = await scan([unchecked], { ...quiet, osv: async (qs) => qs.map(() => ["CVE-2000-0002"]), today: "2026-12-05", vex: { vulnerabilities: [statement()] }, root: dir, unbuilt: true });
+  assert.deepEqual(early.problems, []);
+  assert.ok(early.lines.some((l) => l.startsWith("third 1.0") && l.endsWith("1: CVE-2000-0002 (not_affected, rule to be checked against the build)")), early.lines.join("\n"));
+  // an advisory with no statement is still a problem there
+  const open = await scan([unchecked], { ...quiet, osv: async (qs) => qs.map(() => ["CVE-2000-0002", "CVE-2000-0003"]), today: "2026-12-05", vex: { vulnerabilities: [statement()] }, root: dir, unbuilt: true });
+  assert.deepEqual(open.problems, ["1 open advisories"]);
+  assert.ok(open.lines.some((l) => l.startsWith("third 1.0") && l.includes("CVE-2000-0003")), open.lines.join("\n"));
+
   // a statement with a rule and a date is held to both
   assert.deepEqual((await run([checked], statement(vexProp("review_by", "2027-06-01")))).problems, []);
   assert.deepEqual((await run([checked], statement(vexProp("review_by", "2026-12-04")))).problems, ["docs/vex.cdx.json: CVE-2000-0002 for third: the review was due by 2026-12-04"]);
