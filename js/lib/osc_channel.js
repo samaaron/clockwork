@@ -299,6 +299,23 @@ export class OscChannel {
         return t;
     }
 
+    /**
+     * The engine's time as a reply carried it: the start of the block the engine wrote the reply in. The page gives
+     * it here before it hands the reply over, so now(), read as the reply arrives, is never before the reply's time.
+     *
+     * postMessage mode: a time past the reading is the audio thread's latest word, as a clock message is. The audio
+     * thread renders blocks faster than the page's clock runs while it catches up after a late callback, and a
+     * clock message comes once in several blocks, so a reply can be written in a block past the last word carried
+     * on. Before the first clock message it starts no clock. SAB mode reads the engine's own clock, which is at or
+     * past every reply's block: nothing to do.
+     *
+     * @param {number} ntp - NTP seconds
+     */
+    replyTime(ntp) {
+        if (this.#readClock || !this.#heardClock) return;
+        if (ntp > this.now()) this.#heardClock = { ntp, at: performance.now() };
+    }
+
     // =========================================================================
     // Node ID Allocation
     // =========================================================================

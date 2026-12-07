@@ -2500,6 +2500,9 @@ export class Clockwork {
     this.#osc = createTransport(mode, transportConfig);
 
     this.#osc.onReply((oscData, sequence, timestamp) => {
+      // The reply's time to the clock first: a listener that reads clock.now() as the reply arrives never reads a
+      // time before it (OscChannel#replyTime).
+      this.#oscChannel?.replyTime(timestamp);
       // A verb the worklet forwarded to the host is the front's to answer,
       // not the client's to hear: it never sent one of those inbound.
       if (this.#front && this.#front.take(oscData)) return;
