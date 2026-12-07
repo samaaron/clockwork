@@ -23,9 +23,6 @@ Third-party components, under their own licences:
                                              modules, (c) Raw Material Software
                                              Limited. See smoothie/LICENSE.
 
-  smoothie/modules/juce_core/zip/zlib/       Zlib licence, (c) Jean-loup Gailly
-                                             and Mark Adler.
-
   src/vendor/oscpack/                        MIT, (c) Ross Bencina.
 
   external/midir/                            MIT, (c) Patrick Reisert and the

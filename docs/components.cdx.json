@@ -183,6 +183,7 @@
               "expression": "ISC"
             }
           ],
+          "copyright": "Copyright (c) 2022 - Raw Material Software Limited",
           "externalReferences": [
             {
               "type": "vcs",
@@ -362,6 +363,10 @@
         {
           "name": "clockwork:option",
           "value": "CLOCKWORK_NIF"
+        },
+        {
+          "name": "clockwork:notice_file",
+          "value": "external/erlang_headers/erl_nif.h"
         }
       ]
     },
@@ -427,6 +432,7 @@
           "expression": "GPL-2.0-or-later"
         }
       ],
+      "copyright": "Copyright 2016, Ableton AG, Berlin. All rights reserved.",
       "purl": "pkg:github/ableton/link@Link-4.1.1",
       "externalReferences": [
         {
@@ -561,6 +567,10 @@
         {
           "name": "clockwork:option",
           "value": "CLOCKWORK_LINK_AUDIO"
+        },
+        {
+          "name": "clockwork:notice_file",
+          "value": "src/native/vendor/LinkAudioInputRenderer.hpp"
         }
       ]
     },
@@ -575,6 +585,7 @@
           "expression": "MIT"
         }
       ],
+      "copyright": "Copyright (c) 2021 Alexandre BIQUE",
       "purl": "pkg:github/free-audio/clap@1.2.10",
       "externalReferences": [
         {
@@ -616,6 +627,7 @@
           "expression": "MIT"
         }
       ],
+      "copyright": "Copyright (c) 2026, Steinberg Media Technologies GmbH",
       "purl": "pkg:github/steinbergmedia/vst3_pluginterfaces@v3.8.1_build_84",
       "externalReferences": [
         {
@@ -658,6 +670,7 @@
           "expression": "Apache-2.0"
         }
       ],
+      "copyright": "Copyright 2018 WebAssembly Community Group participants",
       "purl": "pkg:github/webassembly/wabt@1.0.42",
       "externalReferences": [
         {
@@ -707,6 +720,7 @@
               "expression": "MIT"
             }
           ],
+          "copyright": "Copyright (c) 2017 Evan Nemerson <evan@nemerson.com>",
           "purl": "pkg:github/simd-everywhere/simde@v0.8.2",
           "externalReferences": [
             {
@@ -741,6 +755,7 @@
               "expression": "MIT"
             }
           ],
+          "copyright": "Copyright (c) 2017 okdshin",
           "scope": "excluded",
           "purl": "pkg:github/okdshin/PicoSHA2@27fcf6979298949e8a462e16d09a0351c18fcaf2",
           "externalReferences": [
@@ -778,6 +793,7 @@
           "expression": "MIT OR NCSA"
         }
       ],
+      "copyright": "Copyright (c) 2010-2014 Emscripten authors, see AUTHORS file.",
       "purl": "pkg:github/emscripten-core/emscripten@4.0.21",
       "externalReferences": [
         {
@@ -853,6 +869,10 @@
             {
               "name": "clockwork:toolchain_pattern",
               "value": "^(\\d+\\.\\d+\\.\\d+)"
+            },
+            {
+              "name": "clockwork:licence_file",
+              "value": "docs/licences/musl-COPYRIGHT"
             }
           ]
         },
@@ -898,6 +918,10 @@
             {
               "name": "clockwork:toolchain_pattern",
               "value": "based on release (\\d+\\.\\d+\\.\\d+)"
+            },
+            {
+              "name": "clockwork:licence_file",
+              "value": "docs/licences/llvm-libcxx-LICENSE.TXT"
             }
           ]
         },
@@ -913,6 +937,7 @@
               "expression": "CC0-1.0"
             }
           ],
+          "copyright": "Written by Doug Lea and released to the public domain, as explained at http://creativecommons.org/publicdomain/zero/1.0/",
           "externalReferences": [
             {
               "type": "website",
