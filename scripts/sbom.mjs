@@ -109,6 +109,28 @@
  *       clockwork's document lists the module as a component that refers to
  *       them.
  *
+ *   node scripts/sbom.mjs target ... --notices
+ *       Adds to each component of the documents what a product needs to write
+ *       its third-party notices (the MIT, BSD and Apache licences each
+ *       require their text and the copyright notice to go with a binary):
+ *       - each of the component's licence files, whole, in CycloneDX
+ *         `evidence.licenses`, with the licences its text holds;
+ *       - the component's own copyright lines, in `evidence.copyright`;
+ *       - a package's authors, for a package whose files carry no copyright
+ *         line;
+ *       - the scope "excluded" on a crate that is not in the program, because
+ *         only build scripts or proc-macros use it.
+ *       - clockwork:used-by on a crate: the project's own crates that use it.
+ *       A crate's files are read from its source folder and an npm package's
+ *       from its installed folder, so `npm ci` must have run. A list entry's
+ *       are the licence files in its clockwork:path, or the files it names:
+ *       clockwork:licence_file (comma-separated paths from the project's
+ *       root) for its licence text, and clockwork:notice_file for files read
+ *       only for their copyright lines. An entry for code that is not in the
+ *       tree (fetched by the build, or part of the toolchain) states its
+ *       notice in `copyright`, or names a copy of upstream's file kept in the
+ *       tree. Without --notices the documents have none of this.
+ *
  *   node scripts/sbom.mjs scan <document>...
  *       Looks every component of the documents up in the advisory databases
  *       and fails on any advisory not accepted by docs/vex.cdx.json. Crates
@@ -415,6 +437,12 @@ function check(proj = project()) {
       else if (!commit || !commit.startsWith(recorded)) problems.push(`${c.name}: ${cfile} records upstream commit ${recorded}, the list records ${commit ?? "none"}`);
     }
     if (commit && !/^[0-9a-f]{40}$/.test(commit)) problems.push(`${c.name}: clockwork:upstream_commit is not a full commit id`);
+    // The files target --notices reads for this entry (see withNotice()).
+    for (const key of ["licence_file", "notice_file"]) {
+      for (const f of namedFiles(c, key)) {
+        if (!existsSync(join(proj.root, f))) problems.push(`${c.name}: clockwork:${key} names ${f}, which does not exist`);
+      }
+    }
     // clockwork:submodule: the entry's commit must match the checked-out commit, so bumping the submodule needs a
     // matching change to the list.
     if (prop(c, "submodule") === "yes") {
@@ -487,6 +515,138 @@ function check(proj = project()) {
 }
 
 // ---------------------------------------------------------------------------
+// Notices (target --notices)
+// ---------------------------------------------------------------------------
+
+// A licence file in a component's folder, by its name.
+const LICENCE_FILE = /^(licen[cs]e|copying|copyright|notice|unlicense|mit-licen[cs]e)/i;
+
+// The licences licencesIn() recognises, each by words that only that licence's text has. The words are matched
+// against the text with every run of white space made one space, so a file's line breaks don't matter. The GNU
+// licences are named without -only or -or-later: one text serves both.
+const LICENCE_WORDS = [
+  ["AGPL-3.0", /GNU AFFERO GENERAL PUBLIC LICENSE Version 3/],
+  ["GPL-3.0", /GNU GENERAL PUBLIC LICENSE Version 3/],
+  ["GPL-2.0", /GNU GENERAL PUBLIC LICENSE Version 2/],
+  ["LGPL-3.0", /GNU LESSER GENERAL PUBLIC LICENSE Version 3/],
+  ["LGPL-2.1", /GNU LESSER GENERAL PUBLIC LICENSE Version 2\.1/],
+  ["LGPL-2.0", /GNU LIBRARY GENERAL PUBLIC LICENSE Version 2/],
+  ["Apache-2.0", /Apache License Version 2\.0, January 2004/],
+  ["LLVM-exception", /LLVM Exceptions to the Apache 2\.0 License/],
+  ["MPL-2.0", /Mozilla Public License,? [Vv]ersion 2\.0/],
+  ["EPL-2.0", /Eclipse Public License - v 2\.0/],
+  ["MIT", /Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files/i],
+  ["ISC", /Permission to use, copy, modify, and\/or distribute this software for any purpose with or without fee is hereby granted, provided/i],
+  ["HPND", /Permission to use, copy, modify, and distribute this software and its documentation for any purpose and without fee is hereby granted/i],
+  ["BSD", /Redistribution and use in source and binary forms/i],
+  ["Zlib", /must not be misrepresented; you must not claim that you wrote the original software/i],
+  ["BSL-1.0", /Boost Software License - Version 1\.0/],
+  ["Unicode-3.0", /UNICODE LICENSE V3/],
+  ["Unicode-DFS-2016", /UNICODE, INC\. LICENSE AGREEMENT - DATA FILES AND SOFTWARE/],
+  ["NCSA", /University of Illinois\/NCSA Open Source License/],
+  ["CC0-1.0", /CC0 1\.0 Universal/],
+  ["Unlicense", /This is free and unencumbered software released into the public domain/],
+  ["Ruby", /You can redistribute it and\/or modify it under either the terms of the/],
+  ["Bitstream-Vera", /Bitstream Vera License/i],
+];
+// The words of a BSD licence's third clause. A BSD text without them is the two-clause licence.
+const BSD_THIRD_CLAUSE = /neither the names? of|may not be used to endorse or promote|be used to endorse or promote products/i;
+
+// Returns the SPDX ids of the licences whose text `text` holds, in the order they first appear. One file can hold
+// several (a dual-licensed project's single LICENSE, or a file that adds the terms of code it bundles), and a file
+// that only names its licences holds none.
+export function licencesIn(text) {
+  const flat = text.replace(/\s+/g, " ");
+  const found = [];
+  for (const [id, words] of LICENCE_WORDS) {
+    const at = flat.search(words);
+    if (at >= 0) found.push([id === "BSD" ? (BSD_THIRD_CLAUSE.test(flat) ? "BSD-3-Clause" : "BSD-2-Clause") : id, at]);
+  }
+  return found.sort((a, b) => a[1] - b[1]).map(([id]) => id);
+}
+
+// Words a licence's own terms put after "copyright", which make a line part of the terms and not a notice; the two
+// placeholders a template licence leaves for the year and the owner; and the line with which the GNU licences state
+// who holds the copyright of the licence text itself.
+const NOT_A_NOTICE = /\[yyyy\]|\{yyyy\}|<year>|\[name of copyright owner\]|copyright (notice|license|owner|holders|and|law)|free software foundation/i;
+// The first words of a licence's terms. A component's own copyright notice comes before them.
+const TERMS_START = /permission is hereby granted|redistribution and use in source and binary forms|terms and conditions for use, reproduction|permission to use, copy, modify|this software is provided ['‘’"]?as[- ]is|you can redistribute it and\/or modify|this (program|library) is free software/i;
+// The marks that start a line of a comment or a Markdown list, which are not part of a notice written there.
+const LINE_MARKS = /^[\s*#/-]+/;
+
+// True for a copyright notice: "(c)" or "©" and a year, or the word "copyright" followed by "(c)", "©", a year or a
+// name. "copyright on the Program", in a licence's terms, is not one.
+function isCopyrightLine(line) {
+  const l = line.replace(LINE_MARKS, "").trim();
+  if (l.length >= 160 || NOT_A_NOTICE.test(l)) return false;
+  return /^(©|\(c\)\s*\d)/i.test(l) || /^copyright\b\s*(\([cC]\)|©|\d|[A-Z])/.test(l.replace(/^copyright/i, "copyright"));
+}
+
+// Returns a component's own copyright lines from the text of its licence file, or of a file with its notice (a
+// README, a source file's header): each once, without comment marks. Those are the lines before the licence's terms
+// begin, and the lines a project fills in below "END OF TERMS AND CONDITIONS" in the Apache License's appendix. A
+// copyright line anywhere else is about code the component bundles (musl's file lists such notices file by file),
+// and it stays in the text where it is.
+export function ownCopyright(text) {
+  const lines = text.replace(/\r/g, "").split("\n");
+  const start = lines.findIndex((l) => TERMS_START.test(l));
+  const end = lines.findIndex((l) => /END OF TERMS AND CONDITIONS/.test(l));
+  const own = lines.filter((l, i) => isCopyrightLine(l) && (start < 0 || i < start || (end >= 0 && i > end)));
+  return [...new Set(own.map((l) => l.replace(LINE_MARKS, "").trim()))];
+}
+
+// The licence files directly in a component's folder, in name order.
+function licenceFiles(dir) {
+  return readdirSync(dir).filter((f) => LICENCE_FILE.test(f) && statSync(join(dir, f)).isFile()).sort().map((f) => join(dir, f));
+}
+
+// A component's CycloneDX `evidence`: each licence file whole, named "file: <its name>" with the licences its text
+// holds in clockwork:licences (comma-separated, as licencesIn() names them), and the component's own copyright lines
+// from those files and from `noticeFiles`, which are read for their copyright lines only. Returns null when there is
+// neither a file nor a line.
+function licenceEvidence(files, noticeFiles = []) {
+  const read = (f) => readFileSync(f, "utf8");
+  const licenses = files.map((f) => ({ license: {
+    name: `file: ${basename(f)}`,
+    text: { contentType: "text/plain", content: read(f) },
+    properties: [{ name: "clockwork:licences", value: licencesIn(read(f)).join(",") }],
+  } }));
+  const copyright = [...new Set([...files, ...noticeFiles].flatMap((f) => ownCopyright(read(f))))].map((text) => ({ text }));
+  if (!licenses.length && !copyright.length) return null;
+  return { ...(licenses.length ? { licenses } : {}), ...(copyright.length ? { copyright } : {}) };
+}
+
+// The people a package names as its authors, as CycloneDX `authors`, without their e-mail addresses: the documents
+// are published. A reader of the documents shows them for a package whose files carry no copyright line.
+function authorsOf(names) {
+  const authors = names.map((n) => n.replace(/\s*<[^>]*>/g, "").replace(/\s*\([^)]*\)/g, "").trim()).filter(Boolean).map((name) => ({ name }));
+  return authors.length ? { authors } : {};
+}
+
+// The files a list entry names in clockwork:licence_file or clockwork:notice_file (comma-separated paths from the
+// project's root).
+const namedFiles = (c, name) => (prop(c, name) ?? "").split(",").map((f) => f.trim()).filter(Boolean);
+
+// A list entry with its evidence, and each entry nested in it with its own. Its licence files are the files
+// clockwork:licence_file names, or else the licence files in its clockwork:path when that is a folder. An entry for
+// code that is not in the tree (fetched by the build, or part of the toolchain) names a copy kept in the tree, or
+// names none and states its notice in `copyright`. Copyright lines are also read from the files clockwork:notice_file
+// names. An entry with a `copyright` of its own keeps that, and no lines are gathered for it.
+function withNotice(proj, c) {
+  const at = (f) => join(proj.root, f);
+  const named = namedFiles(c, "licence_file").map(at);
+  const dir = prop(c, "path") ? at(prop(c, "path")) : null;
+  const files = named.length ? named : dir && existsSync(dir) && statSync(dir).isDirectory() ? licenceFiles(dir) : [];
+  const evidence = licenceEvidence(files, c.copyright ? [] : namedFiles(c, "notice_file").map(at));
+  if (evidence && c.copyright) delete evidence.copyright;
+  return {
+    ...c,
+    ...(evidence && Object.keys(evidence).length ? { evidence } : {}),
+    ...(c.components ? { components: c.components.map((x) => withNotice(proj, x)) } : {}),
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Per-target documents
 // ---------------------------------------------------------------------------
 
@@ -510,8 +670,12 @@ function cargoLicence(pkg) {
 
 // The packages a build of `manifest` compiles for `triple`: cargo's resolve graph walked from the root over normal and
 // build dependencies (not dev), for that platform. Returns cargo's package records, each with its source (none for a
-// path dependency) and manifest path.
-function cargoPackages(manifest, triple, features) {
+// path dependency) and manifest path, and with `buildOnly` true when the package is not in the program: it is reached
+// only through a build dependency, or through a proc-macro crate, which cargo compiles for the machine that builds
+// the program and runs inside the compiler.
+// `usedBy` names the project's own crates (isOwn(): by default every path dependency) that have the package in the
+// program by a route through no other crate of the project's own.
+function cargoPackages(manifest, triple, features, isOwn = (p) => !p.source) {
   const args = ["metadata", "--format-version", "1", "--locked", "--manifest-path", manifest, "--filter-platform", triple];
   if (features) args.push("--no-default-features", "--features", features.join(","));
   const meta = JSON.parse(execFileSync("cargo", args, { encoding: "utf8", maxBuffer: 64 << 20 }));
@@ -527,11 +691,44 @@ function cargoPackages(manifest, triple, features) {
       if (d.dep_kinds.some((k) => k.kind === null || k.kind === "build")) queue.push(d.pkg);
     }
   }
-  return [...seen].map((id) => byId.get(id));
+  const inProgram = new Set();
+  const isMacro = (id) => byId.get(id).targets.some((t) => t.kind.includes("proc-macro"));
+  const normal = [meta.resolve.root];
+  while (normal.length) {
+    const id = normal.shift();
+    if (inProgram.has(id) || isMacro(id)) continue;
+    inProgram.add(id);
+    for (const d of nodes.get(id)?.deps ?? []) {
+      if (d.dep_kinds.some((k) => k.kind === null)) normal.push(d.pkg);
+    }
+  }
+  // usedBy: from each of the project's own crates, the packages it reaches before another of its own.
+  const usedBy = new Map();
+  for (const own of [...inProgram].filter((id) => isOwn(byId.get(id)))) {
+    const reached = new Set();
+    const from = (id) => (nodes.get(id)?.deps ?? []).filter((d) => d.dep_kinds.some((k) => k.kind === null)).map((d) => d.pkg);
+    const next = from(own);
+    while (next.length) {
+      const id = next.shift();
+      if (reached.has(id) || isMacro(id) || isOwn(byId.get(id))) continue;
+      reached.add(id);
+      usedBy.set(id, [...(usedBy.get(id) ?? []), byId.get(own).name]);
+      next.push(...from(id));
+    }
+  }
+  return [...seen].map((id) => ({ ...byId.get(id), buildOnly: !inProgram.has(id), usedBy: (usedBy.get(id) ?? []).sort() }));
 }
 
-function crateComponent(p) {
+// clockwork:used-by, a property --notices adds to a crate: the names (comma-separated) of the project's own crates
+// that use it (cargoPackages()). A product with several parts can tell from it which part a crate belongs to.
+const usedByProperty = (p) => ({ name: "clockwork:used-by", value: p.usedBy.join(",") });
+
+// A crates.io package as a component. With `notices` (target --notices) it also carries its authors and the evidence
+// in the licence files of its source folder, and a package that is not in the program (cargoPackages()) has the
+// CycloneDX scope "excluded".
+function crateComponent(p, notices) {
   const licence = cargoLicence(p);
+  const evidence = notices ? licenceEvidence(licenceFiles(dirname(p.manifest_path))) : null;
   return {
     type: "library",
     "bom-ref": `pkg:cargo/${p.name}@${p.version}`,
@@ -540,32 +737,44 @@ function crateComponent(p) {
     purl: `pkg:cargo/${p.name}@${p.version}`,
     ...(licence ? { licenses: [{ expression: licence }] } : {}),
     ...(p.repository ? { externalReferences: [{ type: "vcs", url: p.repository }] } : {}),
+    ...(notices && p.buildOnly ? { scope: "excluded" } : {}),
+    ...(notices ? authorsOf(p.authors ?? []) : {}),
+    ...(evidence ? { evidence } : {}),
+    ...(notices && p.usedBy.length ? { properties: [usedByProperty(p)] } : {}),
   };
 }
 
 // The third-party crates of clockwork's Rust umbrella. Workspace members are clockwork's own code, not components.
-function cargoComponents(proj, manifest, triple, features, members) {
-  return cargoPackages(join(proj.root, manifest), triple, features).filter((p) => !members.has(p.name)).map(crateComponent);
+function cargoComponents(proj, manifest, triple, features, members, notices) {
+  return cargoPackages(join(proj.root, manifest), triple, features).filter((p) => !members.has(p.name)).map((p) => crateComponent(p, notices));
 }
 
 // A product's crates: what its own lockfile resolves for `triple`, with the features its manifest enables. Each
 // crates.io package becomes a component, and each path dependency is checked as the header describes. Also returns
 // the list entries of the forks it reaches.
-function productCrates(proj, triple, pinRoots) {
+function productCrates(proj, triple, pinRoots, notices) {
   const root = canonical(proj.root);
   const forks = new Map(proj.list.components.filter((c) => prop(c, "targets") === "cargo")
     .map((c) => [canonical(join(proj.root, prop(c, "path"))), c]));
   const vendor = proj.vendorDirs.map((d) => canonical(join(proj.root, d)));
   const crates = [];
   const entries = [];
-  for (const p of cargoPackages(join(proj.root, proj.cargoManifest), triple, null)) {
+  const isOwn = (p) => !p.source && !forks.has(canonical(dirname(p.manifest_path)));
+  for (const p of cargoPackages(join(proj.root, proj.cargoManifest), triple, null, isOwn)) {
     if (p.source) {
       if (!/^(registry|sparse)\+.*crates\.io/.test(p.source)) throw new Error(`${p.name} ${p.version}: from ${p.source}, which has no crates.io purl`);
-      crates.push(crateComponent(p));
+      crates.push(crateComponent(p, notices));
       continue;
     }
     const dir = canonical(dirname(p.manifest_path));
-    if (forks.has(dir)) entries.push(forks.get(dir));
+    if (forks.has(dir)) {
+      const fork = forks.get(dir);
+      entries.push(!notices ? fork : {
+        ...fork,
+        ...(p.buildOnly ? { scope: "excluded" } : {}),
+        ...(p.usedBy.length ? { properties: [...(fork.properties ?? []), usedByProperty(p)] } : {}),
+      });
+    }
     else if (pinRoots.some((r) => within(dir, r))) continue;
     else if (within(dir, root) && !vendor.some((v) => within(dir, v))) continue;
     else throw new Error(`${p.name} ${p.version}: a path dependency (${dir}) that no list accounts for`);
@@ -574,8 +783,10 @@ function productCrates(proj, triple, pinRoots) {
 }
 
 // The npm packages a package directory ships: package.json's `dependencies`, resolved transitively through
-// package-lock.json. devDependencies are never included.
-function npmComponents(dir) {
+// package-lock.json. devDependencies are never included. With `notices` (target --notices) each also carries its
+// author and the evidence in the licence files of its installed folder, and a package that is not installed there
+// stops the run.
+function npmComponents(dir, notices) {
   if (!existsSync(join(dir, "package.json"))) return [];
   const pkg = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
   const lock = JSON.parse(readFileSync(join(dir, "package-lock.json"), "utf8"));
@@ -589,6 +800,12 @@ function npmComponents(dir) {
     const entry = lock.packages[`node_modules/${name}`];
     if (!entry) throw new Error(`package-lock.json has no entry for ${name}`);
     const purl = `pkg:npm/${name.replace(/^@/, "%40")}@${entry.version}`;
+    const installed = join(dir, "node_modules", name);
+    if (notices && !existsSync(join(installed, "package.json"))) {
+      throw new Error(`${name} ${entry.version}: not installed in ${join(dir, "node_modules")}, so its licence files cannot be read (run npm ci there)`);
+    }
+    const author = notices ? JSON.parse(readFileSync(join(installed, "package.json"), "utf8")).author : null;
+    const evidence = notices ? licenceEvidence(licenceFiles(installed)) : null;
     out.push({
       type: "library",
       "bom-ref": purl,
@@ -596,6 +813,8 @@ function npmComponents(dir) {
       version: entry.version,
       purl,
       ...(entry.license ? { licenses: [{ expression: entry.license }] } : {}),
+      ...(author ? authorsOf([author.name ?? author]) : {}),
+      ...(evidence ? { evidence } : {}),
     });
     queue.push(...Object.keys(entry.dependencies ?? {}));
   }
@@ -648,31 +867,37 @@ function shortCommit(root) {
   catch { return "unversioned"; }
 }
 
-function targetDocument(proj, name, version, options, members, pinned, optionsNote, pinRoots) {
+function targetDocument(proj, name, version, options, members, pinned, optionsNote, pinRoots, notices) {
   const target = TARGETS[name];
   // CLOCKWORK_RUST off: no umbrella. The Rust program links the crates itself, and its own document lists them.
   const umbrella = proj.cargo && options.get("CLOCKWORK_RUST") !== false;
   const features = umbrella ? cargoFeatures(options, target.windows) : [];
-  let crates = umbrella ? cargoComponents(proj, "rust/clockwork-native/Cargo.toml", target.triple, features, members) : [];
+  let crates = umbrella ? cargoComponents(proj, "rust/clockwork-native/Cargo.toml", target.triple, features, members, notices) : [];
   if (proj.cargo && target.subsystems) {
     for (const crate of ["clockwork-midi", "clockwork-gamepad"]) {
-      crates = crates.concat(cargoComponents(proj, `rust/${crate}/Cargo.toml`, target.subsystems, null, members));
+      crates = crates.concat(cargoComponents(proj, `rust/${crate}/Cargo.toml`, target.subsystems, null, members, notices));
     }
   }
-  const product = proj.cargoManifest ? productCrates(proj, target.triple, pinRoots) : { crates: [], entries: [] };
+  const product = proj.cargoManifest ? productCrates(proj, target.triple, pinRoots, notices) : { crates: [], entries: [] };
   crates = crates.concat(product.crates);
-  const npm = target.npm === false ? [] : (proj.npmDirs ?? (target.kind === "web" ? ["."] : [])).flatMap((d) => npmComponents(join(proj.root, d)));
+  const npm = target.npm === false ? [] : (proj.npmDirs ?? (target.kind === "web" ? ["."] : [])).flatMap((d) => npmComponents(join(proj.root, d), notices));
   // Give our own code the document's version, or the tree's short commit when no version is given.
   const ownVersion = version ?? proj.list.metadata.component.version ?? shortCommit(proj.root);
   const vendored = [...vendoredComponents(proj.list, target, options), ...product.entries]
-    .map((c) => (isOwn(c) ? { ...c, version: ownVersion } : c));
+    .map((c) => (isOwn(c) ? { ...c, version: ownVersion } : c))
+    .map((c) => (notices ? withNotice(proj, c) : c));
   vendored.push(...pinned);
 
   // One entry per name@version. The hand-listed entry wins: a cargo path
   // dependency such as the midir fork reaches cargo with no licence, no
   // upstream and no word of what clockwork changed.
   const byKey = new Map();
-  for (const c of [...crates, ...npm, ...vendored]) byKey.set(`${c.name}@${c.version}`, c);
+  for (const c of [...crates, ...npm, ...vendored]) {
+    const key = `${c.name}@${c.version}`;
+    // Listed twice (the engine and a subsystem module both use it): it is in the build unless neither has it in theirs.
+    const inBuild = byKey.has(key) && (byKey.get(key).scope !== "excluded" || c.scope !== "excluded");
+    byKey.set(key, inBuild && c.scope === "excluded" ? (({ scope, ...rest }) => rest)(c) : c);
+  }
   const components = [...byKey.values()].sort((a, b) => a.name.localeCompare(b.name) || a.version.localeCompare(b.version));
 
   const subject = { ...proj.list.metadata.component, ...(version ? { version } : {}) };
@@ -780,7 +1005,7 @@ function target(proj, names, outdir, version, build, done = new Map(), writes = 
     const implied = Object.entries(TARGETS[name].options ?? {});
     const forTarget = build.cache ? options : withOverrides(options, implied);
     const note = optionsNote(defaults, forTarget, build.cache ? build : { ...build, overrides: [...implied, ...build.overrides] });
-    const doc = targetDocument(proj, name, version, forTarget, members, pinned, note, pinRoots);
+    const doc = targetDocument(proj, name, version, forTarget, members, pinned, note, pinRoots, build.notices);
     const file = join(outdir, `${proj.name}-${name}${build.variant ? `-${build.variant}` : ""}.cdx.json`);
     written[name] = { doc, file };
     writes.push({ proj, name, doc, file });
@@ -1325,6 +1550,9 @@ async function main() {
     argv.splice(i, 2);
     return resolve(v);
   };
+  // --notices: each component of the documents also carries its licence files and copyright lines.
+  const nt = argv.indexOf("--notices");
+  if (nt >= 0) argv.splice(nt, 1);
   const dir = take("--build");
   const compiledDbs = [];
   for (let f = take("--compiled"); f; f = take("--compiled")) compiledDbs.push(f);
@@ -1336,7 +1564,7 @@ async function main() {
     if (!existsSync(join(dir, "CMakeCache.txt"))) throw new Error(`${dir}: no CMakeCache.txt, so not a directory CMake configured`);
     cache = readCache(join(dir, "CMakeCache.txt"));
   }
-  const build = { overrides, variant, dir, cache, compiled: compiledDbs };
+  const build = { overrides, variant, dir, cache, compiled: compiledDbs, notices: nt >= 0 };
   const [cmd, ...args] = argv;
   if (cmd === "check") check(proj);
   else if (cmd === "target" && args.length >= 1) {
@@ -1348,8 +1576,8 @@ async function main() {
     for (const p of problems) console.error(`sbom: ${p}`);
     process.exit(problems.length ? 1 : 0);
   } else {
-    console.error("usage: sbom.mjs [--root <dir>] check | target <name>|all [outdir] [version] [--option NAME=ON|OFF]... [--variant <label>]"
-      + " | target <name> [outdir] [version] --build <dir> [--compiled <file>]... | scan <document>...");
+    console.error("usage: sbom.mjs [--root <dir>] check | target <name>|all [outdir] [version] [--option NAME=ON|OFF]... [--variant <label>] [--notices]"
+      + " | target <name> [outdir] [version] --build <dir> [--compiled <file>]... [--notices] | scan <document>...");
     process.exit(2);
   }
 }

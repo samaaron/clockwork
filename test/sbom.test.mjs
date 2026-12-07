@@ -625,7 +625,7 @@ test("`target all` writes clockwork's CI targets, not windows-arm64, which a pro
 // Makes a product shaped like Sonic Pi's plugin: a Rust program with its own Cargo manifest and lockfile, whose path
 // dependencies are its own crate, a vendored fork (macOS only) and a crate from the engine it pins; a page whose npm
 // packages ship on native targets; and its own list of targets. Returns its root.
-function productProject({ deps = "", list = (l) => l } = {}) {
+function productProject({ deps = "", list = (l) => l, more = () => {} } = {}) {
   const top = mkdtempSync(join(tmpdir(), "clockwork-sbom-product-"));
   process.on("exit", () => rmSync(top, { recursive: true, force: true }));
   const crate = (dir, name, version, extra = "") => {
@@ -641,6 +641,8 @@ function productProject({ deps = "", list = (l) => l } = {}) {
   crate(join(prod, "helper"), "helper", "0.1.0");
   crate(join(prod, "external", "fork"), "fork", "0.6.5");
   crate(join(top, "stray"), "stray", "0.1.0");
+  // `more` adds crates for `deps` to name: they must exist before cargo writes the lockfile
+  more(crate, prod);
   crate(prod, "product", "1.0.0",
     `\n[dependencies]\nhelper = { path = "helper" }\nengine-crate = { path = "engine/crate" }\n${deps}\n` +
     `[target.'cfg(target_os = "macos")'.dependencies]\nfork = { path = "external/fork" }\n`);
@@ -987,4 +989,261 @@ test("--build reads the include directories that a compile command takes from a 
   assert.match(r.text, /fork\/vendor\/other: an include directory of vendored code \(under fork\/vendor\) that no entry of fixture's list covers/);
   rmSync(join(top, "includes.rsp"));
   assert.match(run().text, /a\.c is compiled with the response file .*includes\.rsp, which does not exist/);
+});
+
+// ---------------------------------------------------------------------------
+// --notices: each component's licence files and its own copyright lines
+// ---------------------------------------------------------------------------
+
+const { licencesIn, ownCopyright } = await import(script);
+const MIT_TERMS = `Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+`;
+const BSD2_TERMS = `Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES ARE DISCLAIMED.
+`;
+// The parts of the Apache License that matter here: its title, the start and end of its terms, and the appendix
+// whose bracketed line a project replaces with its own.
+const apache = (appendixLine) => `                                 Apache License
+                           Version 2.0, January 2004
+
+   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
+
+   2. Grant of Copyright License. Each Contributor hereby grants to You a
+      copyright license to reproduce the Work.
+
+   END OF TERMS AND CONDITIONS
+
+   APPENDIX: How to apply the Apache License to your work.
+
+   ${appendixLine}
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+`;
+
+test("licencesIn names each licence whose text a file holds", () => {
+  const read = (f) => readFileSync(join(root, f), "utf8");
+  assert.deepEqual(licencesIn(`The MIT License (MIT)\n\nCopyright (c) 2020 A. Author\n\n${MIT_TERMS}`), ["MIT"]);
+  assert.deepEqual(licencesIn(apache("Copyright [yyyy] [name of copyright owner]")), ["Apache-2.0"]);
+  assert.deepEqual(licencesIn(read("COPYING")), ["AGPL-3.0"]);
+  assert.deepEqual(licencesIn(read("src/vendor/oscpack/LICENSE")), ["MIT"]);
+  assert.deepEqual(licencesIn(read("src/vendor/libsamplerate/COPYING")), ["BSD-2-Clause"]);
+  assert.deepEqual(licencesIn(read("smoothie/LICENSE")), ["ISC"]);
+  assert.deepEqual(licencesIn(read("external/symphonia-bundle-flac/LICENSE")), ["MPL-2.0"]);
+  // one file with two licences, as Rouge's has: both are named, in the order they appear
+  assert.deepEqual(licencesIn(`${MIT_TERMS}\nThe lexers are under these terms:\n\n${BSD2_TERMS}`), ["MIT", "BSD-2-Clause"]);
+  assert.deepEqual(licencesIn(`${BSD2_TERMS}\n3. Neither the name of the copyright holder nor the names of its contributors may be used.\n`), ["BSD-3-Clause"]);
+  assert.deepEqual(licencesIn("This crate is dual-licensed under MIT and Apache-2.0. See the LICENSE files.\n"), []);
+});
+
+test("ownCopyright returns the copyright lines above a licence's terms, and not those of code it bundles", () => {
+  // a notice above the terms, and one for bundled code below them (musl's file lists such notices by file)
+  const text = `MIT License\n\nCopyright (c) 2019 A. Author\n(c) 2021 B. Author <b@example.org>\n\n${MIT_TERMS}\nThe file hash.c is:\n\nCopyright (c) 2001 Someone Else\n`;
+  assert.deepEqual(ownCopyright(text), ["Copyright (c) 2019 A. Author", "(c) 2021 B. Author <b@example.org>"]);
+  // the words of a licence's terms are not a notice
+  assert.deepEqual(ownCopyright(BSD2_TERMS), []);
+  // the Apache License's appendix: a project's own line counts, the line it is meant to replace does not
+  assert.deepEqual(ownCopyright(apache("Copyright [yyyy] [name of copyright owner]")), []);
+  assert.deepEqual(ownCopyright(apache("Copyright 2018 The Authors")), ["Copyright 2018 The Authors"]);
+  // a source file's header: the comment marks are not part of the line
+  assert.deepEqual(ownCopyright("/* Copyright 2025, Example AG, Berlin. All rights reserved.\n *\n * This program is free software: you can redistribute it and/or modify\n * Copyright 1999 not ours\n */\n"),
+    ["Copyright 2025, Example AG, Berlin. All rights reserved."]);
+  // the same line twice is given once
+  assert.deepEqual(ownCopyright("Copyright (c) 2019 A. Author\nCopyright (c) 2019 A. Author\n"), ["Copyright (c) 2019 A. Author"]);
+});
+
+// Installs the npm package of productProject()'s page, as `npm ci` would: --notices reads a package's licence files
+// from its installed folder.
+function installLeftpad(prod) {
+  const dir = join(prod, "page", "node_modules", "leftpad");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "LICENSE-MIT"), `Copyright (c) 2014 Pad Author\n\n${MIT_TERMS}`);
+  writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "leftpad", version: "1.3.0", author: { name: "Pad Author", email: "pad@example.org" } }));
+}
+
+// A product whose fork and whose npm package each ship a licence file.
+function licensedProduct(list = (l) => l) {
+  const prod = productProject({ list });
+  writeFileSync(join(prod, "external", "fork", "LICENSE"), `MIT License\n\nCopyright (c) 2020 Fork Author\n\n${MIT_TERMS}`);
+  installLeftpad(prod);
+  return prod;
+}
+const evidenceOf = (c) => ({
+  files: (c.evidence?.licenses ?? []).map((l) => [l.license.name, l.license.properties.find((p) => p.name === "clockwork:licences").value]),
+  copyright: (c.evidence?.copyright ?? []).map((x) => x.text),
+});
+
+test("--notices adds each component's licence files and copyright lines, and without it no document has any", () => {
+  const prod = licensedProduct();
+  const read = (dir) => JSON.parse(readFileSync(join(prod, dir, "product-macos-arm64.cdx.json"), "utf8"));
+  execFileSync("node", [script, "--root", prod, "target", "macos-arm64", join(prod, "plain"), "1.0.0"], { encoding: "utf8" });
+  for (const c of all(read("plain").components)) {
+    assert.equal(c.evidence, undefined, `${c.name} has evidence without --notices`);
+    assert.equal(c.authors, undefined, `${c.name} has authors without --notices`);
+  }
+  execFileSync("node", [script, "--root", prod, "target", "macos-arm64", join(prod, "texts"), "1.0.0", "--notices"], { encoding: "utf8" });
+  const doc = read("texts");
+  const f = doc.components.find((c) => c.name === "fork");
+  assert.deepEqual(evidenceOf(f), { files: [["file: LICENSE", "MIT"]], copyright: ["Copyright (c) 2020 Fork Author"] });
+  // the text is the whole file, as it is on disk
+  assert.equal(f.evidence.licenses[0].license.text.content, readFileSync(join(prod, "external", "fork", "LICENSE"), "utf8"));
+  assert.equal(f.evidence.licenses[0].license.text.contentType, "text/plain");
+  const pad = doc.components.find((c) => c.name === "leftpad");
+  assert.deepEqual(evidenceOf(pad), { files: [["file: LICENSE-MIT", "MIT"]], copyright: ["Copyright (c) 2014 Pad Author"] });
+  assert.deepEqual(pad.authors, [{ name: "Pad Author" }]);
+  // the rest of each component is as it was without the option (which also adds clockwork:used-by to a crate)
+  const strip = (d) => d.components.map(({ evidence, authors, ...c }) => {
+    const properties = c.properties?.filter((x) => x.name !== "clockwork:used-by");
+    return { ...c, ...(properties?.length ? { properties } : { properties: undefined }) };
+  });
+  const serial = (d) => JSON.stringify(strip(d)).replace(/urn:cdx:[0-9a-f-]+/g, "urn:cdx:x");
+  assert.equal(serial(doc), serial(read("plain")));
+});
+
+test("a list entry can name its licence files and the files that hold only its copyright notice", () => {
+  const p = (n, value) => ({ name: `clockwork:${n}`, value });
+  const prod = licensedProduct((l) => {
+    const forkEntry = l.components[0];
+    // the fork's licence text is kept in docs/licences, and its notice is in a source file's header
+    forkEntry.properties.push(p("licence_file", "docs/licences/fork-TERMS, docs/licences/fork-MORE"), p("notice_file", "external/fork/src/lib.rs"));
+    // code nested in the fork, with a notice written into the list by hand
+    forkEntry.components = [{ type: "library", "bom-ref": "inner", name: "inner", version: "1234567", licenses: [{ license: { id: "BSD-2-Clause" } }],
+      copyright: "Copyright (c) 2001 Inner Author", properties: [p("path", "external/fork/inner"), p("version_from", "upstream_commit"), p("upstream_commit", lib)] }];
+    return l;
+  });
+  mkdirSync(join(prod, "docs", "licences"));
+  mkdirSync(join(prod, "external", "fork", "inner"));
+  writeFileSync(join(prod, "docs", "licences", "fork-TERMS"), MIT_TERMS);
+  writeFileSync(join(prod, "docs", "licences", "fork-MORE"), BSD2_TERMS);
+  writeFileSync(join(prod, "external", "fork", "src", "lib.rs"), "// Copyright 2022 Header Author\n//\n// Permission is hereby granted, free of charge, to any person\n");
+  writeFileSync(join(prod, "external", "fork", "inner", "COPYING"), `Copyright (c) 1999 Not Used\n\n${BSD2_TERMS}`);
+  const c = checkProject(prod);
+  assert.ok(c.ok, c.text);
+  execFileSync("node", [script, "--root", prod, "target", "macos-arm64", join(prod, "texts"), "1.0.0", "--notices"], { encoding: "utf8" });
+  const f = JSON.parse(readFileSync(join(prod, "texts", "product-macos-arm64.cdx.json"), "utf8")).components.find((x) => x.name === "fork");
+  // the named files replace the LICENSE in the fork's folder, and the notice file gives the copyright line
+  assert.deepEqual(evidenceOf(f), { files: [["file: fork-TERMS", "MIT"], ["file: fork-MORE", "BSD-2-Clause"]], copyright: ["Copyright 2022 Header Author"] });
+  // a notice written in the list is the entry's `copyright`, and the lines in its files are not gathered as well
+  const inner = f.components[0];
+  assert.equal(inner.copyright, "Copyright (c) 2001 Inner Author");
+  assert.deepEqual(evidenceOf(inner), { files: [["file: COPYING", "BSD-2-Clause"]], copyright: [] });
+});
+
+test("check fails when a list entry names a licence or notice file that does not exist", () => {
+  const p = (n, value) => ({ name: `clockwork:${n}`, value });
+  const prod = licensedProduct((l) => {
+    l.components[0].properties.push(p("licence_file", "docs/licences/gone"), p("notice_file", "external/fork/LICENSE,external/fork/gone.h"));
+    return l;
+  });
+  const c = checkProject(prod);
+  assert.ok(!c.ok);
+  assert.match(c.text, /fork: clockwork:licence_file names docs\/licences\/gone, which does not exist/);
+  assert.match(c.text, /fork: clockwork:notice_file names external\/fork\/gone\.h, which does not exist/);
+  assert.doesNotMatch(c.text, /external\/fork\/LICENSE, which/);
+});
+
+test("--notices fails, writing nothing, on an npm package that is not installed", () => {
+  const prod = licensedProduct();
+  rmSync(join(prod, "page", "node_modules"), { recursive: true });
+  const r = sbomRun(["--root", prod, "target", "macos-arm64", join(prod, "texts"), "1.0.0", "--notices"]);
+  assert.ok(!r.ok);
+  assert.match(r.text, /leftpad 1\.3\.0: not installed in .*page.node_modules, so its licence files cannot be read \(run npm ci there\)/);
+  assert.ok(!existsSync(join(prod, "texts")));
+  // without the option the lockfile is enough
+  assert.ok(sbomRun(["--root", prod, "target", "macos-arm64", join(prod, "plain"), "1.0.0"]).ok);
+});
+
+test("--notices marks the crates that only build the program, which are not in it", () => {
+  const p = (n, value) => ({ name: `clockwork:${n}`, value });
+  const forkEntry = (name, version) => ({ type: "library", "bom-ref": name, name, version, licenses: [{ expression: "MIT" }],
+    properties: [p("path", `external/${name}`), p("targets", "cargo")] });
+  const prod = productProject({
+    deps: 'derive = { path = "derive" }\n\n[build-dependencies]\nbuildfork = { path = "external/buildfork" }\n',
+    more: (crate, dir) => {
+      // a fork that only the product's build script uses
+      crate(join(dir, "external", "buildfork"), "buildfork", "0.2.0");
+      // the product's own proc-macro crate runs in the compiler, so the fork it depends on is not in the program either
+      crate(join(dir, "external", "macrofork"), "macrofork", "0.3.0");
+      crate(join(dir, "derive"), "derive", "0.1.0", '\n[lib]\nproc-macro = true\n\n[dependencies]\nmacrofork = { path = "../external/macrofork" }\n');
+    },
+    list: (l) => { l.components.push(forkEntry("buildfork", "0.2.0"), forkEntry("macrofork", "0.3.0")); return l; },
+  });
+  installLeftpad(prod);
+  const scopes = (dir, ...flags) => {
+    execFileSync("node", [script, "--root", prod, "target", "macos-arm64", join(prod, dir), "1.0.0", ...flags], { encoding: "utf8" });
+    const doc = JSON.parse(readFileSync(join(prod, dir, "product-macos-arm64.cdx.json"), "utf8"));
+    return Object.fromEntries(doc.components.filter((c) => c.name.endsWith("fork")).map((c) => [c.name, c.scope ?? "none"]));
+  };
+  // every document lists all three: a crate that builds the program is looked up for advisories like any other
+  assert.deepEqual(scopes("plain"), { buildfork: "none", fork: "none", macrofork: "none" });
+  assert.deepEqual(scopes("notices", "--notices"), { buildfork: "excluded", fork: "none", macrofork: "excluded" });
+});
+
+test("clockwork's own documents with --notices: licence files, copyright lines, and the crates not in the build", () => {
+  const dir = join(out, "notices");
+  execFileSync("node", [script, "target", "macos-arm64", dir, "test", "--notices"], { encoding: "utf8", cwd: root });
+  const doc = JSON.parse(readFileSync(join(dir, "clockwork-macos-arm64.cdx.json"), "utf8"));
+  const find = (name) => all(doc.components).find((c) => c.name === name) ?? assert.fail(`no ${name} in the document`);
+  assert.deepEqual(evidenceOf(find("oscpack")), { files: [["file: LICENSE", "MIT"]], copyright: ["Copyright (c) 2004-2013 Ross Bencina <rossb@audiomulch.com>"] });
+  // Smoothie's file states two notices: JUCE's for the modules it is a fork of, and ours for the changes
+  assert.deepEqual(evidenceOf(find("Smoothie")), { files: [["file: LICENSE", "ISC"]],
+    copyright: ["Copyright (c) 2022 - Raw Material Software Limited", "Copyright (c) 2026 - Sam Aaron"] });
+  // a crate from crates.io: the licence files in its package, one for each licence it offers
+  const libc = find("libc");
+  assert.deepEqual(evidenceOf(libc).files, [["file: LICENSE-APACHE", "Apache-2.0"], ["file: LICENSE-MIT", "MIT"]]);
+  assert.equal(libc.scope, undefined);
+  // symphonia-core's licence file has no copyright line, so its authors are what a notice can name
+  assert.deepEqual(evidenceOf(find("symphonia-core")), { files: [["file: LICENSE", "MPL-2.0"]], copyright: [] });
+  assert.deepEqual(find("symphonia-core").authors, [{ name: "Philip Deljanov" }]);
+  // autocfg is used by the build scripts of other crates, on the machine that builds clockwork
+  assert.equal(find("autocfg").scope, "excluded");
+});
+
+test("--notices names, on each crate, the product's own crates that use it", () => {
+  const p = (n, value) => ({ name: `clockwork:${n}`, value });
+  const prod = productProject({
+    more: (crate, dir) => {
+      // a fork that the product's helper crate uses, and the product's root crate does not
+      crate(join(dir, "external", "helperfork"), "helperfork", "0.4.0");
+      crate(join(dir, "helper"), "helper", "0.1.0", '\n[dependencies]\nhelperfork = { path = "../external/helperfork" }\n');
+    },
+    list: (l) => {
+      l.components.push({ type: "library", "bom-ref": "helperfork", name: "helperfork", version: "0.4.0", licenses: [{ expression: "MIT" }],
+        properties: [p("path", "external/helperfork"), p("targets", "cargo")] });
+      return l;
+    },
+  });
+  installLeftpad(prod);
+  const usedBy = (dir, ...flags) => {
+    execFileSync("node", [script, "--root", prod, "target", "macos-arm64", join(prod, dir), "1.0.0", ...flags], { encoding: "utf8" });
+    const doc = JSON.parse(readFileSync(join(prod, dir, "product-macos-arm64.cdx.json"), "utf8"));
+    return Object.fromEntries(doc.components.filter((c) => c.name.endsWith("fork"))
+      .map((c) => [c.name, c.properties.find((x) => x.name === "clockwork:used-by")?.value ?? "none"]));
+  };
+  assert.deepEqual(usedBy("plain"), { fork: "none", helperfork: "none" });
+  assert.deepEqual(usedBy("notices", "--notices"), { fork: "product", helperfork: "helper" });
 });
