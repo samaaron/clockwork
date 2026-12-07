@@ -617,9 +617,11 @@ function licenceEvidence(files, noticeFiles = []) {
 }
 
 // The people a package names as its authors, as CycloneDX `authors`, without their e-mail addresses: the documents
-// are published. A reader of the documents shows them for a package whose files carry no copyright line.
+// are published. A reader of the documents shows them for a package whose files carry no copyright line. An author
+// is written "Name <e-mail> (web address)", either of the last two optional, so the name is what comes before the
+// first < or (.
 function authorsOf(names) {
-  const authors = names.map((n) => n.replace(/\s*<[^>]*>/g, "").replace(/\s*\([^)]*\)/g, "").trim()).filter(Boolean).map((name) => ({ name }));
+  const authors = names.map((n) => n.split(/[<(]/)[0].trim()).filter(Boolean).map((name) => ({ name }));
   return authors.length ? { authors } : {};
 }
 

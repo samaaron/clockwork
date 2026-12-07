@@ -1082,7 +1082,7 @@ function installLeftpad(prod) {
   const dir = join(prod, "page", "node_modules", "leftpad");
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "LICENSE-MIT"), `Copyright (c) 2014 Pad Author\n\n${MIT_TERMS}`);
-  writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "leftpad", version: "1.3.0", author: { name: "Pad Author", email: "pad@example.org" } }));
+  writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "leftpad", version: "1.3.0", author: "Pad Author <pad@example.org> (https://pad.example.org)" }));
 }
 
 // A product whose fork and whose npm package each ship a licence file.
