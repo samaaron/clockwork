@@ -108,6 +108,19 @@ struct ClockworkControlSide;   // lanes_internal.h
 
 namespace clockwork {
 
+// A count of drops for want of room, logged by the audio thread at the start
+// of a block (log_drops, audio_processor.cpp): a line a second of block time
+// at most, giving the drops since the last line and the drops since boot.
+struct DropLog {
+    LogSpacing spacing{static_cast<uint64_t>(kNtpUnitsPerSecond)};
+    // The metric's count when the last line was written.
+    uint32_t logged = 0;
+    void reset() {
+        spacing.reset();
+        logged = 0;
+    }
+};
+
 // Writing both egress rings, draining them in this process, and telling a
 // waiter the engine said something. RT-out has one writer, the thread inside
 // the core's block; NRT-out any engine thread, under nrt_write_lock; each
@@ -131,6 +144,8 @@ struct Egress {
     // ring rather than the audio thread's RT-out. A worklet target never
     // drains NRT-out and has no second RT-out writer, so it keeps RT-out.
     std::atomic<bool> nrt_drained{false};
+    // The frames either ring refused (PerformanceMetrics::egress_frames_refused), logged.
+    DropLog refused_log;
 };
 
 // The audio thread's side of the IN ring, and who wakes the control pass.
@@ -210,12 +225,15 @@ struct Schedule {
     // this many ms after its time is dropped instead, counted. 0, the
     // default, allows any lateness (clockwork_set_timed_event_late_limit_ms).
     std::atomic<uint32_t> late_limit_ms{0};
-    // A timed event the store refused (full, or never built) and one dropped
-    // as later than the limit: said once in so many, as both come in bursts.
-    // An event that played late: a line a second of block time at most.
+    // /clockwork/schedule in a build with no timed store (refuse_schedule_verb)
+    // and a timed event dropped as later than the limit: logged once in so
+    // many, as both come in bursts. An event that played late: a line a second
+    // of block time at most.
     LogLimit refused_log = LogLimit::every(32);
     LogLimit late_dropped_log = LogLimit::every(64);
     LogSpacing late_log{static_cast<uint64_t>(kNtpUnitsPerSecond)};
+    // The timed events the store had no room for (PerformanceMetrics::scheduler_queue_dropped), logged.
+    DropLog full_log;
 };
 
 // The clocks a core's blocks run on, and the core's own facts about its

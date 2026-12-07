@@ -299,3 +299,81 @@ TEST_CASE("client egress: verbs held for room in the egress ring are answered on
     }
     CHECK(got == sent);
 }
+
+namespace {
+
+// The text of every /clockwork/debug frame the client can take right now. Every other frame is taken and dropped.
+std::vector<std::string> takeLogLines(ClockworkClient* c) {
+    std::vector<std::string> out;
+    ClockworkClientMessage batch[64];
+    for (;;) {
+        const uint32_t n = clockwork_client_poll(c, batch, 64);
+        for (uint32_t i = 0; i < n; ++i) {
+            const auto r = osc_test::parseReply(batch[i].bytes, batch[i].length);
+            if (r.address == CLOCKWORK_SYS("debug") && r.argCount() > 0) out.push_back(r.argString(0));
+        }
+        if (n < 64) break;
+    }
+    return out;
+}
+
+int linesWith(const std::vector<std::string>& lines, const std::string& text) {
+    int n = 0;
+    for (const auto& line : lines)
+        if (line.find(text) != std::string::npos) ++n;
+    return n;
+}
+
+} // namespace
+
+// A log line is a frame on RT-out. A line about frames RT-out refused, written as RT-out refuses them, would be
+// refused too: the engine writes it at the start of a later block, the first in which RT-out has room for it
+// (log_drops, audio_processor.cpp).
+TEST_CASE("client egress: frames RT-out refused while the host did not read are logged once RT-out has room, in "
+          "one line giving how many", "[client][egress][full]") {
+    ClockworkEngine::Config cfg = EngineFixture::defaultConfig();
+    cfg.manualAudioPump  = true;
+    cfg.freewheelClock   = true;
+    cfg.hostDrainsEgress = true;
+    EngineFixture fx(cfg);
+    fx.expectEgressRefusals();   // RT-out is filled on purpose
+    ClockworkClient* host = fx.engine().egressClient();
+    REQUIRE(host != nullptr);
+    takeAll(host);   // the frames written at boot
+    const auto& m = fx.engine().getMetrics();
+    REQUIRE(m.egress_frames_refused.load() == 0u);
+
+    // The host stops reading. The test guest answers each /dummy/ping with a /dummy/pong until RT-out has no room
+    // for one, and then six more pongs are refused, one a block.
+    const auto ping = osc_test::message("/dummy/ping");
+    for (int i = 0; i < 100000 && m.egress_frames_refused.load() == 0u; ++i) {
+        for (int k = 0; k < 8; ++k) fx.send(ping);
+        fx.pumpBlock();
+    }
+    REQUIRE(m.egress_frames_refused.load() > 0u);
+    for (int i = 0; i < 6; ++i) {
+        fx.send(ping);
+        fx.pumpBlock();
+    }
+    const uint32_t refused = m.egress_frames_refused.load();
+
+    // More blocks with RT-out full. The line waits for room, and a block it waits in counts no refused frame.
+    fx.pumpBlock(8);
+    CHECK(m.egress_frames_refused.load() == refused);
+
+    // The host reads. RT-out held pongs and no line about the refusals.
+    CHECK(linesWith(takeLogLines(host), "dropped") == 0);
+
+    // The next block finds room and writes the line.
+    fx.pumpBlock();
+    const auto lines = takeLogLines(host);
+    const std::string expected = "ERROR: " + std::to_string(refused) + " replies dropped: the reply ring buffer was full ("
+                               + std::to_string(refused) + " since start)";
+    INFO([&] { std::string s = "expected: " + expected; for (const auto& l : lines) s += "\n  | " + l; return s; }());
+    CHECK(linesWith(lines, expected) == 1);
+    CHECK(m.egress_frames_refused.load() == refused);
+
+    // Nothing more is refused: no further line.
+    fx.pumpBlock(fx.blocksOfAudio(1500));
+    CHECK(linesWith(takeLogLines(host), "dropped") == 0);
+}

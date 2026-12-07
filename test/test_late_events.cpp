@@ -6,6 +6,11 @@
  * host may set the latest a timed event may play
  * (clockwork_set_timed_event_late_limit_ms, 0 = any); a later one is then
  * dropped, counted as such — apart from the want-of-room drops — and said.
+ *
+ * The want-of-room drops: a timed event the store has no room for is dropped,
+ * counted (scheduler_queue_dropped) and logged, a line a second of block time
+ * at most, each giving the drops since the last line and the drops since boot
+ * (log_drops, audio_processor.cpp).
  */
 #include <catch2/catch_test_macros.hpp>
 
@@ -93,6 +98,39 @@ TEST_CASE("late events: with the latest a timed event may play set by the host, 
     clockwork_set_timed_event_late_limit_ms(fix.engine().core(), 0);
     fix.send(osc_test::bundle(timetag(clockNtp(fix) - 2.0), { osc_test::message("/dummy/events/get") }));
     REQUIRE(fix.waitForReply("/dummy/events", r));
+}
+
+TEST_CASE("late events: timed events the store has no room for are dropped, counted, and logged a second apart at "
+          "most, each line giving how many", "[scheduler][full][engine]") {
+    EngineFixture fix(pumped());
+    const Counts before = counts(fix);
+    REQUIRE(before.dropped == 0u);
+
+    // An hour ahead, so none comes due in this case. One a block until the store refuses one.
+    const auto timed = osc_test::bundle(timetag(clockNtp(fix) + 3600.0), { osc_test::message("/dummy/events/get") });
+    for (int sent = 0; sent < 100000 && counts(fix).dropped == 0u; ++sent) {
+        fix.send(timed);
+        fix.pumpBlock();
+    }
+    REQUIRE(counts(fix).dropped == 1u);
+    // The line is written at the start of the next block.
+    CHECK(linesSaying(fix, "ERROR: 1 timed bundle dropped: the scheduler is full (1 since start)") == 1);
+
+    // Five more in the same second of block time: counted, and no second line yet.
+    for (int i = 0; i < 5; ++i) fix.send(timed);
+    fix.pumpBlock(4);
+    CHECK(counts(fix).dropped == 6u);
+    CHECK(linesSaying(fix, "dropped: the scheduler is full") == 1);
+
+    // A second of blocks after the first line, one line gives all five.
+    fix.pumpBlock(fix.blocksOfAudio(1000));
+    CAPTURE(fix.debugMessagesDump());
+    CHECK(linesSaying(fix, "ERROR: 5 timed bundles dropped: the scheduler is full (6 since start)") == 1);
+    CHECK(linesSaying(fix, "dropped: the scheduler is full") == 2);
+
+    // No further drop: no further line, however long the engine runs.
+    fix.pumpBlock(fix.blocksOfAudio(2500));
+    CHECK(linesSaying(fix, "dropped: the scheduler is full") == 2);
 }
 
 TEST_CASE("metrics history: a client reads what a counter did over the last second, through the API",

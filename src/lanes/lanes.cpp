@@ -236,8 +236,9 @@ bool clockwork_egress_nrt_write_parts(ClockworkCore* core, uint32_t token,
         &cursors->nrt_out_head, &cursors->nrt_out_tail,
         &cursors->nrt_out_sequence, &e->nrt_write_lock,
         framed, n_parts + 1u, token);
-    // Refused for want of room: counted, since the line logging it would
-    // ride this same full ring (PerformanceMetrics::egress_frames_refused).
+    // Refused for want of room: counted (PerformanceMetrics::egress_frames_refused).
+    // A line logging it here would ride this same full ring, so the audio
+    // thread logs the count (log_drops, audio_processor.cpp).
     if (!written) metrics->egress_frames_refused.fetch_add(1, std::memory_order_relaxed);
     if (written) {
         clockwork_control_wake(core);

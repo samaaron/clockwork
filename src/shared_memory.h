@@ -785,9 +785,10 @@ struct alignas(4) PerformanceMetrics {
     // Frames an egress ring refused, for want of room or for their size —
     // the RT ring (ring_buffer_write) or the NRT ring
     // (clockwork_egress_nrt_write): a reply, a broadcast or a log line the
-    // clients never get. Zero in a
-    // healthy engine; the line logging a refusal rides the same full ring, so
-    // this count is the only trace.
+    // clients never get. Zero in a healthy engine. A line logging a refusal
+    // as it happens would ride the same full ring, so the audio thread logs
+    // the count at the start of a later block, once RT-out has room for the
+    // line (log_drops, audio_processor.cpp).
     std::atomic<uint32_t> egress_frames_refused;    // 55
     std::atomic<uint32_t> rust_heap_used_bytes;     // 56: bytes in use in the RT router's block
     std::atomic<uint32_t> rust_heap_fallbacks;      // 57: Rust allocations that fell back to the system allocator

@@ -684,6 +684,8 @@ extern "C" {
         st.schedule.refused_log.reset();
         st.schedule.late_dropped_log.reset();
         st.schedule.late_log.reset();
+        st.schedule.full_log.reset();
+        st.egress.refused_log.reset();
     }
 
 
@@ -1784,18 +1786,9 @@ extern "C" {
             return;
         }
         EngineScheduler* q = clockwork_engine_schedule(st.core);
-        if (!q || !q->add(when, tag, EngineMeta{token}, body, bodyLen)) {
-            increment_scheduler_drop_metric(st);   // pool full / oversize
-            if (st.schedule.refused_log.say())
-                // Rate-limited, because an overloaded queue refuses in bursts.
-                // The numbers are here because "add refused" alone cannot tell
-                // a full pool from a queue that was never built.
-                clockwork_log(st.core, "SCHED REFUSED (%s): when=%llu len=%u slots=%d pool=%d next=%llu",
-                        q && q->ready() ? "queue full" : "NO QUEUE — it never built",
-                        (unsigned long long)when.ntp(), (unsigned)bodyLen,
-                        (int)SCHEDULER_SLOT_COUNT, (int)SCHEDULER_DATA_POOL_SIZE,
-                        (unsigned long long)(q ? q->nextTime().value_or(clockwork::Timetag()) : clockwork::Timetag()).ntp());
-        }
+        // No slot or no room in the pool for it, or no store: dropped and counted. log_drops logs the count.
+        if (!q || !q->add(when, tag, EngineMeta{token}, body, bodyLen))
+            increment_scheduler_drop_metric(st);
 #else
         // With no store, holds_schedule is moot: nothing to hold with and nothing to
         // hold it in, so every message goes straight through CARRYING ITS ORIGINAL
@@ -3376,6 +3369,7 @@ extern "C" {
 #endif
 
     static void say_host_moved(clockwork::CoreState& st, double blockNtp);
+    static void log_drops(clockwork::CoreState& st, const PerformanceMetrics* metrics, uint64_t blockNtp);
 
     // The per-block body on every host; clockwork_tick (lanes.h) wraps it.
     // `time` carries the host's frame count, wall and monotonic clocks,
@@ -3505,6 +3499,7 @@ extern "C" {
             }
         }
         if (cc.host_moved) say_host_moved(st, current_ntp);
+        log_drops(st, metrics, st.clock.block_ntp.load(std::memory_order_relaxed));
 
         // Load-add-store, not fetch_add: this counter has exactly one writer
         // (the audio thread, here) and readers only ever load it, so a
@@ -3868,7 +3863,13 @@ extern "C" {
         cc.host_said_ntp = blockNtp;
     }
 
-    static bool emit_debug_osc(clockwork::CoreState& st, const char* text, uint32_t len) {
+    // A log line as a /clockwork/debug frame on an egress ring. False when the core has no arena to write it in.
+    //
+    // `only_with_room` is for the audio thread, for a line it writes in a later block when RT-out has no room in
+    // this one (log_drops): without room nothing is written and nothing counted, and the answer is false. Any other
+    // line RT-out has no room for is refused and counted as any frame is (egress_frames_refused), and the answer
+    // is true.
+    static bool emit_debug_osc(clockwork::CoreState& st, const char* text, uint32_t len, bool only_with_room = false) {
         uint8_t* const base = st.arena.laid_out();
         if (!base) return false;
         const clockwork::Layout& L = st.arena.layout;
@@ -3889,6 +3890,7 @@ extern "C" {
         const bool useRtOut =
             t_instance_ring_of == &st || !st.egress.nrt_drained.load(std::memory_order_relaxed);
         if (useRtOut) {
+            if (only_with_room && !rt_out_has_room(st, cursors, p)) return false;
             ::ring_buffer_write(
                 base + L.rt_out_ring_start, L.profile.rt_out_ring_bytes,
                 &cursors->out_head, &cursors->out_tail, &cursors->out_sequence,
@@ -3904,6 +3906,41 @@ extern "C" {
         metrics->debug_messages_received.fetch_add(1, std::memory_order_relaxed);
         metrics->debug_bytes_received.fetch_add(len, std::memory_order_relaxed);
         return true;
+    }
+
+    // One count of drops for want of room, logged when it has moved since its last line (core_state.h, DropLog).
+    // `one` and `many` name what was dropped, `why` gives the reason.
+    static void log_dropped(clockwork::CoreState& st, clockwork::DropLog& log, uint32_t count, uint64_t blockNtp,
+                            const char* one, const char* many, const char* why) {
+        // The metrics are zeroed when the engine boots (reset_regions), and the count starts again from 0.
+        if (count < log.logged) log.logged = 0;
+        if (count == log.logged || !log.spacing.say(blockNtp)) return;
+        const uint32_t dropped = count - log.logged;
+        char text[160];
+        const int len = std::snprintf(text, sizeof text, "ERROR: %u %s dropped: %s (%u since start)",
+                                      static_cast<unsigned>(dropped), dropped == 1 ? one : many, why,
+                                      static_cast<unsigned>(count));
+        if (len > 0 && emit_debug_osc(st, text, std::min(static_cast<uint32_t>(len), static_cast<uint32_t>(sizeof text - 1)), true))
+            log.logged = count;
+        else
+            log.spacing.reset();   // RT-out has no room for the line: the next block writes it
+    }
+
+    // The drops for want of room, logged at the start of a block: a line a second of block time at most for each
+    // count, giving the drops since its last line and the drops since boot.
+    //
+    // They are logged here and not where they are counted because a log line is a frame on RT-out. A line about
+    // frames RT-out refused, written as RT-out refuses them, would be refused too. A line RT-out has no room for
+    // is written by the first later block in which it has, and the blocks before count no refused frame for it.
+    static void log_drops(clockwork::CoreState& st, const PerformanceMetrics* metrics, uint64_t blockNtp) {
+#if CLOCKWORK_SCHEDULER
+        const EngineScheduler* const store = clockwork_engine_schedule(st.core);
+        log_dropped(st, st.schedule.full_log, metrics->scheduler_queue_dropped.load(std::memory_order_relaxed), blockNtp,
+                    "timed bundle", "timed bundles",
+                    store && store->ready() ? "the scheduler is full" : "the scheduler was not built");
+#endif
+        log_dropped(st, st.egress.refused_log, metrics->egress_frames_refused.load(std::memory_order_relaxed), blockNtp,
+                    "reply", "replies", "the reply ring buffer was full");
     }
 
     /*
