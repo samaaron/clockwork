@@ -319,7 +319,7 @@ TEST_CASE("host forward: a send whose port and bytes fill their words exactly go
 
 TEST_CASE("host forward: a send the egress has no room for is counted dropped, not sent",
           "[host_forward][lanes][sinks]") {
-    const uint32_t block = lanes_test::boot();
+    lanes_test::boot();
     ForwardOff guard;
     clockwork_host_forward(lanes_test::core(), 1);
     lanes_test::drainRt();
@@ -343,20 +343,8 @@ TEST_CASE("host forward: a send the egress has no room for is counted dropped, n
     clockwork_sink_close(clockwork_core_sinks(lanes_test::core()), sink);
     lanes_test::drainRt();
 
-    // The engine logs the drop in the first block that has room for the line, a second of block time at most after
-    // its last line about drops (log_drops, audio_processor.cpp). The line is taken here. The lane outlives this
-    // case, and a line still owed would come out in the first block of whichever case ran next.
-    bool logged = false;
-    const int blocks = static_cast<int>(2 * lanes_test::kSampleRate / block) + 1;
-    for (int i = 0; i < blocks && !logged; ++i) {
-        lanes_test::tick();
-        for (const auto& f : lanes_test::drainRt()) {
-            const osc_test::ParsedReply r = osc_test::parseReply(f.data.data(), static_cast<uint32_t>(f.data.size()));
-            if (r.address == CLOCKWORK_SYS("debug") && r.argCount() > 0
-                && r.argString(0).find("dropped: the reply ring buffer was full") != std::string::npos) logged = true;
-        }
-    }
-    CHECK(logged);
+    // The engine logs the drop too, and the line is taken here: the lane outlives this case (takeDropLine).
+    CHECK(lanes_test::takeDropLine("repl").find("the reply ring buffer was full") != std::string::npos);
 }
 
 TEST_CASE("host forward: off, a MIDI port this build cannot reach is refused at open, as before",

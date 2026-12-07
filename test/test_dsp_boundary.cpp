@@ -298,6 +298,9 @@ TEST_CASE("dsp boundary: a /clockwork/schedule it cannot read is refused to the 
     CHECK(r.argString(0) == "/clockwork/schedule");
     CHECK(r.argString(1) == "malformed");
     CHECK(findAddress(frames, "/dummy/pong") == nullptr);
+
+    // The count is logged as well, and the line is taken here: the lane outlives this case (takeDropLine).
+    CHECK(lanes_test::takeDropLine("timed bundle").find("1 timed bundle dropped") != std::string::npos);
 }
 #endif // CLOCKWORK_SCHEDULER
 

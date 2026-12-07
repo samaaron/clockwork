@@ -4,7 +4,12 @@
  * LanesFixture.cpp — see LanesFixture.h.
  */
 #include "LanesFixture.h"
+#include "TestVerdict.h"
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/catch_test_case_info.hpp>
+#include <catch2/reporters/catch_reporter_event_listener.hpp>
+#include <catch2/reporters/catch_reporter_registrars.hpp>
+#include "core_state.h"         // the engine's drop logs (takeOwedDropLines)
 #include "clockwork_client.h"
 #include "metrics_schema.h"
 #include "clockwork_osc.h"
@@ -17,6 +22,8 @@
 #include "params/clockwork_params.h"
 
 #include <algorithm>
+#include <string>
+#include <cstdio>
 #include <cstring>
 
 namespace lanes_test {
@@ -172,11 +179,70 @@ bool Lane::ingress(const uint8_t* osc, uint32_t len, uint32_t token) {
 
 // ── The default lane: the free functions' ─────────────────────────────────
 
+namespace {
+bool gDefaultLaneMade = false;
+}
+
 Lane& defaultLane() {
     // The process's for the whole binary, as a host's engine is.
     static Lane* const lane = new Lane();
+    gDefaultLaneMade = true;
     return *lane;
 }
+
+std::string takeOwedDropLines() {
+    if (!gDefaultLaneMade) return {};
+    clockwork::CoreState* const st = clockwork::state(defaultLane().core());
+    const PerformanceMetrics* const metrics = st ? clockwork::metrics_in(st->arena.laid_out()) : nullptr;
+    if (!metrics) return {};
+    std::string owed;
+    const auto take = [&owed](clockwork::DropLog& log, uint32_t count, const char* what) {
+        // As log_dropped reads it: a count below the last line's is a count that started again at a boot.
+        const uint32_t logged = count < log.logged ? 0 : log.logged;
+        if (count == logged) return;
+        if (!owed.empty()) owed += ", ";
+        owed += std::to_string(count - logged) + " " + what;
+        log.logged = count;
+    };
+#if CLOCKWORK_SCHEDULER
+    take(st->schedule.full_log, metrics->scheduler_queue_dropped.load(std::memory_order_relaxed), "dropped timed bundle(s)");
+#endif
+    take(st->egress.refused_log, metrics->egress_frames_refused.load(std::memory_order_relaxed), "dropped reply(ies)");
+    return owed;
+}
+
+std::string takeDropLine(const char* what) {
+    const uint32_t block = boot();
+    const int blocks = static_cast<int>(2 * kSampleRate / block) + 1;
+    for (int i = 0; i < blocks; ++i) {
+        tick();
+        for (const auto& f : drainRt()) {
+            const osc_test::ParsedReply r = osc_test::parseReply(f.data.data(), static_cast<uint32_t>(f.data.size()));
+            if (r.address != CLOCKWORK_SYS("debug") || r.argCount() == 0) continue;
+            const std::string line = r.argString(0);
+            if (line.find(what) != std::string::npos && line.find(" dropped: ") != std::string::npos) return line;
+        }
+    }
+    FAIL("the engine logged no line about a dropped " << what << " in " << blocks << " blocks");
+    return {};
+}
+
+namespace {
+struct OwedDropLines : Catch::EventListenerBase {
+    using Catch::EventListenerBase::EventListenerBase;
+
+    void testCaseEnded(Catch::TestCaseStats const& stats) override {
+        const std::string owed = takeOwedDropLines();
+        if (owed.empty()) return;
+        std::fprintf(stderr, "\n[drop-log] FAILED: \"%s\" ended with the engine still to log %s. The line would come out in "
+                             "the next case's first block: the case takes it with lanes_test::takeDropLine (LanesFixture.h)\n",
+                     stats.testInfo->name.c_str(), owed.c_str());
+        ++test_verdict::failuresOutsideCases();
+    }
+};
+} // namespace
+
+CATCH_REGISTER_LISTENER(OwedDropLines)
 
 namespace {
 // Every frame must decode with the parser the clients read with.

@@ -27,6 +27,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace lanes_test {
@@ -234,6 +235,21 @@ private:
 
 // The default lane: the one the free functions drive, made at the first ask.
 Lane& defaultLane();
+
+// The drops the default lane's engine has counted and not yet written to its log (log_drops, audio_processor.cpp),
+// as text, or "" for none and for a lane no case has made. They are then marked as written.
+//
+// The lane outlives a case, and a line a case leaves owed comes out in the first block of whichever case runs
+// next. LanesFixture.cpp asks this when each case ends and fails the run on a case that leaves one, so the case at
+// fault is named in any order. A case that makes the engine drop something takes the line itself, with
+// takeDropLine.
+std::string takeOwedDropLines();
+
+// Ticks the default lane until the engine's log line about a drop is out, and returns the line. `what` is what was
+// dropped, as the line names it: "repl" for a reply or replies, "timed bundle". The engine writes the line in the
+// first block that has room for it, a second of block time at most after its last line about that count. Fails the
+// case if no line comes in two seconds of blocks.
+std::string takeDropLine(const char* what);
 
 // Drain everything currently on the RT egress ring.
 std::vector<EgressFrame> drainRt();

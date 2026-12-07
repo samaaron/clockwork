@@ -16,6 +16,7 @@
  */
 #include "rt_alloc.h"
 #include "DebugTail.h"
+#include "TestVerdict.h"
 #if CLOCKWORK_DEVICE
 #include "RealDeviceGuard.h"   // no case opens a real device unless tagged [.hardware]
 #endif
@@ -125,5 +126,11 @@ int main(int argc, char* argv[]) {
     // Smoothie at all, so there is nothing to start.
     smoothie::startPlatform();
 #endif
-    return runSession(argc, argv);
+    const int result = runSession(argc, argv);
+    // A check made when a case had ended could not fail it (TestVerdict.h): it fails the run here.
+    if (result == 0 && test_verdict::failuresOutsideCases() > 0) {
+        std::fprintf(stderr, "\n%d failure(s) found when a case had ended: see the FAILED lines above\n", test_verdict::failuresOutsideCases());
+        return 1;
+    }
+    return result;
 }

@@ -228,6 +228,9 @@ TEST_CASE("blobs: a blob too big for the egress ring is refused, and the guest i
 
     // And nothing arrived, so the refusal is a refusal rather than a truncation.
     REQUIRE(findAddress(frames, "/dummy/blob-out") == nullptr);
+
+    // The engine logs the refused frame, and the line is taken here: the lane outlives this case (takeDropLine).
+    CHECK(lanes_test::takeDropLine("repl").find("the reply ring buffer was full") != std::string::npos);
 }
 
 // ── Bulk in, through the assets area ──────────────────────────────────────────────
