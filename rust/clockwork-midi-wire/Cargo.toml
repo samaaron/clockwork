@@ -17,6 +17,8 @@ crate-type = ["rlib"]
 clockwork-fence = { path = "../clockwork-fence" }
 # The OSC codec, which reads and writes in place and allocates nothing.
 clockwork-osc = { path = "../clockwork-osc", default-features = false }
+# The form that carries a send for a later time, "/clockwork/schedule": its one parser.
+clockwork-schedule = { path = "../clockwork-schedule", default-features = false, features = ["parse"] }
 
 [dev-dependencies]
 clockwork-corpus = { path = "../clockwork-corpus" }

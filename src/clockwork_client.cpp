@@ -12,6 +12,7 @@
  * checking a public boundary owes its callers.
  */
 #include "clockwork_client.h"
+#include "client_send_tap.h"    // the MIDI outlets' copies
 #include "clockwork_prefix.h"   // clockwork_sys_claims: whose message this is
 #include "owner.h"
 #include "platform.h"           // CLOCKWORK_LEAN_TARGET: one thread, nothing to wait for
@@ -432,6 +433,7 @@ ClockworkStatus clockwork_client_send(ClockworkClient* handle,
             osc, bytes, token);
         if (ok) {
             countSent(c, bytes);
+            clockwork::clientSent(c->base, osc, bytes);
             clockwork_control_wake(c->core);   // the pass that drains it (lanes.h)
         }
         return ok ? CLOCKWORK_OK : CLOCKWORK_E_FULL;
@@ -443,7 +445,7 @@ ClockworkStatus clockwork_client_send(ClockworkClient* handle,
     // client in another process reads the same word.
     switch (in_ring_write(c->base, c->base + c->L.in_ring_offset, c->L.in_ring_size,
                           c->control(), osc, bytes, token)) {
-        case InRingWrite::Written:    countSent(c, bytes); return CLOCKWORK_OK;
+        case InRingWrite::Written:    countSent(c, bytes); clockwork::clientSent(c->base, osc, bytes); return CLOCKWORK_OK;
         case InRingWrite::NoInstance: return CLOCKWORK_E_NO_INSTANCE;
         case InRingWrite::TooBig:     return CLOCKWORK_E_TOO_BIG;
         case InRingWrite::Unfilled:   return CLOCKWORK_E_ARG;   // a message of no bytes
@@ -532,6 +534,8 @@ ClockworkStatus clockwork_client_send_commit(ClockworkClient* handle,
         return CLOCKWORK_E_NO_INSTANCE;
     }
 
+    // Read where it was written, while the reservation still holds it.
+    clockwork::clientSent(c->base, c->pending.payload, bytes);
     RingBufferWriter::commit(
         c->base + c->L.in_ring_offset, c->L.in_ring_size,
         &c->control()->in_head, &c->control()->in_sequence,

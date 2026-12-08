@@ -14,6 +14,26 @@ pub struct ClockworkEmbed {
     _private: [u8; 0],
 }
 
+/// A member of a clock group that has no engine. Opaque.
+#[repr(C)]
+pub struct ClockworkClockMember {
+    _private: [u8; 0],
+}
+
+/// A MIDI outlet of a clock group. Opaque.
+#[repr(C)]
+pub struct ClockworkMidiOutlet {
+    _private: [u8; 0],
+}
+
+/// An outlet's messages that came out after their time, and the ones lost because it held too many.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClockworkMidiOutletCounts {
+    pub late: u64,
+    pub dropped: u64,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct ClockworkEmbedConfig {
@@ -147,12 +167,14 @@ pub struct ClockworkEmbedMidiStats {
     pub out_dropped: u64,
     /// Sent for a time that had passed.
     pub out_late: u64,
+    /// Copies for MIDI outlets lost because an outlet held too many.
+    pub outlet_dropped: u64,
 }
 
 impl ClockworkEmbedMidiStats {
     /// Every count zero, and `struct_bytes` set.
     pub const fn new() -> Self {
-        Self { struct_bytes: core::mem::size_of::<Self>() as u32, in_dropped: 0, out_dropped: 0, out_late: 0 }
+        Self { struct_bytes: core::mem::size_of::<Self>() as u32, in_dropped: 0, out_dropped: 0, out_late: 0, outlet_dropped: 0 }
     }
 }
 
@@ -219,6 +241,16 @@ unsafe extern "C" {
     pub fn clockwork_embed_beat(h: *mut ClockworkEmbed, beat: f64, how: u32, frame: u32) -> ClockworkStatus;
     pub fn clockwork_embed_stamp(h: *mut ClockworkEmbed, seconds: f64) -> ClockworkStatus;
     pub fn clockwork_embed_time(h: *const ClockworkEmbed, frames: u32) -> f64;
+    /// A member of clock group `clock_group` with no engine (clockwork_embed.h).
+    /// join and leave: not the thread that renders. Null with `status`: E_ARG
+    /// for group 0, a rate or an origin that is not one; E_NOMEM.
+    pub fn clockwork_clock_member_join(clock_group: u64, sample_rate: f64, origin_ntp: f64, status: *mut ClockworkStatus) -> *mut ClockworkClockMember;
+    pub fn clockwork_clock_member_leave(member: *mut ClockworkClockMember);
+    /// The thread that renders, once at the start of each render: the group's
+    /// time for the render's first frame, NTP seconds, or 0 for a render the
+    /// member is not on the group's clock in.
+    pub fn clockwork_clock_member_render(member: *mut ClockworkClockMember, stamp_seconds: f64, frames: u32) -> f64;
+    pub fn clockwork_clock_member_time(member: *const ClockworkClockMember, frames: u32) -> f64;
     /// A host with MIDI of its own names its ports, one in and one out
     /// (null for none), once after attach and before the first render.
     /// E_ARG for a booted handle or a name no port could have.
@@ -233,5 +265,21 @@ unsafe extern "C" {
     /// number copied, which are then gone.
     pub fn clockwork_embed_midi_out(h: *mut ClockworkEmbed, events: *mut ClockworkEmbedMidi, capacity: u32) -> u32;
     pub fn clockwork_embed_midi_stats(h: *const ClockworkEmbed, stats: *mut ClockworkEmbedMidiStats) -> ClockworkStatus;
+    /// A MIDI outlet (clockwork_embed.h): a member of clock group `clock_group` with no engine, which gives its
+    /// host the channel messages the clients of the group's engines send them on its channels, each on the frame of its
+    /// time. An engine attached with a clock group makes the copies: a host hands an outlet nothing.
+    /// render is the thread that renders'; the rest is any other thread's.
+    pub fn clockwork_midi_outlet_join(clock_group: u64, sample_rate: f64, origin_ntp: f64, status: *mut ClockworkStatus) -> *mut ClockworkMidiOutlet;
+    pub fn clockwork_midi_outlet_rate(outlet: *mut ClockworkMidiOutlet, sample_rate: f64) -> ClockworkStatus;
+    pub fn clockwork_midi_outlet_leave(outlet: *mut ClockworkMidiOutlet);
+    /// The channels it sends: bit 0 is channel 1.
+    pub fn clockwork_midi_outlet_set_channels(outlet: *mut ClockworkMidiOutlet, channels: u16);
+    pub fn clockwork_midi_outlet_channels(outlet: *const ClockworkMidiOutlet) -> u16;
+    pub fn clockwork_midi_outlet_render(outlet: *mut ClockworkMidiOutlet, stamp_seconds: f64, frames: u32, events: *mut ClockworkEmbedMidi, capacity: u32) -> u32;
+    pub fn clockwork_midi_outlet_counts(outlet: *const ClockworkMidiOutlet) -> ClockworkMidiOutletCounts;
+    /// Watched, an outlet is told of every channel message copied from its group's engines, and seen gives the ones
+    /// whose time its renders have reached.
+    pub fn clockwork_midi_outlet_watch(outlet: *mut ClockworkMidiOutlet, watched: core::ffi::c_int);
+    pub fn clockwork_midi_outlet_seen(outlet: *mut ClockworkMidiOutlet, seen: *mut ClockworkEmbedMidi, capacity: u32) -> u32;
     pub fn clockwork_embed_close(h: *mut ClockworkEmbed);
 }

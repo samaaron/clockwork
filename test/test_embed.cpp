@@ -1642,6 +1642,195 @@ TEST_CASE("embed: a stamp that is not a time is refused", "[embed][group]") {
     CHECK(clockwork_embed_time(nullptr, 0) == 0.0);
 }
 
+// ── a member of a clock group that has no engine (clockwork_clock_member_join) ───
+
+namespace {
+struct Member {
+    ClockworkClockMember* m = nullptr;
+    double first = 0.0;   // what its latest render gave: the group's time for that render's first frame, or 0
+    Member(uint64_t group, double origin) {
+        ClockworkStatus st = CLOCKWORK_OK;
+        m = clockwork_clock_member_join(group, lanes_test::kSampleRate, origin, &st);
+        REQUIRE(m);
+    }
+    ~Member() { leave(); }
+    void leave() {
+        clockwork_clock_member_leave(m);
+        m = nullptr;
+    }
+    // The member's time for the next frame its host will render.
+    double time() const { return clockwork_clock_member_time(m, 0); }
+};
+
+// A host that renders an engine and a member with each of its cycles, either first, and each alone. Its cycles
+// can come unevenly and its calls apart, as GroupHost's can.
+struct MemberHost {
+    uint32_t frames = 64;
+    double stamp = 77.0;
+    double uneven = 0.0, apart = 0.0;
+    int cycle = 0;
+    uint32_t seed = 12345;
+    double begins() {
+        seed = seed * 1664525u + 1013904223u;
+        const double length = frames / lanes_test::kSampleRate;
+        return stamp + cycle++ * length + uneven * length * static_cast<double>(seed >> 8) / static_cast<double>(1u << 24);
+    }
+    void engine(Grouped& e, double at) {
+        REQUIRE(clockwork_embed_stamp(e.h, at) == CLOCKWORK_OK);
+        render(e.h, frames);
+        e.served += frames;
+    }
+    void member(Member& m, double at) { m.first = clockwork_clock_member_render(m.m, at, frames); }
+    void run(Grouped* e, Member* m, bool memberFirst, int cycles = 1) {
+        for (int k = 0; k < cycles; ++k) {
+            const double at = begins();
+            if (m && memberFirst) member(*m, at);
+            if (e) engine(*e, at + (m && memberFirst ? apart : 0.0));
+            if (m && !memberFirst) member(*m, at + (e ? apart : 0.0));
+        }
+    }
+};
+
+} // namespace
+
+TEST_CASE("clock member: one that joins a clock group has the engine's time for the same cycle, whichever is rendered first",
+          "[embed][group][member]") {
+    for (const uint32_t frames : { 64u, 100u, 32u, 128u, 512u }) {
+        for (const bool memberFirst : { false, true }) {
+            INFO(frames << " frames a cycle, the member rendered " << (memberFirst ? "first" : "second"));
+            const uint64_t group = newGroup();
+            const double origin = frames == 128u ? 3973000000.0 : 1000.0;
+            Grouped a(group, origin);
+            MemberHost host;
+            host.frames = frames;
+            host.run(&a, nullptr, false, 37);
+            Member m(group, 5000.25);   // made later, its own origin nowhere near
+            host.run(&a, &m, memberFirst, 6);
+            CHECK(a.time() == m.time());
+            CHECK(a.time() == a.timeFrom(origin));   // the engine's clock is the group's, as it was
+            for (int cycle = 0; cycle < 400; ++cycle) {
+                // The time the engine has for the cycle's first frame, read before either is rendered.
+                const double first = a.time();
+                host.run(&a, &m, memberFirst);
+                CHECK(m.first == first);
+                CHECK(a.time() == m.time());
+            }
+        }
+    }
+}
+
+TEST_CASE("clock member: a host whose cycles come unevenly, its calls microseconds apart, still gives a member its cycle",
+          "[embed][group][member]") {
+    for (const uint32_t seed : { 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u }) {
+        for (const bool memberFirst : { false, true }) {
+            INFO("seed " << seed << ", the member rendered " << (memberFirst ? "first" : "second"));
+            const uint64_t group = newGroup();
+            Grouped a(group, 1000.0);
+            MemberHost host;
+            host.frames = 32;
+            host.uneven = 0.5;
+            host.apart = 3e-6;
+            host.seed = seed;
+            host.run(&a, nullptr, false, 20 + static_cast<int>(seed));
+            Member m(group, 5000.25);
+            host.run(&a, &m, memberFirst, 6);
+            CHECK(a.time() == m.time());
+        }
+    }
+}
+
+TEST_CASE("clock member: its first render in a count that is running gives no time, and every one after gives the engine's",
+          "[embed][group][member]") {
+    const uint64_t group = newGroup();
+    Grouped a(group, 1000.0);
+    MemberHost host;
+    host.run(&a, nullptr, false, 10);
+    Member m(group, 5000.25);
+    host.run(&a, &m, false);
+    CHECK(m.first == 0.0);
+    for (int cycle = 0; cycle < 5; ++cycle) {
+        const double first = a.time();
+        host.run(&a, &m, false);
+        CHECK(m.first == first);
+    }
+}
+
+TEST_CASE("clock member: one that renders first starts the count from its origin, and an engine that joins takes it",
+          "[embed][group][member]") {
+    for (const bool memberFirst : { false, true }) {
+        const uint64_t group = newGroup();
+        Member m(group, 1000.0);
+        MemberHost host;
+        host.run(nullptr, &m, true);
+        CHECK(m.first == 1000.0);   // the first frame of its count
+        host.run(nullptr, &m, true, 36);
+        CHECK(m.time() == 1000.0 + 37.0 * host.frames / lanes_test::kSampleRate);
+        Grouped a(group, 5000.25);
+        host.run(&a, &m, memberFirst, 6);
+        CHECK(a.time() == m.time());
+        timeIsTheClocks(a);
+        CHECK(m.time() == 1000.0 + 43.0 * host.frames / lanes_test::kSampleRate);   // the member's clock is the group's, as it was
+    }
+}
+
+TEST_CASE("clock member: one not rendered for a while has the engine's time again when it is", "[embed][group][member]") {
+    const uint64_t group = newGroup();
+    Grouped a(group, 1000.0);
+    Member m(group, 5000.25);
+    MemberHost host;
+    host.run(&a, &m, false, 20);
+    CHECK(a.time() == m.time());
+    host.run(&a, nullptr, false, 700);
+    host.run(&a, &m, false);
+    CHECK(m.first == 0.0);   // the others went on without it: it finds its cycle again
+    host.run(&a, &m, false, 5);
+    CHECK(a.time() == m.time());
+    CHECK(m.first != 0.0);
+}
+
+TEST_CASE("clock member: one leaving changes nothing for an engine, and an engine leaving changes nothing for a member",
+          "[embed][group][member]") {
+    const uint64_t group = newGroup();
+    Grouped a(group, 1000.0);
+    Member m(group, 5000.25);
+    MemberHost host;
+    host.run(&a, &m, true, 20);
+    const double before = a.time();
+    m.leave();
+    host.run(&a, nullptr, false, 50);
+    CHECK(a.time() == before + 50.0 * host.frames / a.rate());
+    Member n(group, 9000.5);
+    host.run(&a, &n, true, 6);
+    CHECK(a.time() == n.time());
+    const double then = n.time();
+    a.close();
+    host.run(nullptr, &n, true, 50);
+    CHECK(n.time() == then + 50.0 * host.frames / lanes_test::kSampleRate);
+}
+
+TEST_CASE("clock member: no group, no rate and no member are refused", "[embed][group][member]") {
+    ClockworkStatus st = CLOCKWORK_OK;
+    CHECK(clockwork_clock_member_join(0, lanes_test::kSampleRate, 1000.0, &st) == nullptr);
+    CHECK(st == CLOCKWORK_E_ARG);
+    CHECK(clockwork_clock_member_join(newGroup(), 0.0, 1000.0, &st) == nullptr);
+    CHECK(clockwork_clock_member_join(newGroup(), std::nan(""), 1000.0, nullptr) == nullptr);
+    CHECK(clockwork_clock_member_join(newGroup(), lanes_test::kSampleRate, -1.0, nullptr) == nullptr);
+    CHECK(clockwork_clock_member_join(newGroup(), lanes_test::kSampleRate, std::nan(""), nullptr) == nullptr);
+    clockwork_clock_member_leave(nullptr);
+    CHECK(clockwork_clock_member_render(nullptr, 1.0, 64) == 0.0);
+    CHECK(clockwork_clock_member_time(nullptr, 0) == 0.0);
+    // with no origin given a member counts from the wall clock, as an engine does
+    ClockworkClockMember* now = clockwork_clock_member_join(newGroup(), lanes_test::kSampleRate, 0.0, &st);
+    REQUIRE(now);
+    CHECK(clockwork_clock_member_render(now, 1.0, 64) > 3.0e9);
+    clockwork_clock_member_leave(now);
+    // a render of no frames moves nothing
+    Member m(newGroup(), 1000.0);
+    CHECK(clockwork_clock_member_render(m.m, 1.0, 64) == 1000.0);
+    CHECK(clockwork_clock_member_render(m.m, 2.0, 0) == 0.0);
+    CHECK(m.time() == 1000.0 + 64.0 / lanes_test::kSampleRate);
+}
+
 // A DAW renders its instances on several threads at once. Each cycle here every engine is rendered on a thread of
 // its own, all let go together, so the engines write and read the record at the same moment: two start in the
 // same cycle, one joins a cycle after another, one much later. Whatever order the threads run in, the engines

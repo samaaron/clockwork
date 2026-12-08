@@ -166,6 +166,24 @@ pub fn decode_out(osc: &[u8]) -> Option<Out<'_>> {
     Some(Out { port, bytes, len, every_channel, when })
 }
 
+/// An outbound send with the time it is for, read from either form a client
+/// sends one in: the send itself, or `/clockwork/schedule <time> <the send>`,
+/// which an engine holds to that time. `when` is the send's own trailing
+/// timetag if it has one, as an engine reads it, and else the schedule's; 0
+/// for a send with neither, which is for now. `None` for anything else.
+pub fn decode_out_timed(osc: &[u8]) -> Option<Out<'_>> {
+    let scheduled = clockwork_schedule::parse::parse(osc);
+    if !scheduled.ok {
+        return decode_out(osc);
+    }
+    let mut out = decode_out(scheduled.blob(osc))?;
+    if out.when <= 1 {
+        // 1 is OSC's "immediately": no time
+        out.when = if scheduled.when.ntp() > 1 { scheduled.when.ntp() } else { 0 };
+    }
+    Some(out)
+}
+
 /// Both conversions over the same bytes, for the fuzzer and the corpus test:
 /// as a port's message and as a client's send. What each makes of bytes it
 /// takes is checked; bytes it does not take are refused without a panic.
@@ -179,6 +197,9 @@ pub fn exercise(data: &[u8]) {
         assert!((1..=MAX_MIDI_BYTES).contains(&send.len), "a send is one short message");
         assert!(!send.every_channel || send.bytes[0] & 0x0f == 0, "a send to every channel names none");
     }
+    if let Some(send) = decode_out_timed(data) {
+        assert!((1..=MAX_MIDI_BYTES).contains(&send.len), "a timed send is one short message");
+    }
 }
 
 #[cfg(test)]
@@ -190,5 +211,69 @@ mod corpus {
         let midi = concat!(env!("CARGO_MANIFEST_DIR"), "/../clockwork-midi");
         let n = clockwork_corpus::replay(midi, super::exercise);
         assert!(n > 0, "no corpus under rust/clockwork-midi/corpus");
+    }
+}
+
+#[cfg(test)]
+mod timed {
+    use super::{decode_out, decode_out_timed};
+    use clockwork_osc::wire::{Arg, Writer};
+    use clockwork_osc::Timetag;
+
+    fn message(address: &str, args: &[Arg<'_>]) -> Vec<u8> {
+        let mut bytes = vec![0u8; 256];
+        let mut w = Writer::new(&mut bytes, address).unwrap();
+        for a in args {
+            w.arg(*a).unwrap();
+        }
+        w.finish().to_vec()
+    }
+    fn note(when: Option<u64>) -> Vec<u8> {
+        let mut args = vec![Arg::Str("daw"), Arg::Int(3), Arg::Int(60), Arg::Int(100)];
+        if let Some(t) = when {
+            args.push(Arg::TimeTag(Timetag::from_ntp(t)));
+        }
+        message("/clockwork/midi/out/note_on", &args)
+    }
+    const AT: u64 = 5000u64 << 32 | 0x8000_0000;
+
+    #[test]
+    fn a_send_alone_is_for_its_own_time_or_for_now() {
+        let plain = note(None);
+        let send = decode_out_timed(&plain).unwrap();
+        assert_eq!((send.port, send.bytes, send.len, send.when), ("daw", [0x92, 60, 100], 3, 0));
+        assert_eq!(decode_out_timed(&note(Some(AT))).unwrap().when, AT);
+    }
+
+    #[test]
+    fn a_scheduled_send_is_for_the_schedules_time_whichever_way_it_is_written() {
+        let inner = note(None);
+        for time in [Arg::TimeTag(Timetag::from_ntp(AT)), Arg::Long(AT as i64), Arg::Double(5000.5)] {
+            let wrapped = message("/clockwork/schedule", &[time, Arg::Blob(&inner)]);
+            let send = decode_out_timed(&wrapped).unwrap();
+            assert_eq!((send.port, send.bytes, send.len, send.when), ("daw", [0x92, 60, 100], 3, AT));
+            // and it is not a send as it stands
+            assert!(decode_out(&wrapped).is_none());
+        }
+    }
+
+    #[test]
+    fn a_scheduled_sends_own_time_is_the_one_an_engine_reads() {
+        let inner = note(Some(AT + 7));
+        let wrapped = message("/clockwork/schedule", &[Arg::TimeTag(Timetag::from_ntp(AT)), Arg::Blob(&inner)]);
+        assert_eq!(decode_out_timed(&wrapped).unwrap().when, AT + 7);
+        // scheduled for "immediately" (1), with no time of its own: for now
+        let now = message("/clockwork/schedule", &[Arg::TimeTag(Timetag::from_ntp(1)), Arg::Blob(&note(None))]);
+        assert_eq!(decode_out_timed(&now).unwrap().when, 0);
+    }
+
+    #[test]
+    fn what_is_scheduled_and_is_not_a_send_is_refused() {
+        let other = message("/clockwork/osc/send", &[Arg::Str("host"), Arg::Int(4560)]);
+        let wrapped = message("/clockwork/schedule", &[Arg::TimeTag(Timetag::from_ntp(AT)), Arg::Blob(&other)]);
+        assert!(decode_out_timed(&wrapped).is_none());
+        assert!(decode_out_timed(&other).is_none());
+        assert!(decode_out_timed(&wrapped[..wrapped.len() - 3]).is_none());
+        assert!(decode_out_timed(b"").is_none());
     }
 }

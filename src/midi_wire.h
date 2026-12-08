@@ -49,6 +49,12 @@ typedef struct ClockworkMidiWireOut {
  * that cannot be read. */
 int clockwork_midi_wire_out(const uint8_t* osc, uint32_t len, ClockworkMidiWireOut* send);
 
+/* As clockwork_midi_wire_out, and for a send inside "/clockwork/schedule
+ * <time> <the send>" as well, which an engine holds to that time. `when` is
+ * the time the send is for: its own trailing timetag, else the schedule's;
+ * 0 for a send with neither, which is for now. */
+int clockwork_midi_wire_out_timed(const uint8_t* osc, uint32_t len, ClockworkMidiWireOut* send);
+
 /* A host's ports as the port list: "/clockwork/midi/ports.reply" (`reply`
  * non-zero, an answer) or "/clockwork/midi/ports" (a notice), "<nIn> [name
  * enabled]* <nOut> [name enabled]*". NULL or "" is no port. The bytes

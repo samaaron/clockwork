@@ -14,6 +14,8 @@
 // does not provide.
 #include "sandbox_core.h"
 
+#include "client_send_tap.h"    // the MIDI outlets' copies
+
 #include "lanes/lanes.h"
 #include "lanes/lanes_internal.h"
 
@@ -68,7 +70,9 @@ ClockworkStatus clockwork_client_send(ClockworkClient* c, const uint8_t* osc, ui
     ClockworkCore* core = c->core;
     if (!clockwork_core_live(core)) return CLOCKWORK_E_NO_INSTANCE;
     if (bytes > core->info.max_message_bytes) return CLOCKWORK_E_TOO_BIG;
-    return core->in.put(osc, bytes, token) ? CLOCKWORK_OK : CLOCKWORK_E_FULL;
+    if (!core->in.put(osc, bytes, token)) return CLOCKWORK_E_FULL;
+    clockwork::clientSent(clockwork_lanes_base(core), osc, bytes);
+    return CLOCKWORK_OK;
 }
 
 // Returns messages from core->out (the module's replies) first, then from core->outside (messages from host

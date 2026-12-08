@@ -177,6 +177,33 @@ A host reads its engine's time (`clockwork_embed_time`) and keeps no count
 of its own: a joined engine's count is the group's, not the frames its host
 has been handed.
 
+A member of a group need not be an engine. A part of the host that makes no
+sound and has to give its host something on a frame of the engines' time (a
+plugin that sends an engine's MIDI out of another track) joins with
+`clockwork_clock_member_join` and calls `clockwork_clock_member_render` at
+the start of each of its renders, which returns the time of that render's
+first frame, or 0 while it is finding its place. It keeps the clock by the
+rules above (`src/embed/ClockMember.h`, which the engines use too) and can
+start the count. It has no blocks to tick, so it is placed with no silence
+to pad, and no timeline to give or take.
+
+A MIDI outlet is such a member (`clockwork_midi_outlet_join`,
+`src/embed/MidiOutlet.h`). Some hosts give a plugin one MIDI output and no
+choice of channel, so what it sends on sixteen channels reaches another
+track as one stream. An outlet is a second plugin's way round that: set to
+some channels, its render gives its own host what the group's engines were
+sent on those channels, each message on the frame the engine gives it,
+whichever of the two the host renders first. A host hands an outlet
+nothing: an engine attached with a clock group copies to the group's
+outlets each channel message a client sends it for its host's MIDI port,
+as the client sends it (`src/client_send_tap.h`), which for a scheduled
+send is before the message's time. A flush of what the engine holds for
+its clients discards the copies still waiting. The engine's own MIDI
+output is unchanged. An outlet a window watches is also told of every channel
+message, for a display of what is being sent. The outlets of a process are
+kept by one binary: two binaries of a plugin (its formats) do not yet hand
+over to each other.
+
 Measured in Ableton Live 12 (2026-12-03): it hands a plugin no stamp it can
 use while stopped, calls every instance for a cycle within microseconds of
 each other on different threads, and its cycles come anything from 0.3 to

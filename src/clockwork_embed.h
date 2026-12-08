@@ -232,6 +232,39 @@ ClockworkStatus clockwork_embed_stamp(ClockworkEmbed* h, double seconds);
  * the wall clock, and for no handle. */
 double clockwork_embed_time(const ClockworkEmbed* h, uint32_t frames);
 
+/* A member of a clock group that has no engine: for a part of a host that
+ * renders beside the group's engines and needs their time for its frames,
+ * and nothing else of an engine (a plugin that only passes on what an engine
+ * in the same host sends it). It keeps the group's clock by the rules an
+ * engine does (clock_group, above): it starts the count if it is the first
+ * to render, finds its cycle over two renders when it joins a count that is
+ * running, and finds it again when it has not been rendered while the others
+ * were. It has no timeline and no blocks.
+ *
+ * join: not the audio thread's. `origin_ntp` is the time its count starts
+ * from if it is the first to render: 0 takes the wall clock now. NULL with
+ * `status`: E_ARG for group 0, or a rate or an origin that is not one;
+ * E_NOMEM.
+ * leave: not while render runs. NULL is nothing to leave.
+ *
+ * render: the audio thread's, once at the start of each of the host's
+ * renders, with the frames the host asks for. `stamp_seconds` is the host's
+ * own time for the render, as clockwork_embed_stamp takes it: 0 or below
+ * reads the monotonic clock. Returns the group's time for the render's first
+ * frame, NTP seconds: the number an engine of the group has for that frame.
+ * 0 for a render the member is not on the clock in: the first after it
+ * joins a count that is running, and the first after the others have gone on
+ * without it.
+ *
+ * time: the member's time for the frame `frames` after the next its host
+ * will render, as clockwork_embed_time is an engine's. 0 for no member. */
+typedef struct ClockworkClockMember ClockworkClockMember;
+ClockworkClockMember* clockwork_clock_member_join(uint64_t clock_group, double sample_rate, double origin_ntp,
+                                                  ClockworkStatus* status);
+void   clockwork_clock_member_leave(ClockworkClockMember* member);
+double clockwork_clock_member_render(ClockworkClockMember* member, double stamp_seconds, uint32_t frames);
+double clockwork_clock_member_time(const ClockworkClockMember* member, uint32_t frames);
+
 uint32_t clockwork_embed_render(ClockworkEmbed* h,
                                 float* const* out, uint32_t out_channels,
                                 const float* const* in, uint32_t in_channels,
@@ -298,12 +331,80 @@ typedef struct ClockworkEmbedMidiStats {
     uint64_t in_dropped;    /* handed in with the store full */
     uint64_t out_dropped;   /* sent with the store full */
     uint64_t out_late;      /* sent for a time that had passed */
+    uint64_t outlet_dropped; /* copies for MIDI outlets lost because an outlet held too many */
 } ClockworkEmbedMidiStats;
 ClockworkStatus clockwork_embed_midi_ports(ClockworkEmbed* h, const char* in, const char* out);
 ClockworkStatus clockwork_embed_midi_in(ClockworkEmbed* h, const uint8_t* bytes, uint32_t length, uint32_t frame);
 uint32_t        clockwork_embed_midi_out(ClockworkEmbed* h, ClockworkEmbedMidi* events, uint32_t capacity);
 /* E_ARG for a booted handle or a struct too small to fill. */
 ClockworkStatus clockwork_embed_midi_stats(const ClockworkEmbed* h, ClockworkEmbedMidiStats* stats);
+
+/* ── MIDI outlets ────────────────────────────────────────────────────────────
+ *
+ * A host gives a plugin one MIDI output, and some hosts give it no choice of
+ * channel: what the plugin sends on sixteen channels reaches another track
+ * as one stream. An outlet is how a second plugin in the same host gets
+ * round that. It has no engine. It is a member of a clock group
+ * (clockwork_clock_member_join), set to some MIDI channels, and its render
+ * gives its own host what the clients of the group's engines sent them on
+ * those channels, each message on the frame its engine gives it. What an
+ * engine sends its own host (clockwork_embed_midi_out) is as it is with no
+ * outlet.
+ *
+ * AN OUTLET
+ * join, rate, leave: not the audio thread's, and rate and leave not while
+ * render runs. join's arguments and refusals are clockwork_clock_member_join's.
+ * rate: the host's rate changed. An outlet has no channels until it is set
+ * some.
+ * set_channels: the channels it sends, bit 0 for channel 1. Any thread. What
+ * it already holds for a channel taken away still comes out.
+ * render: the audio thread's, once at the start of each of the host's
+ * renders, as clockwork_clock_member_render is. Copies into `events` the
+ * messages due in the render, in the order of their times, each with its
+ * frame, up to `capacity`, and returns how many. More than `capacity` holds
+ * come out at frame 0 of the next. A message whose time had passed comes out
+ * at frame 0, and is counted late. No allocation, no lock.
+ * counts: the messages that came out late, and the ones lost because the
+ * outlet held too many (1024 not yet rendered), since it joined. Any thread.
+ * watch, seen: for a window that shows what is being sent. A watched outlet
+ * is told of every channel message copied from the engines of its group, on
+ * any channel. seen copies out the ones whose time its renders have reached
+ * since it was last asked, in the order of their times, up to `capacity`,
+ * and returns how many (their `frame` is 0). Of more than 2048 waiting, the
+ * oldest are forgotten. Not the audio thread's.
+ *
+ * WHAT IS COPIED
+ * A host hands an outlet nothing. An engine attached with a clock group
+ * copies to the outlets of the group each channel message a client sends it
+ * for its host's MIDI output port (clockwork_embed_midi_ports) or for every
+ * port, as the client sends it:
+ *   "/clockwork/schedule <time> <a /clockwork/midi/out/ send>", for that
+ *   time, which the client sends before it;
+ *   a /clockwork/midi/out/ send as it stands, for its own trailing timetag,
+ *   or with none for now: the first frame of the outlet's next render.
+ * A send for every channel is copied to each. A flush of what the engine
+ * holds for its clients ("/clockwork/sched/flush" of "default", or of no
+ * tag) discards the copies that have not yet come out, and so does the
+ * engine's close. The copies an outlet lost are counted for the engine too
+ * (ClockworkEmbedMidiStats, outlet_dropped). An engine refuses a send whose
+ * own timetag is for later than the block it meets it in; an outlet holds
+ * its copy to that time. */
+typedef struct ClockworkMidiOutlet ClockworkMidiOutlet;
+typedef struct ClockworkMidiOutletCounts {
+    uint64_t late;
+    uint64_t dropped;
+} ClockworkMidiOutletCounts;
+ClockworkMidiOutlet* clockwork_midi_outlet_join(uint64_t clock_group, double sample_rate, double origin_ntp,
+                                                ClockworkStatus* status);
+ClockworkStatus clockwork_midi_outlet_rate(ClockworkMidiOutlet* outlet, double sample_rate);
+void     clockwork_midi_outlet_leave(ClockworkMidiOutlet* outlet);
+void     clockwork_midi_outlet_set_channels(ClockworkMidiOutlet* outlet, uint16_t channels);
+uint16_t clockwork_midi_outlet_channels(const ClockworkMidiOutlet* outlet);
+uint32_t clockwork_midi_outlet_render(ClockworkMidiOutlet* outlet, double stamp_seconds, uint32_t frames,
+                                      ClockworkEmbedMidi* events, uint32_t capacity);
+ClockworkMidiOutletCounts clockwork_midi_outlet_counts(const ClockworkMidiOutlet* outlet);
+void     clockwork_midi_outlet_watch(ClockworkMidiOutlet* outlet, int watched);
+uint32_t clockwork_midi_outlet_seen(ClockworkMidiOutlet* outlet, ClockworkEmbedMidi* seen, uint32_t capacity);
 
 /* ONE pass of an attached engine's control side, on the calling thread, for a
  * host that runs it (CLOCKWORK_EMBED_HOST_CONTROL): every verb the audio

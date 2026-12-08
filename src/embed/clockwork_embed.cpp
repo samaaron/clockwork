@@ -3,6 +3,7 @@
 // clockwork_embed.h: the attach path and render, and what both paths share.
 // The device boot is native/ClockworkEmbedDevice.cpp.
 #include "clockwork_embed_impl.h"
+#include "embed/MidiOutlet.h"
 #include "clock/host_transport.h" // HostWord, hostTempoValid
 #include "lanes/lanes.h"
 #include "lanes/lanes_internal.h" // clockwork_egress_nrt_drained
@@ -108,54 +109,22 @@ void audioStarts(ClockworkEmbed* h) {
 
 // ── A clock group (clockwork_embed.h, clock_group) ──────────────────────────────
 //
-// The engines of a group keep one clock: a count of frames from an epoch. The
-// time of frame p is epoch + p / rate, and every engine works it out from the
-// same epoch, the same rate and the same p, so it is the same number in each,
-// to the last bit. That is needed, not only neat: a guest that starts a sound
-// at the block holding its time starts it a block apart in two engines whose
-// times for a block boundary differ in the last bit of a double.
-//
-// The first engine to render starts the count, from its own origin. An engine
-// that joins is given the group's epoch as its origin and the group's count as
-// its own, which takes knowing which of the host's cycles its render is in:
-//
-//   - With each render an engine has a stamp: the host's time for it
-//     (clockwork_embed_stamp), or the monotonic clock as the render is called.
-//     The engines rendered in one cycle have stamps close together, and a
-//     cycle's are a cycle's length from the next's.
-//   - The first engine to render in a cycle begins it in the group
-//     (ClockGroup::begin): its stamp, and where its first frame is in the
-//     count.
-//   - An engine that joins notes one render, in silence, and is placed at the
-//     next. By then the group holds a cycle begun since the one that was
-//     latest when it noted, unless nobody else is being rendered. That cycle
-//     is the noted render's or the placing render's, whichever was called
-//     nearer its stamp, and that is where the engine is in the count.
-//
-// One render is not enough: an engine called first in its cycle finds the
-// cycle before as the latest, and how long ago that was called says nothing
-// certain when a host's cycles come unevenly.
+// The engines of a group keep one clock: a count of frames from an epoch. How
+// a member of a group finds its place in that count is ClockMember.h's. What
+// an engine does when it is placed is here:
 //
 // A placed engine starts its blocks where the group's are: the frames of the
 // render it is placed at that come before a block boundary of the count are
-// silence. So the engines tick the same blocks, at the same times.
+// silence. So the engines tick the same blocks, at the same times. A render an
+// engine sits out while it finds its cycle is silence too.
 //
-// An engine joins again when the others have rendered cycles it was not asked
-// for. Each engine also gives the group its timeline when it moves, and an
-// engine that joins takes it. The audio thread's, all of it.
+// Each engine also gives the group its timeline when it moves, and an engine
+// that joins takes it. The audio thread's, all of it.
 
-using Joining = ClockworkEmbed::Joining;
 using GroupBlock = clockwork::ClockGroup::Block;
-
-// The renders an engine sits out, waiting for the count another engine has said it is starting, before it renders
-// on its own.
-constexpr uint32_t kRefusedRenders = 4;
 
 // The engine's count at the next frame its host will be handed.
 uint64_t servedOf(const ClockworkEmbed* h) { return h->rendered - h->outCount; }
-
-// Whether `block` is a cycle of the count this engine keeps.
-bool sameCount(const ClockworkEmbed* h, const GroupBlock& block) { return block.counts(h->origin, h->sampleRate); }
 
 // The engine's clock counts from `origin`. A clock that has run is anchored
 // afresh at its next block; one that has not is anchored at its first anyway.
@@ -218,92 +187,21 @@ void giveTimeline(ClockworkEmbed* h) {
     h->gaveDen        = now.meter_den;
 }
 
-// Begin, in the group, the cycle whose first frame is `position` of this
-// engine's count, unless an engine has.
-void beginCycle(ClockworkEmbed* h, double stamp, uint64_t position, uint32_t frames) {
-    GroupBlock latest;
-    const bool any = h->group->latest(latest);
-    if (any && sameCount(h, latest) && position < latest.position + (latest.frames + 1u) / 2u) return;
-    h->group->begin({ any ? latest.index + 1 : 0, stamp, position, frames, h->origin, h->sampleRate });
-}
-
 // Before a render of `frames`: whether the engine is on its group's clock and
 // renders. False: the render is silence (silent), and the engine is placed at
 // a later one.
 bool onGroupClock(ClockworkEmbed* h, uint32_t frames) {
-    clockwork::ClockGroup& group = *h->group;
-    const double rate = h->sampleRate;
     const double stamp = h->stamped ? h->stamp : monoNow();
     h->stamped = false;   // a stamp is for one render
-    const uint64_t served = servedOf(h);
-    GroupBlock latest;
-    // Cycles counted at another rate are no clock this engine can keep: a host that changes its rate starts again.
-    const bool running = group.latest(latest) && latest.rate == rate;
-
-    if (h->joining == Joining::In) {
-        // Another engine has started the count again, or the others have rendered cycles this engine was not
-        // asked for, so its count is behind theirs.
-        const bool left = running && (!sameCount(h, latest) || latest.position > served + frames + frames / 2u);
-        if (!left) {
-            beginCycle(h, stamp, served, frames);
-            return true;
-        }
-        h->joining = Joining::Out;
+    const clockwork::ClockMember::Turn turn =
+        h->clock.before(*h->group, stamp, h->origin, h->sampleRate, servedOf(h), frames, h->ticked);
+    if (turn.placed) {
+        place(h, turn.origin, turn.at);
+        takeTimeline(h);
+    } else if (turn.moved) {
+        setOrigin(h, turn.origin);
     }
-
-    if (h->joining == Joining::Out) {
-        if (!running) {
-            // No clock is running at this rate. This engine's count is the group's if it is the first to say so;
-            // if another said so in this same cycle, its cycle is found at the next render. The count starts from
-            // the latest origin among the engines attached, so none of them goes back to join it.
-            if (!h->ticked && group.start() > h->origin) setOrigin(h, group.start());
-            GroupBlock other;
-            const bool any = group.latest(other);
-            if (!group.begin({ any ? other.index + 1 : 0, stamp, served, frames, h->origin, rate })) {
-                // Another engine said so first, and its cycle is there at the next render. If it never is, the
-                // record is not one an engine can start a count in (it is memory other processes can write): this
-                // engine then renders on its own count and stops waiting.
-                if (++h->refused < kRefusedRenders) return false;
-            }
-            h->refused = 0;
-            h->joining = Joining::In;
-            return true;
-        }
-        h->noted = { stamp, frames, served, latest };
-        h->joining = Joining::Noted;
-        return false;
-    }
-
-    // Noted. Where the noted render's first frame is in the group's count, and the cycle that says so:
-    const GroupBlock was = h->noted.latest;
-    GroupBlock by = was;
-    uint64_t notedAt = 0;
-    const bool begunSince = running && latest.index > was.index;
-    if (begunSince) {
-        // A cycle has been begun since. It is the noted render's or this one's: whichever was called nearer to it.
-        by = latest;
-        const bool noteds = std::abs(h->noted.stamp - latest.stamp) <= std::abs(stamp - latest.stamp);
-        notedAt = noteds || latest.position < h->noted.frames ? latest.position : latest.position - h->noted.frames;
-    } else {
-        // None has: the others are not being rendered. The noted render was in the latest cycle if it was called
-        // straight after it began, and otherwise as many cycles on as the host's clock says.
-        const double since = h->noted.stamp - was.stamp;
-        const double cycles = since < 0.25 * was.seconds() ? 0.0 : std::max(1.0, std::round(since / was.seconds()));
-        notedAt = was.position + static_cast<uint64_t>(cycles) * was.frames;
-    }
-    uint64_t at = notedAt + (served - h->noted.served);   // this render's first frame
-    if (!begunSince && !group.begin({ was.index + 1, stamp, at, frames, was.epoch, rate })) {
-        // Another engine began the next cycle as this one was about to: this render is in it.
-        if (group.latest(latest) && latest.rate == rate && latest.index > was.index) {
-            by = latest;
-            at = latest.position;
-        }
-    }
-    place(h, by.epoch, at);
-    takeTimeline(h);
-    h->joining = Joining::In;
-    beginCycle(h, stamp, at, frames);
-    return true;
+    return turn.renders;
 }
 
 // A render the engine sits out: silence, and its count moves on by it. What
@@ -371,14 +269,9 @@ ClockworkEmbed* clockwork_embed_attach(const ClockworkEmbedConfig* config, Clock
             fail(status, CLOCKWORK_E_NOMEM);
             return nullptr;
         }
-        // A clock is running: this engine starts from the others' time, not its own origin, and is put on their
-        // clock exactly at its second render. Its time then only ever moves on, by however long it was not
-        // rendered.
-        GroupBlock latest;
-        if (h->group->latest(latest) && latest.rate == config->sample_rate)
-            setOrigin(h, latest.epoch + static_cast<double>(latest.position + latest.frames) / latest.rate);
-        else
-            h->group->attached(h->origin);
+        // Where a clock is running this engine starts from the others' time, not its own origin.
+        const double from = clockwork::ClockMember::starts(*h->group, h->origin, config->sample_rate);
+        if (from != h->origin) setOrigin(h, from);
     }
     if (!fit(h, config)) {
         clockwork_core_close(core);
@@ -408,6 +301,13 @@ ClockworkEmbed* clockwork_embed_attach(const ClockworkEmbedConfig* config, Clock
         return nullptr;
     }
     h->ownsClient = true;
+    // In a clock group, what its clients send for its host's MIDI port is
+    // copied to the group's MIDI outlets. A 65th such engine in a process is
+    // not one of them, and says so.
+    if (h->group) {
+        h->midiSender = clockwork::midi_outlet::senderJoin(config->clock_group, base);
+        if (h->midiSender < 0) clockwork_log(core, "embed: this engine's MIDI is not copied to MIDI outlets: the process has its 64");
+    }
     // The client reads the NRT-out ring as well as the audio thread's
     // (clockwork_client_poll), so a line written off the ticking thread goes
     // there, and the audio thread's ring keeps its one writer.
@@ -443,7 +343,7 @@ ClockworkStatus clockwork_embed_reconfigure(ClockworkEmbed* h, const ClockworkEm
     if (!fit(h, config)) return CLOCKWORK_E_NOMEM;
     if (h->fromFrames && h->ticked) h->origin = carried;
     // Its count has started again: it finds its place in the group's at its next renders.
-    if (h->group) h->joining = ClockworkEmbed::Joining::Out;
+    if (h->group) h->clock.restarted();
     // This host's audio starts again now: the next block re-anchors the clock.
     audioStarts(h);
     return CLOCKWORK_OK;
@@ -467,6 +367,73 @@ double clockwork_embed_time(const ClockworkEmbed* h, uint32_t frames) {
     if (!h || h->kind != ClockworkEmbed::Kind::Attached || !h->fromFrames) return 0.0;
     return h->origin + static_cast<double>(servedOf(h) + frames) / h->sampleRate;
 }
+ClockworkClockMember* clockwork_clock_member_join(uint64_t clock_group, double sample_rate, double origin_ntp,
+                                                  ClockworkStatus* status) {
+    // A rate and an origin the group's record would not take back as numbers (ClockGroup.h) are not ones to count by.
+    if (clock_group == 0u || !(sample_rate >= 1.0 && sample_rate <= 1.0e6) || !(origin_ntp >= 0.0 && origin_ntp < 1.0e10)) {
+        fail(status, CLOCKWORK_E_ARG);
+        return nullptr;
+    }
+    auto* m = new (std::nothrow) ClockworkClockMember();
+    if (!m) { fail(status, CLOCKWORK_E_NOMEM); return nullptr; }
+    try {
+        m->group = clockwork::ClockGroup::of(clock_group);
+    } catch (const std::bad_alloc&) {
+        delete m;
+        fail(status, CLOCKWORK_E_NOMEM);
+        return nullptr;
+    }
+    m->rate   = sample_rate;
+    m->origin = clockwork::ClockMember::starts(*m->group, origin_ntp != 0.0 ? origin_ntp : ntpNow(), sample_rate);
+    return m;
+}
+void clockwork_clock_member_leave(ClockworkClockMember* member) { delete member; }
+double clockwork_clock_member_render(ClockworkClockMember* m, double stamp_seconds, uint32_t frames) {
+    if (!m || frames == 0) return 0.0;
+    const double stamp = stamp_seconds > 0.0 && std::isfinite(stamp_seconds) ? stamp_seconds : monoNow();
+    const clockwork::ClockMember::Turn turn = m->clock.before(*m->group, stamp, m->origin, m->rate, m->served, frames, m->ran);
+    if (turn.placed) {
+        m->origin = turn.origin;
+        m->served = turn.at;
+    } else if (turn.moved) {
+        m->origin = turn.origin;
+    }
+    const double first = turn.renders ? m->origin + static_cast<double>(m->served) / m->rate : 0.0;
+    m->served += frames;
+    if (turn.renders) m->ran = true;
+    return first;
+}
+double clockwork_clock_member_time(const ClockworkClockMember* m, uint32_t frames) {
+    return m ? m->origin + static_cast<double>(m->served + frames) / m->rate : 0.0;
+}
+// ── MIDI outlets (clockwork_embed.h; the rules are MidiOutlet.h's) ──────────
+ClockworkMidiOutlet* clockwork_midi_outlet_join(uint64_t clock_group, double sample_rate, double origin_ntp,
+                                                ClockworkStatus* status) {
+    return clockwork::midi_outlet::join(clock_group, sample_rate, origin_ntp, status);
+}
+ClockworkStatus clockwork_midi_outlet_rate(ClockworkMidiOutlet* outlet, double sample_rate) {
+    return clockwork::midi_outlet::rate(outlet, sample_rate);
+}
+void clockwork_midi_outlet_leave(ClockworkMidiOutlet* outlet) { clockwork::midi_outlet::leave(outlet); }
+void clockwork_midi_outlet_set_channels(ClockworkMidiOutlet* outlet, uint16_t channels) {
+    if (outlet) outlet->channels.store(channels, std::memory_order_relaxed);
+}
+uint16_t clockwork_midi_outlet_channels(const ClockworkMidiOutlet* outlet) {
+    return outlet ? outlet->channels.load(std::memory_order_relaxed) : 0;
+}
+uint32_t clockwork_midi_outlet_render(ClockworkMidiOutlet* outlet, double stamp_seconds, uint32_t frames,
+                                      ClockworkEmbedMidi* events, uint32_t capacity) {
+    return clockwork::midi_outlet::render(outlet, stamp_seconds, frames, events, events ? capacity : 0u);
+}
+ClockworkMidiOutletCounts clockwork_midi_outlet_counts(const ClockworkMidiOutlet* outlet) {
+    if (!outlet) return { 0, 0 };
+    return { outlet->late.load(std::memory_order_relaxed), outlet->dropped.load(std::memory_order_relaxed) };
+}
+void clockwork_midi_outlet_watch(ClockworkMidiOutlet* outlet, int watched) { clockwork::midi_outlet::watch(outlet, watched != 0); }
+uint32_t clockwork_midi_outlet_seen(ClockworkMidiOutlet* outlet, ClockworkEmbedMidi* seen, uint32_t capacity) {
+    return clockwork::midi_outlet::seen(outlet, seen, capacity);
+}
+
 double   clockwork_embed_sample_rate(const ClockworkEmbed* h) { return h ? h->sampleRate : 0.0; }
 uint32_t clockwork_embed_block_size(const ClockworkEmbed* h) { return h ? h->block : 0u; }
 
@@ -641,7 +608,9 @@ uint32_t clockwork_embed_render(ClockworkEmbed* h,
 
 ClockworkStatus clockwork_embed_midi_ports(ClockworkEmbed* h, const char* in, const char* out) {
     if (!h || h->kind != ClockworkEmbed::Kind::Attached) return CLOCKWORK_E_ARG;
-    return clockwork_host_midi_ports(h->core, in, out) ? CLOCKWORK_OK : CLOCKWORK_E_ARG;
+    if (!clockwork_host_midi_ports(h->core, in, out)) return CLOCKWORK_E_ARG;
+    clockwork::midi_outlet::senderPort(h->midiSender, out);
+    return CLOCKWORK_OK;
 }
 
 ClockworkStatus clockwork_embed_midi_in(ClockworkEmbed* h, const uint8_t* bytes, uint32_t length, uint32_t frame) {
@@ -684,6 +653,7 @@ ClockworkStatus clockwork_embed_midi_stats(const ClockworkEmbed* h, ClockworkEmb
     stats->in_dropped  = core.in_dropped;
     stats->out_dropped = core.out_dropped + h->midiOutDropped;
     stats->out_late    = core.out_late;
+    stats->outlet_dropped = clockwork::midi_outlet::senderDropped(h->midiSender);
     return CLOCKWORK_OK;
 }
 
@@ -706,6 +676,7 @@ void clockwork_embed_close(ClockworkEmbed* h) {
     // The control side before the client and the core its answers go to.
     h->control.reset();
 #endif
+    clockwork::midi_outlet::senderLeave(h->midiSender);
     if (h->ownsClient && h->client) {
         // Nobody reads the NRT-out ring from here on.
         clockwork_egress_nrt_drained(h->core, false);

@@ -7,6 +7,7 @@
 #include "clockwork_embed.h"
 #include "clock/host_transport.h"   // HostWord
 #include "embed/ClockGroup.h"
+#include "embed/ClockMember.h"
 #ifdef CLOCKWORK_GAMEPAD
 #include "embed/EmbedControl.h"
 #endif
@@ -15,6 +16,16 @@
 #include <memory>
 #include <string>
 #include <vector>
+
+// A member of a clock group that has no engine (clockwork_clock_member_join). All but `group` are the audio thread's.
+struct ClockworkClockMember {
+    std::shared_ptr<clockwork::ClockGroup> group;
+    clockwork::ClockMember clock;   // where it is in taking the group's clock
+    double   origin = 0.0;          // its time for frame 0 of the count `served` keeps
+    double   rate = 0.0;
+    uint64_t served = 0;            // its count at the next frame its host will render
+    bool     ran = false;           // it has rendered on a clock, so its origin is no longer its own to move
+};
 
 struct ClockworkEmbed {
     enum class Kind { Booted, Attached } kind = Kind::Attached;
@@ -45,24 +56,13 @@ struct ClockworkEmbed {
     double origin = 0.0;
 
     // The clock group, when the host named one (clock_group), and where this
-    // engine is in taking its clock (clockwork_embed.cpp, onGroupClock). All
+    // engine is in taking its clock (ClockMember.h). All
     // but `group` are the audio thread's.
     std::shared_ptr<clockwork::ClockGroup> group;
-    enum class Joining {
-        Out,     // not on the group's clock: its own origin, or a count the others have got ahead of
-        Noted,   // it has noted a render, in silence, and is placed at the next
-        In       // on the group's clock
-    } joining = Joining::Out;
+    clockwork::ClockMember clock;
     bool   ticked = false;    // a block has been ticked, so the clock has been anchored
-    uint32_t refused = 0;     // renders in a row at which it could not start the group's count
     bool   stamped = false;   // the host gave its time for the next render (clockwork_embed_stamp)
     double stamp = 0.0;
-    struct Noted {
-        double   stamp = 0.0;     // the host's clock at the noted render
-        uint32_t frames = 0;      // the render's length
-        uint64_t served = 0;      // this engine's own count at its first frame
-        clockwork::ClockGroup::Block latest;   // the latest cycle begun, as it was then
-    } noted;
     // The timeline as this engine last gave it to the group, to give it again
     // only when it moves.
     bool     gaveTimeline = false;
@@ -84,6 +84,9 @@ struct ClockworkEmbed {
     std::array<MidiOut, kMidiOut> midiOut {};
     uint32_t midiOutHead = 0, midiOutCount = 0;
     uint64_t midiOutDropped = 0;   // sent with the ring full
+    // Its place among the engines whose clients' MIDI sends are copied to the
+    // MIDI outlets of its clock group (MidiOutlet.h); -1: none.
+    int midiSender = -1;
     uint32_t lastRender = 0;       // the frames of the render just done
 
     // The attach path's core, made and closed by this handle. A booted

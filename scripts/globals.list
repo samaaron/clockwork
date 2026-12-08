@@ -47,6 +47,8 @@ shared | clockwork_core::GUESTS | the registry of cores: how many hold a guest i
 shared | clockwork::ClockGroup::sGroups | the clock groups this binary has open, by number: engines in one process that name one group keep one clock (clockwork_embed.h, clock_group)
 shared | clockwork::ClockGroup::sMutex | the clock groups this binary has open: the lock an engine takes as it attaches and closes, never the audio thread's
 test | clockwork::ClockGroup::sSharing | whether a clock group opened from now on is shared with the process's other binaries: on, and only a test of the record a binary keeps on its own turns it off
+shared | clockwork::midi_outlet::table::t | the MIDI outlets of this binary and the engines whose clients' MIDI sends are copied to them: a process's plugins hand over to each other through it (embed/MidiOutlet.h)
+shared | clockwork::clientSendTap::tap | the one listener to what the clients of this process's engines send them: the MIDI outlets', set when the first engine joins a clock group (client_send_tap.h)
 shared | clockwork_heap::map::MAP | the address map: which core's heap owns each chunk of memory, for a free from any thread (docs/ENGINES.md)
 shared | audio_processor.cpp: pool_check_wanted::wanted | CLOCKWORK_POOL_CHECK, read once by the process: a diagnostic every core follows
 shared | clockwork_heap::core_heap::OUTLIVED | cores that went with clockwork memory still in their own pool: the process's count, which the tests require at 0

@@ -253,6 +253,7 @@ dependencies = [
  "clockwork-fence",
  "clockwork-midi",
  "clockwork-osc",
+ "clockwork-schedule",
 ]
 
 [[package]]

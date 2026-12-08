@@ -13,7 +13,7 @@
 use clockwork_fence::no_unwind;
 use core::ffi::{c_char, CStr};
 
-use crate::{decode_out, encode_in, encode_ports, MAX_MIDI_BYTES};
+use crate::{decode_out, decode_out_timed, encode_in, encode_ports, Out, MAX_MIDI_BYTES};
 
 /// An outbound send, as `clockwork_midi_wire_out` reads it. `port` points
 /// into the message it was read from and is valid as long as that is; it is
@@ -85,26 +85,44 @@ pub unsafe extern "C" fn clockwork_midi_wire_in(
 /// write.
 #[no_mangle]
 pub unsafe extern "C" fn clockwork_midi_wire_out(osc: *const u8, len: u32, send: *mut ClockworkMidiWireOut) -> i32 {
-    no_unwind(0, || {
-        // SAFETY: the caller's contract, passed on.
-        let Some(osc) = (unsafe { slice(osc, len) }) else { return 0 };
-        let Some(out) = decode_out(osc) else { return 0 };
-        if send.is_null() {
-            return 0;
-        }
-        // SAFETY: not null, and the caller's writable struct. The port is a
-        // string inside `osc`, with the NUL that ended it there.
-        unsafe {
-            send.write(ClockworkMidiWireOut {
-                port: out.port.as_ptr().cast(),
-                when: out.when,
-                bytes: out.bytes,
-                len: out.len as u8,
-                every_channel: u32::from(out.every_channel),
-            });
-        }
-        1
-    })
+    // SAFETY: the caller's contract, passed on.
+    no_unwind(0, || unsafe { read_out(osc, len, send, decode_out) })
+}
+
+/// As `clockwork_midi_wire_out`, and a send inside "/clockwork/schedule" as
+/// well; `when` is the time the send is for, 0 for now
+/// ([`decode_out_timed`]).
+///
+/// # Safety
+/// As `clockwork_midi_wire_out`.
+#[no_mangle]
+pub unsafe extern "C" fn clockwork_midi_wire_out_timed(osc: *const u8, len: u32, send: *mut ClockworkMidiWireOut) -> i32 {
+    // SAFETY: the caller's contract, passed on.
+    no_unwind(0, || unsafe { read_out(osc, len, send, decode_out_timed) })
+}
+
+/// # Safety
+/// `osc` is null or valid for `len` bytes; `send` is null or valid for a
+/// write.
+unsafe fn read_out(osc: *const u8, len: u32, send: *mut ClockworkMidiWireOut, decode: for<'a> fn(&'a [u8]) -> Option<Out<'a>>) -> i32 {
+    // SAFETY: the caller's contract, passed on.
+    let Some(osc) = (unsafe { slice(osc, len) }) else { return 0 };
+    let Some(out) = decode(osc) else { return 0 };
+    if send.is_null() {
+        return 0;
+    }
+    // SAFETY: not null, and the caller's writable struct. The port is a
+    // string inside `osc`, with the NUL that ended it there.
+    unsafe {
+        send.write(ClockworkMidiWireOut {
+            port: out.port.as_ptr().cast(),
+            when: out.when,
+            bytes: out.bytes,
+            len: out.len as u8,
+            every_channel: u32::from(out.every_channel),
+        });
+    }
+    1
 }
 
 /// The ports a host supplies as the port list's OSC form in `out[0..cap)`:

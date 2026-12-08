@@ -18,6 +18,7 @@
 #include "clockwork_embed.h"
 #include "clock/timetag.h"
 #include "lanes/lanes.h"
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <string>
@@ -512,3 +513,426 @@ TEST_CASE("embed midi: two engines keep two hosts' MIDI apart", "[embed][midi]")
     CHECK(heardA == 1);
     CHECK(heardB == 0);
 }
+
+// ── MIDI outlets (clockwork_embed.h) ────────────────────────────────────────
+
+namespace {
+
+uint64_t newOutletGroup() {
+    static uint64_t next = 0x4D4F0000u;
+    return ++next;
+}
+
+// An engine of a clock group, whose host's MIDI port is "daw".
+ClockworkEmbed* attachIn(uint64_t group) {
+    ClockworkEmbedConfig c {};
+    c.struct_bytes      = sizeof c;
+    c.sample_rate       = lanes_test::kSampleRate;
+    c.block_size        = lanes_test::kBufLength;
+    c.input_channels    = lanes_test::kInChannels;
+    c.output_channels   = lanes_test::kOutChannels;
+    c.max_render_frames = 2048;
+    c.time_origin_ntp   = kOrigin;
+    c.clock_group       = group;
+    ClockworkStatus st = CLOCKWORK_OK;
+    ClockworkEmbed* h = clockwork_embed_attach(&c, &st);
+    REQUIRE(h != nullptr);
+    REQUIRE(clockwork_embed_midi_ports(h, "daw", "daw") == CLOCKWORK_OK);
+    return h;
+}
+
+// `inner`, for an engine to hold to the time `ntp`.
+osc_test::Packet scheduled(double ntp, const osc_test::Packet& inner) {
+    osc_test::Builder w;
+    w.begin("/clockwork/schedule")
+        << osc::TimeTag(clockwork::Timetag::fromNtpSeconds(ntp).ntp())
+        << osc::Blob(inner.ptr(), static_cast<osc::osc_bundle_element_size_t>(inner.size()));
+    return w.end();
+}
+
+// A host with an engine and an outlet of one clock group. With each of its cycles it stamps and renders the engine
+// and the outlet, either first. The engine is the first of its group to render, so the time of frame f of this
+// host's count is kOrigin + f / rate in the engine and in the outlet. Nothing here hands the outlet anything: what
+// it gets is what Clockwork copies of the messages the engine's client is sent.
+struct OutletHost {
+    using Sent = Host::Sent;
+    uint64_t group = newOutletGroup();
+    ClockworkEmbed* h = nullptr;
+    ClockworkMidiOutlet* outlet = nullptr;
+    double rate = lanes_test::kSampleRate;
+    uint32_t frames = 64;     // a cycle
+    uint64_t rendered = 0;
+    bool outletFirst = false;
+    int cycle = 0;
+    std::vector<Sent> fromEngine, fromOutlet;
+
+    explicit OutletHost(uint16_t channels, bool outletFirst_ = false, uint32_t frames_ = 64) : frames(frames_), outletFirst(outletFirst_) {
+        h = attachIn(group);
+        run(40, false);
+        // made later than the engine, as a plugin added to a set is, with a clock start of its own
+        ClockworkStatus st = CLOCKWORK_OK;
+        outlet = clockwork_midi_outlet_join(group, rate, 5000.25, &st);
+        REQUIRE(outlet != nullptr);
+        clockwork_midi_outlet_set_channels(outlet, channels);
+        run(8);
+        REQUIRE(fromEngine.empty());
+        REQUIRE(fromOutlet.empty());
+    }
+    ~OutletHost() {
+        clockwork_midi_outlet_leave(outlet);
+        clockwork_embed_close(h);
+    }
+    OutletHost(const OutletHost&) = delete;
+    OutletHost& operator=(const OutletHost&) = delete;
+
+    void renderEngine(double stamp) {
+        REQUIRE(clockwork_embed_stamp(h, stamp) == CLOCKWORK_OK);
+        std::vector<float> l(frames), r(frames);
+        float* out[2] = { l.data(), r.data() };
+        REQUIRE(clockwork_embed_render(h, out, 2, nullptr, 0, frames) == frames);
+        ClockworkEmbedMidi events[8];
+        for (uint32_t got; (got = clockwork_embed_midi_out(h, events, 8)) > 0;)
+            for (uint32_t i = 0; i < got; ++i)
+                fromEngine.push_back({ rendered + events[i].frame, std::vector<uint8_t>(events[i].bytes, events[i].bytes + events[i].length) });
+    }
+    void renderOutlet(double stamp) {
+        ClockworkEmbedMidi events[64];
+        const uint32_t got = clockwork_midi_outlet_render(outlet, stamp, frames, events, 64);
+        for (uint32_t i = 0; i < got; ++i) {
+            REQUIRE(events[i].frame < frames);
+            fromOutlet.push_back({ rendered + events[i].frame, std::vector<uint8_t>(events[i].bytes, events[i].bytes + events[i].length) });
+        }
+    }
+    void run(int cycles, bool withOutlet = true) {
+        for (int k = 0; k < cycles; ++k, ++cycle) {
+            const double stamp = 77.0 + cycle * (frames / rate);
+            if (withOutlet && outletFirst) renderOutlet(stamp);
+            renderEngine(stamp);
+            if (withOutlet && !outletFirst) renderOutlet(stamp);
+            rendered += frames;
+        }
+    }
+    double timeOf(uint64_t frame) const {
+        return clockwork::Timetag::fromNtpSeconds(kOrigin + static_cast<double>(frame) / rate).ntpSeconds();
+    }
+    // A message to the engine, as any client of it sends one.
+    static ClockworkStatus sendTo(ClockworkEmbed* engine, const osc_test::Packet& p) {
+        return clockwork_client_send(clockwork_embed_client(engine), p.ptr(), p.size(), 1);
+    }
+    void send(const osc_test::Packet& p) { REQUIRE(sendTo(h, p) == CLOCKWORK_OK); }
+    // A channel message scheduled in the engine for the time of `frame` of this host's count, for `port`.
+    void sendAt(uint64_t frame, uint8_t status, uint8_t a, uint8_t b, const char* port = "daw") {
+        const char* kind = (status & 0xF0) == 0x90 ? "note_on" : "control_change";
+        send(scheduled(timeOf(frame), midiOut(kind, port, { (status & 0x0F) + 1, a, b })));
+    }
+    // "/clockwork/sched/flush", with a tag or with none.
+    void flush(const char* tag = nullptr) {
+        osc_test::Builder w;
+        auto& m = w.begin("/clockwork/sched/flush");
+        if (tag) m << tag;
+        send(w.end());
+    }
+    ClockworkEmbedMidiStats stats() const {
+        ClockworkEmbedMidiStats s {};
+        s.struct_bytes = sizeof s;
+        REQUIRE(clockwork_embed_midi_stats(h, &s) == CLOCKWORK_OK);
+        return s;
+    }
+    std::vector<std::vector<uint8_t>> seen() {
+        std::vector<std::vector<uint8_t>> all;
+        ClockworkEmbedMidi m[64];
+        const uint32_t n = clockwork_midi_outlet_seen(outlet, m, 64);
+        for (uint32_t i = 0; i < n; ++i) all.emplace_back(m[i].bytes, m[i].bytes + m[i].length);
+        return all;
+    }
+};
+
+std::vector<uint64_t> framesOf(const std::vector<Host::Sent>& sent) {
+    std::vector<uint64_t> f;
+    for (const auto& s : sent) f.push_back(s.frame);
+    return f;
+}
+std::vector<std::vector<uint8_t>> bytesOf(const std::vector<Host::Sent>& sent) {
+    std::vector<std::vector<uint8_t>> b;
+    for (const auto& s : sent) b.push_back(s.bytes);
+    return b;
+}
+uint16_t on(std::initializer_list<int> channels) {
+    uint16_t mask = 0;
+    for (int c : channels) mask = static_cast<uint16_t>(mask | (1u << (c - 1)));
+    return mask;
+}
+using Bytes = std::vector<std::vector<uint8_t>>;
+
+} // namespace
+
+TEST_CASE("midi outlet: a send with no time is copied for the first frame of its next render", "[embed][midi][outlet]") {
+    OutletHost host(on({ 3 }));
+    host.send(midiOut("note_on", "daw", { 3, 64, 100 }));
+    host.send(midiOut("note_on", "daw", { 10, 65, 100 }));
+    const uint64_t next = host.rendered;
+    host.run(2);
+    CHECK(bytesOf(host.fromOutlet) == Bytes { { 0x92, 64, 100 } });
+    CHECK(framesOf(host.fromOutlet) == std::vector<uint64_t> { next });
+    CHECK(host.fromEngine.size() == 2);
+    CHECK(clockwork_midi_outlet_counts(host.outlet).late == 0);
+}
+
+// The rest place their sends with "/clockwork/schedule", which a build with no timed store refuses.
+#if CLOCKWORK_SCHEDULER
+
+TEST_CASE("midi outlet: a message scheduled in an engine on its channel leaves it on the frame the engine gives it, whichever is rendered first",
+          "[embed][midi][outlet]") {
+    for (const uint32_t frames : { 64u, 100u, 32u, 128u, 512u }) {
+        for (const bool outletFirst : { false, true }) {
+            INFO(frames << " frames a cycle, the outlet rendered " << (outletFirst ? "first" : "second"));
+            OutletHost host(on({ 3 }), outletFirst, frames);
+            const uint64_t from = host.rendered + 4 * frames;
+            // on a cycle's first frame, on its last, and anywhere
+            const uint64_t at[] = { from, from + frames - 1, from + frames + 17, from + 3 * frames + 5, from + 9 * frames };
+            for (const uint64_t f : at) {
+                host.sendAt(f, 0x92, 60, 100);
+                host.sendAt(f, 0x99, 72, 90);
+            }
+            host.run(20);
+            CHECK(bytesOf(host.fromOutlet) == Bytes(5, { 0x92, 60, 100 }));
+            CHECK(framesOf(host.fromOutlet) == std::vector<uint64_t>(std::begin(at), std::end(at)));
+            // the engine's own output is as it is with no outlet: both channels, on the same frames
+            REQUIRE(host.fromEngine.size() == 10);
+            for (size_t i = 0; i < 5; ++i) {
+                CHECK(host.fromEngine[2 * i].frame == at[i]);
+                CHECK(host.fromEngine[2 * i + 1].frame == at[i]);
+            }
+            const ClockworkMidiOutletCounts counts = clockwork_midi_outlet_counts(host.outlet);
+            CHECK(counts.late == 0);
+            CHECK(counts.dropped == 0);
+            CHECK(host.stats().outlet_dropped == 0);
+        }
+    }
+}
+
+TEST_CASE("midi outlet: it sends the channels it is set to, each with its channel, and no other", "[embed][midi][outlet]") {
+    OutletHost host(0);
+    CHECK(clockwork_midi_outlet_channels(host.outlet) == 0);
+    uint64_t f = host.rendered + 200;
+    host.sendAt(f, 0x92, 60, 100);
+    host.run(8);
+    CHECK(host.fromOutlet.empty());
+    CHECK(bytesOf(host.fromEngine) == Bytes { { 0x92, 60, 100 } });
+
+    clockwork_midi_outlet_set_channels(host.outlet, on({ 3, 10, 16 }));
+    CHECK(clockwork_midi_outlet_channels(host.outlet) == on({ 3, 10, 16 }));
+    f = host.rendered + 200;
+    for (const uint8_t status : { 0x90, 0x92, 0x99, 0x9A, 0x9F }) host.sendAt(f += 10, status, 60, 100);
+    host.sendAt(f += 10, 0xB2, 7, 99);
+    host.run(8);
+    CHECK(bytesOf(host.fromOutlet) == Bytes { { 0x92, 60, 100 }, { 0x99, 60, 100 }, { 0x9F, 60, 100 }, { 0xB2, 7, 99 } });
+    CHECK(host.fromEngine.size() == 7);
+}
+
+TEST_CASE("midi outlet: it copies what is for the host's port or for every port, in each form an engine takes a send in", "[embed][midi][outlet]") {
+    OutletHost host(on({ 3, 10 }));
+    // for every port, and for every channel: one copy for each channel it is set to
+    uint64_t f = host.rendered + 200;
+    host.sendAt(f, 0x92, 60, 100, "*");
+    host.send(scheduled(host.timeOf(f + 10), midiOut("note_on", "daw", { -1, 61, 100 })));
+    // for another port: the engine's host is not sent it, and nor is the outlet
+    host.sendAt(f + 20, 0x92, 62, 100, "iac");
+    // not a channel message, and not a send at all
+    host.send(scheduled(host.timeOf(f + 30), midiOut("clock", "daw", {})));
+    host.send(scheduled(host.timeOf(f + 30), midiOut("raw", "daw", { 0xF8 })));
+    {
+        osc_test::Builder w;
+        w.begin("/clockwork/osc/send") << "localhost" << 4560;
+        const osc_test::Packet other = w.end();
+        clockwork_client_send(clockwork_embed_client(host.h), other.ptr(), other.size(), 1);
+    }
+    host.run(8);
+    CHECK(bytesOf(host.fromOutlet) == Bytes { { 0x92, 60, 100 }, { 0x92, 61, 100 }, { 0x99, 61, 100 } });
+    CHECK(framesOf(host.fromOutlet) == std::vector<uint64_t> { f, f + 10, f + 10 });
+
+    // a send with no time is for now: the first frame of the outlet's next render, and not late
+    host.fromOutlet.clear();
+    host.send(midiOut("note_on", "daw", { 3, 64, 100 }));
+    const uint64_t next = host.rendered;
+    host.run(2);
+    CHECK(bytesOf(host.fromOutlet) == Bytes { { 0x92, 64, 100 } });
+    CHECK(framesOf(host.fromOutlet) == std::vector<uint64_t> { next });
+    CHECK(clockwork_midi_outlet_counts(host.outlet).late == 0);
+
+    // a send's own time, scheduled or not, is the time its copy is for
+    host.fromOutlet.clear();
+    f = host.rendered + 100;
+    {
+        osc_test::Builder w;
+        w.begin("/clockwork/midi/out/note_on") << "daw" << 3 << 65 << 100 << osc::TimeTag(clockwork::Timetag::fromNtpSeconds(host.timeOf(f)).ntp());
+        host.send(w.end());
+    }
+    host.run(4);
+    CHECK(bytesOf(host.fromOutlet) == Bytes { { 0x92, 65, 100 } });
+    CHECK(framesOf(host.fromOutlet) == std::vector<uint64_t> { f });
+    CHECK(clockwork_midi_outlet_counts(host.outlet).late == 0);
+}
+
+TEST_CASE("midi outlet: a flush of what an engine holds for its clients discards the copies that have not yet come out", "[embed][midi][outlet]") {
+    OutletHost host(on({ 3 }));
+    host.sendAt(host.rendered + 100, 0x92, 60, 100);
+    host.sendAt(host.rendered + 4000, 0x92, 61, 100);
+    host.run(8);
+    CHECK(bytesOf(host.fromOutlet) == Bytes { { 0x92, 60, 100 } });
+    // a flush of another tag's is not of these
+    host.flush("synth");
+    host.flush("default");
+    // sent since the flush: it comes out
+    host.sendAt(host.rendered + 4200, 0x92, 62, 100);
+    host.run(100);
+    CHECK(bytesOf(host.fromOutlet) == Bytes { { 0x92, 60, 100 }, { 0x92, 62, 100 } });
+    CHECK(bytesOf(host.fromEngine) == Bytes { { 0x92, 60, 100 }, { 0x92, 62, 100 } });
+
+    // with no tag it is the same flush
+    host.sendAt(host.rendered + 4000, 0x92, 63, 100);
+    host.flush();
+    host.run(100);
+    CHECK(host.fromOutlet.size() == 2);
+
+    // of another tag's alone, the copy stays, as the engine's own does
+    host.sendAt(host.rendered + 400, 0x92, 64, 100);
+    host.flush("synth");
+    host.run(20);
+    CHECK(bytesOf(host.fromOutlet) == Bytes { { 0x92, 60, 100 }, { 0x92, 62, 100 }, { 0x92, 64, 100 } });
+    CHECK(host.fromEngine.size() == 3);
+}
+
+TEST_CASE("midi outlet: it takes its channels from every engine of its group, and from no other group's", "[embed][midi][outlet]") {
+    OutletHost host(on({ 3 }));
+    ClockworkEmbed* second = attachIn(host.group);
+    ClockworkEmbed* stranger = attachIn(newOutletGroup());
+    const double at = host.timeOf(host.rendered + 300);
+    host.send(scheduled(at, midiOut("note_on", "daw", { 3, 60, 100 })));
+    REQUIRE(OutletHost::sendTo(second, scheduled(at + 0.001, midiOut("note_on", "daw", { 3, 64, 100 }))) == CLOCKWORK_OK);
+    REQUIRE(OutletHost::sendTo(stranger, scheduled(at, midiOut("note_on", "daw", { 3, 67, 100 }))) == CLOCKWORK_OK);
+    host.run(12);
+    CHECK(bytesOf(host.fromOutlet) == Bytes { { 0x92, 60, 100 }, { 0x92, 64, 100 } });
+    // an engine that goes takes with it what it had sent that has not come out, and leaves the other's
+    host.send(scheduled(at + 0.5, midiOut("note_on", "daw", { 3, 60, 100 })));
+    REQUIRE(OutletHost::sendTo(second, scheduled(at + 0.5, midiOut("note_on", "daw", { 3, 64, 100 }))) == CLOCKWORK_OK);
+    clockwork_embed_close(second);
+    host.run(600);
+    CHECK(bytesOf(host.fromOutlet) == Bytes { { 0x92, 60, 100 }, { 0x92, 64, 100 }, { 0x92, 60, 100 } });
+    clockwork_embed_close(stranger);
+}
+
+TEST_CASE("midi outlet: copies beyond what it holds are counted, for it and for the engine they were sent to", "[embed][midi][outlet]") {
+    OutletHost host(on({ 3 }));
+    const double at = host.timeOf(host.rendered + 64 * 60);
+    const osc_test::Packet note = scheduled(at, midiOut("note_on", "daw", { 3, 60, 100 }));
+    // the engine takes them in as they come, and the outlet is not rendered: it holds 1024
+    uint32_t sent = 0;
+    for (int batch = 0; batch < 15; ++batch) {
+        for (int i = 0; i < 100; ++i) sent += OutletHost::sendTo(host.h, note) == CLOCKWORK_OK ? 1u : 0u;
+        host.run(1, false);
+    }
+    REQUIRE(sent == 1500);
+    CHECK(clockwork_midi_outlet_counts(host.outlet).dropped == 476);
+    CHECK(host.stats().outlet_dropped == 476);
+    host.run(80);
+    CHECK(host.fromOutlet.size() == 1024);
+    // 64 a render is all this host takes: the first 64 came out on their frame, and the rest in the renders after
+    CHECK(clockwork_midi_outlet_counts(host.outlet).late == 960);
+}
+
+TEST_CASE("midi outlet: watched, it is told of every channel as each message's time comes, and unwatched of none", "[embed][midi][outlet]") {
+    OutletHost host(on({ 3 }));
+    host.sendAt(host.rendered + 100, 0x99, 59, 100);
+    host.run(8);
+    CHECK(host.seen().empty());
+    clockwork_midi_outlet_watch(host.outlet, 1);
+    const uint64_t from = host.rendered + 128;
+    for (int i = 0; i < 4; ++i) {
+        host.sendAt(from + 300 * i, 0x92, 60, 100);
+        host.sendAt(from + 300 * i, 0x99, 72, 90);
+    }
+    host.fromOutlet.clear();
+    Bytes told;
+    for (int cycle = 0; cycle < 30; ++cycle) {
+        host.run(1);
+        for (auto& m : host.seen()) told.push_back(m);
+        // by the end of a cycle it has been told of what it sent in it, and of no more of its channel
+        CHECK(std::count(told.begin(), told.end(), std::vector<uint8_t> { 0x92, 60, 100 }) == static_cast<std::ptrdiff_t>(host.fromOutlet.size()));
+    }
+    CHECK(bytesOf(host.fromOutlet) == Bytes(4, { 0x92, 60, 100 }));
+    Bytes both;
+    for (int i = 0; i < 4; ++i) {
+        both.push_back({ 0x92, 60, 100 });
+        both.push_back({ 0x99, 72, 90 });
+    }
+    CHECK(told == both);
+    // a flush: what it has not been told of yet is forgotten
+    host.sendAt(host.rendered + 3000, 0x99, 61, 100);
+    host.run(4);
+    host.flush("default");
+    host.run(80);
+    CHECK(host.seen().empty());
+    // and nothing of what was sent while it was not watched
+    clockwork_midi_outlet_watch(host.outlet, 0);
+    host.sendAt(host.rendered + 100, 0x92, 62, 100);
+    host.run(8);
+    clockwork_midi_outlet_watch(host.outlet, 1);
+    CHECK(host.seen().empty());
+}
+
+TEST_CASE("midi outlet: a rate change is taken, and what is not an outlet is refused", "[embed][midi][outlet]") {
+    ClockworkStatus st = CLOCKWORK_OK;
+    CHECK(clockwork_midi_outlet_join(0, 48000.0, 0.0, &st) == nullptr);
+    CHECK(st == CLOCKWORK_E_ARG);
+    CHECK(clockwork_midi_outlet_join(newOutletGroup(), 0.0, 0.0, &st) == nullptr);
+    ClockworkEmbedMidi events[4];
+    CHECK(clockwork_midi_outlet_render(nullptr, 1.0, 64, events, 4) == 0);
+    CHECK(clockwork_midi_outlet_seen(nullptr, events, 4) == 0);
+    CHECK(clockwork_midi_outlet_channels(nullptr) == 0);
+    CHECK(clockwork_midi_outlet_rate(nullptr, 48000.0) == CLOCKWORK_E_ARG);
+    clockwork_midi_outlet_leave(nullptr);
+    clockwork_midi_outlet_set_channels(nullptr, 1);
+    clockwork_midi_outlet_watch(nullptr, 1);
+
+    OutletHost host(0xFFFF);
+    CHECK(clockwork_midi_outlet_rate(host.outlet, host.rate) == CLOCKWORK_OK);
+    CHECK(clockwork_midi_outlet_rate(host.outlet, 0.0) == CLOCKWORK_E_ARG);
+    CHECK(clockwork_midi_outlet_rate(host.outlet, 96000.0) == CLOCKWORK_OK);
+    // it still renders: on the group's clock again after the cycles a member takes to find its place
+    host.run(8);
+    CHECK(clockwork_midi_outlet_rate(host.outlet, host.rate) == CLOCKWORK_OK);
+    host.run(8);
+    host.sendAt(host.rendered + 200, 0x92, 60, 100);
+    host.run(12);
+    CHECK(bytesOf(host.fromOutlet) == Bytes { { 0x92, 60, 100 } });
+}
+
+TEST_CASE("midi outlet: an engine with no clock group, or whose host has no MIDI port, sends an outlet nothing", "[embed][midi][outlet]") {
+    OutletHost host(0xFFFF);
+    // an engine of the outlet's group whose host has named no port
+    ClockworkEmbedConfig c {};
+    c.struct_bytes      = sizeof c;
+    c.sample_rate       = lanes_test::kSampleRate;
+    c.block_size        = lanes_test::kBufLength;
+    c.input_channels    = lanes_test::kInChannels;
+    c.output_channels   = lanes_test::kOutChannels;
+    c.max_render_frames = 2048;
+    c.time_origin_ntp   = kOrigin;
+    c.clock_group       = host.group;
+    ClockworkStatus st = CLOCKWORK_OK;
+    ClockworkEmbed* portless = clockwork_embed_attach(&c, &st);
+    REQUIRE(portless != nullptr);
+    const osc_test::Packet note = scheduled(host.timeOf(host.rendered + 200), midiOut("note_on", "daw", { 3, 60, 100 }));
+    const osc_test::Packet every = scheduled(host.timeOf(host.rendered + 200), midiOut("note_on", "*", { 3, 61, 100 }));
+    CHECK(OutletHost::sendTo(portless, note) == CLOCKWORK_OK);
+    CHECK(OutletHost::sendTo(portless, every) == CLOCKWORK_OK);
+    // and one with a port and no group
+    Host alone;
+    alone.send(note);
+    host.run(12);
+    CHECK(host.fromOutlet.empty());
+    clockwork_embed_close(portless);
+}
+
+#endif // CLOCKWORK_SCHEDULER
