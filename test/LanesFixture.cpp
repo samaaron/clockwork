@@ -5,6 +5,7 @@
  */
 #include "LanesFixture.h"
 #include "TestVerdict.h"
+#include <atomic>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_test_case_info.hpp>
 #include <catch2/reporters/catch_reporter_event_listener.hpp>
@@ -180,18 +181,19 @@ bool Lane::ingress(const uint8_t* osc, uint32_t len, uint32_t token) {
 // ── The default lane: the free functions' ─────────────────────────────────
 
 namespace {
-bool gDefaultLaneMade = false;
+// Whether the default lane has been made. A test's own threads ask for the lane too, so more than one writes this.
+std::atomic<bool> gDefaultLaneMade { false };
 }
 
 Lane& defaultLane() {
     // The process's for the whole binary, as a host's engine is.
     static Lane* const lane = new Lane();
-    gDefaultLaneMade = true;
+    gDefaultLaneMade.store(true, std::memory_order_relaxed);
     return *lane;
 }
 
 std::string takeOwedDropLines() {
-    if (!gDefaultLaneMade) return {};
+    if (!gDefaultLaneMade.load(std::memory_order_relaxed)) return {};
     clockwork::CoreState* const st = clockwork::state(defaultLane().core());
     const PerformanceMetrics* const metrics = st ? clockwork::metrics_in(st->arena.laid_out()) : nullptr;
     if (!metrics) return {};
