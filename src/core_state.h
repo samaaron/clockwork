@@ -284,6 +284,14 @@ struct CoreClock {
     // (clockwork::kHostMoved*), and the block they were last told at.
     uint32_t host_moved = 0;
     double   host_said_ntp = 0.0;
+    // The asks for the clock to settle not yet answered
+    // (/clockwork/clock/settled/wait, clockwork_clock_settled_route): each
+    // asker's token and the id it gave, answered on the block the settle is
+    // over, or a later one where that block's replies had no room. The audio
+    // thread's.
+    struct SettledWait { uint32_t token; int32_t id; };
+    std::array<SettledWait, kSettledWaits> settled_waits{};
+    uint32_t settled_waiting = 0;
 };
 
 // Where a core's regions are: the arena each is addressed in, where in it

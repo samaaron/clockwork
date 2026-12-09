@@ -184,6 +184,11 @@ export const METRICS_SCHEMA = {
     // MIDI and game controller input are the page's, so the client sets
     // those two bits for the ones it brought up.
     engineSubsystems:             { offset: 76, type: 'flags',    bits: ['midi', 'gamepad', 'osc', 'link', 'linkAudio', 'scheduler'], description: 'Subsystems the engine has, one bit each' },
+    // The audio clock's settle after an anchor: settled while clockSettles
+    // equals clockAnchors. What is scheduled before then lands off by the move.
+    clockSettles:                 { offset: 77, type: 'counter',  unit: 'count', description: 'The anchor the audio clock last settled on: settled while this equals clockAnchors' },
+    clockSettleMoveUs:            { offset: 78, type: 'gauge',    unit: 'us',    signed: true, description: 'How far the audio clock moved when it last settled (µs): positive on, negative back' },
+    clockSettleBlocks:            { offset: 79, type: 'gauge',    unit: 'count', description: 'Blocks from the audio clock\'s last anchor to its settle' },
   },
 
   // NATIVE_STATS shm segment (native/JUCE backend only; see NATIVE_STAT_* in

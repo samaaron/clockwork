@@ -123,3 +123,6 @@ metric paramsLive 0
 metric paramsGeneration 0
 metric paramMoves 0
 metric paramsRefused 0
+metric clockSettles 0
+metric clockSettleMoveUs 0
+metric clockSettleBlocks 0

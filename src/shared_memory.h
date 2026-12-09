@@ -854,7 +854,14 @@ struct alignas(4) PerformanceMetrics {
     // from what the build includes, and constant for the session: what a
     // reader checks before it offers the user something the engine cannot do.
     std::atomic<uint32_t> subsystems;                // 76
-    std::atomic<uint32_t> reserved[3];               // 77-79: room for what comes next, 0
+    // The clock's settle (clock/TimeSource.h, settled): the anchor it was last
+    // over for, counted as clock_anchors counts them, so the clock is settled
+    // while the two are equal; how far that settle moved the clock,
+    // microseconds, positive on and negative back; and the blocks from the
+    // anchor to the block it was over on. Written on that block.
+    std::atomic<uint32_t> clock_settles;             // 77
+    std::atomic<uint32_t> clock_settle_move_us;      // 78: int32 bits
+    std::atomic<uint32_t> clock_settle_blocks;       // 79
     // The guest's counters, which it sets through DspHost::metric and names for its clients. Clockwork reads
     // none of them. Zeroed when a guest instance is made.
     std::atomic<uint32_t> guest[GUEST_METRICS_WORDS];   // 80-111
@@ -1486,6 +1493,9 @@ CLOCKWORK_ASSERT_METRIC(params_generation,               73);
 CLOCKWORK_ASSERT_METRIC(param_moves,                     74);
 CLOCKWORK_ASSERT_METRIC(params_refused,                  75);
 CLOCKWORK_ASSERT_METRIC(subsystems,                      76);
+CLOCKWORK_ASSERT_METRIC(clock_settles,                   77);
+CLOCKWORK_ASSERT_METRIC(clock_settle_move_us,            78);
+CLOCKWORK_ASSERT_METRIC(clock_settle_blocks,             79);
 
 // METRICS_SIZE must cover the whole struct and stay a multiple of 8: the arena
 // regions that follow (ClockworkClockState) are 8-byte aligned and read via

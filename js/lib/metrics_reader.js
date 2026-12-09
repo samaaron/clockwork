@@ -171,6 +171,10 @@ export class MetricsReader {
       // the engine's clock: against the host's wall (µs, signed) and how often anchored afresh
       clockDriftUs: m[MetricsOffsets.CLOCK_DRIFT_US] | 0,
       clockAnchors: m[MetricsOffsets.CLOCK_ANCHORS],
+      // its settle after the last anchor: settled while clockSettles equals clockAnchors
+      clockSettles: m[MetricsOffsets.CLOCK_SETTLES],
+      clockSettleMoveUs: m[MetricsOffsets.CLOCK_SETTLE_MOVE_US] | 0,
+      clockSettleBlocks: m[MetricsOffsets.CLOCK_SETTLE_BLOCKS],
       // timed events dropped as later than the host allows (0 unless a host set a limit)
       engineSchedulerLateDropped: m[MetricsOffsets.SCHEDULER_LATE_DROPPED],
       // cues the cue port's rate limit dropped (0 on the web, which has no cue port)

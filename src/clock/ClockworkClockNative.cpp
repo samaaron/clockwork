@@ -409,6 +409,10 @@ void ClockworkClock::unanchorAudioThread() {
 
 int32_t  ClockworkClock::clockDriftUs() const { return mImpl->timeSource.lastDriftUs(); }
 uint32_t ClockworkClock::clockAnchors() const { return mImpl->timeSource.anchors(); }
+bool     ClockworkClock::clockSettled() const { return mImpl->timeSource.settled(); }
+uint32_t ClockworkClock::clockSettles() const { return mImpl->timeSource.settles(); }
+int32_t  ClockworkClock::clockSettleMoveUs() const { return mImpl->timeSource.settleMoveUs(); }
+uint32_t ClockworkClock::clockSettleBlocks() const { return mImpl->timeSource.settleBlocks(); }
 
 double ClockworkClock::floorRenderNtp(uint32_t outputLatencyFrames) const {
     const sample_clock_view v = read_sample_clock(mSampleClockRegion);

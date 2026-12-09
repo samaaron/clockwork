@@ -179,6 +179,11 @@ export const PARAM_MOVES = 74;              // times a value moved
 export const PARAMS_REFUSED = 75;           // defines and sets refused
 // 76: which subsystems the engine has, one bit each (metrics_schema.js: engineSubsystems.bits).
 export const SUBSYSTEMS = 76;
+// 77-79: the clock's settle after an anchor: the anchor it last settled on (settled while it equals
+// CLOCK_ANCHORS), how far it moved (µs, signed) and in how many blocks.
+export const CLOCK_SETTLES = 77;
+export const CLOCK_SETTLE_MOVE_US = 78;
+export const CLOCK_SETTLE_BLOCKS = 79;
 export const CTX_IN_BUFFER_CAPACITY = 80;           // Static from bufferConstants
 export const CTX_OUT_BUFFER_CAPACITY = 81;          // Static from bufferConstants
 export const CTX_NRT_OUT_BUFFER_CAPACITY = 82;        // Static from bufferConstants

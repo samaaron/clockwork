@@ -258,6 +258,107 @@ TEST_CASE("TimeSource: an anchor that read late is not moved back by the settle;
     REQUIRE(rig.ts.anchors() == anchors);
 }
 
+// ── Settled ─────────────────────────────────────────────────────────────────
+//
+// Something scheduled while an anchor settles lands off by the move the settle
+// makes: a client that wants its first events in time waits until the clock has
+// settled (/clockwork/clock/settled/wait). So the clock says when its settle is
+// over, how far it moved and in how many blocks: settled() is true from the block
+// that ends the settle until the next anchor.
+
+TEST_CASE("TimeSource: a settle that moves the clock on ends on the window's last block, and says how far "
+          "and in how many blocks", "[TimeSource][settled]") {
+    ClockRig rig;   // anchored on an exact reading and settled: moved by nothing, in the window's blocks
+    REQUIRE(rig.ts.settled());
+    CHECK(rig.ts.settles() == rig.ts.anchors());
+    CHECK(rig.ts.settleMoveUs() == 0);
+    CHECK(rig.ts.settleBlocks() == clockwork::kAnchorSettleBlocks);
+
+    // Anchored on a reading 27 ms early (a context whose audio was slow to start: its first block came, then it
+    // waited for the device), so the clock is 27 ms behind every reading after it. A second of stall first, so the
+    // floor (never below the last published time) does not hide the early reading.
+    rig.stall(1.0);
+    rig.anchorOn(rig.trueWall() - 0.027);
+    CHECK(rig.ts.settles() + 1 == rig.ts.anchors());
+    for (uint32_t k = 0; k + 1 < clockwork::kAnchorSettleBlocks; ++k) {
+        CHECK_FALSE(rig.ts.settled());
+        rig.step();
+    }
+    CHECK_FALSE(rig.ts.settled());
+    rig.step();   // the window's last block: the clock moves on to the readings, at once, and is settled
+    CHECK(rig.ts.settled());
+    CHECK(rig.ts.settles() == rig.ts.anchors());
+    CHECK(rig.ts.settleMoveUs() == Approx(27000).margin(1));
+    CHECK(rig.ts.settleBlocks() == clockwork::kAnchorSettleBlocks);
+    for (int i = 0; i < 100; ++i) rig.step();
+    CHECK(rig.ts.settled());   // and stays settled: the bound's pull is not a settle
+    CHECK(rig.ts.settleBlocks() == clockwork::kAnchorSettleBlocks);
+}
+
+TEST_CASE("TimeSource: a settle that slows the clock ends on the block its slowing does, and says it moved back "
+          "and in how many blocks", "[TimeSource][settled]") {
+    // The anchor read late, the clock 5.5 ms ahead of the wall: the window, then 17 blocks of slowing (an eighth of
+    // 2.67 ms a block), and only then is the clock on the wall.
+    ClockRig rig;
+    rig.anchorOn(rig.trueWall() + 0.0055);
+    const uint32_t slowing = static_cast<uint32_t>(std::ceil(0.0055 / (clockwork::kAnchorTakeUpShare * kDt)));
+    REQUIRE(slowing == 17);
+    for (uint32_t k = 0; k + 1 < clockwork::kAnchorSettleBlocks + slowing; ++k) {
+        CHECK_FALSE(rig.ts.settled());
+        rig.step();
+    }
+    CHECK_FALSE(rig.ts.settled());
+    rig.step();   // the last block of the slowing
+    CHECK(rig.ts.settled());
+    CHECK(rig.ts.settles() == rig.ts.anchors());
+    CHECK(rig.ts.settleMoveUs() == Approx(-5500).margin(1));
+    CHECK(rig.ts.settleBlocks() == clockwork::kAnchorSettleBlocks + slowing);
+}
+
+TEST_CASE("TimeSource: an anchor afresh is unsettled until its own settle ends, however many anchors came in "
+          "the window before it", "[TimeSource][settled]") {
+    ClockRig rig;
+    REQUIRE(rig.ts.settled());
+    rig.anchorOn(rig.trueWall());   // the audio back after a gap: anchored again
+    CHECK_FALSE(rig.ts.settled());
+    for (int k = 0; k < 10; ++k) rig.step();
+    rig.anchorOn(rig.trueWall());   // and again, ten blocks into its window: the first anchor never settles
+    CHECK(rig.ts.settles() + 2 == rig.ts.anchors());
+    for (uint32_t k = 0; k + 1 < clockwork::kAnchorSettleBlocks; ++k) {
+        rig.step();
+        CHECK_FALSE(rig.ts.settled());
+    }
+    rig.step();   // the window of the anchor made last
+    CHECK(rig.ts.settled());
+    CHECK(rig.ts.settles() == rig.ts.anchors());
+    CHECK(rig.ts.settleBlocks() == clockwork::kAnchorSettleBlocks);
+}
+
+TEST_CASE("TimeSource: a clock never anchored is not settled; a freewheeling clock, which reads no wall, is "
+          "settled on the block of its anchor; a cold boot unsettles it", "[TimeSource][settled]") {
+    TimeSource ts;
+    CHECK_FALSE(ts.settled());
+    ts.setFreewheelClock(true, kAnchorNTP);
+    CHECK_FALSE(ts.settled());
+    ts.resetAudioThreadTime(0.0, kRate, kAnchorNTP);
+    ts.updateAudioThreadNTP(0.0, kRate, 0.0);   // the anchor's block
+    CHECK(ts.settled());
+    CHECK(ts.settleMoveUs() == 0);
+    CHECK(ts.settleBlocks() == 0);
+    ts.resetAudioThreadTime(kBlock, kRate, 0.0, kBlock);   // the host's audio back: anchored again, and settled on that block
+    ts.updateAudioThreadNTP(kBlock, kRate, 0.0);
+    CHECK(ts.settled());
+    CHECK(ts.settles() == 2);
+
+    ClockRig rig;
+    REQUIRE(rig.ts.settled());
+    rig.ts.unanchor();
+    CHECK_FALSE(rig.ts.settled());
+    CHECK(rig.ts.settles() == 0);
+    CHECK(rig.ts.settleMoveUs() == 0);
+    CHECK(rig.ts.settleBlocks() == 0);
+}
+
 TEST_CASE("TimeSource: a wall clock that went forward is followed no faster than the bound; "
           "a gap is the host's to say (resetAudioThreadTime)", "[TimeSource]") {
     // The wall stepped forward under a clock whose samples kept coming (a

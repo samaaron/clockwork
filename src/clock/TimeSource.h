@@ -16,7 +16,10 @@
  * one reading, out by up to a render burst where the host reads Date.now(),
  * so it settles: the clock holds the reading for kAnchorSettleBlocks, then
  * moves once to the median of the readings meanwhile, and the bound holds it
- * from there. The clock never steps on a wall reading: a wall set forward is
+ * from there. A settle that would move it back slows it instead, and is over
+ * when the slowing is; the clock says when, how far it moved and in how many
+ * blocks (settled), as what was scheduled before then lands off by that move.
+ * The clock never steps on a wall reading: a wall set forward is
  * followed at the bound, as one set back is. A gap — no block rendered while
  * time passed: a stall, a context suspended, a sleep, a reload — is the
  * host's to see, against the audio it rendered (clockwork_audio_back), and it
@@ -126,12 +129,28 @@ public:
         mCurrentAudioThreadNTPBits.store(0, std::memory_order_release);
         mAnchors.store(0, std::memory_order_relaxed);
         mLastDriftUs.store(0, std::memory_order_relaxed);
+        mSettleMoveUs.store(0, std::memory_order_relaxed);
+        mSettleBlocks.store(0, std::memory_order_relaxed);
+        mSettles.store(0, std::memory_order_release);
     }
     // For the metrics (publishClockMetrics): the clock against the host's
     // wall clock at the last block, microseconds, signed; and how many times
     // it has been anchored afresh since boot.
     int32_t  lastDriftUs() const { return mLastDriftUs.load(std::memory_order_relaxed); }
     uint32_t anchors() const { return mAnchors.load(std::memory_order_relaxed); }
+    // The settle (kAnchorSettleBlocks, kAnchorTakeUpShare): the anchor the
+    // clock last settled on, counted as anchors() counts them; how far that
+    // settle moved it, microseconds, positive on and negative back; and the
+    // blocks from its anchor to the block it was over on. Settled from that
+    // block until the next anchor. A freewheeling clock reads no wall, so has
+    // nothing to settle: settled at its anchor, by nothing, in no blocks.
+    // Written on the audio thread, the count last: a reader on another
+    // thread that sees a count sees that settle's move and blocks, or a later
+    // one's.
+    uint32_t settles() const { return mSettles.load(std::memory_order_acquire); }
+    int32_t  settleMoveUs() const { return mSettleMoveUs.load(std::memory_order_relaxed); }
+    uint32_t settleBlocks() const { return mSettleBlocks.load(std::memory_order_relaxed); }
+    bool     settled() const { return anchored() && settles() == anchors(); }
     // Lines the drift diagnostic has logged (audio-thread read; tests).
     uint32_t driftReports() const { return mDriftLogGate.reports(); }
 
@@ -149,6 +168,7 @@ public:
 
 private:
     double settledResidual() const;   // the median of an anchor's settling window
+    void   settle(double moveSec, uint32_t blocks);   // the settle of the last anchor is over
     double wall(double hostWallNtp) const {
         const uint64_t bits = mTestWallBits.load(std::memory_order_relaxed);
         return bits ? clockwork::bitsToDouble(bits) : hostWallNtp;
@@ -171,6 +191,14 @@ private:
     double                mSettleResidual[clockwork::kAnchorSettleBlocks]{};
     uint32_t              mSettleCount{clockwork::kAnchorSettleBlocks};
     double                mTakeUpSec{0.0};
+    // The settle under way: the move the window's last block chose, and the
+    // blocks since the anchor. Audio thread only.
+    double                mSettleMoveSec{0.0};
+    uint32_t              mBlocksSinceAnchor{0};
+    // The settle last over (settles()).
+    std::atomic<uint32_t> mSettles{0};
+    std::atomic<int32_t>  mSettleMoveUs{0};
+    std::atomic<uint32_t> mSettleBlocks{0};
     double                mLastSamplePos{0.0};
     // The rate of the count of frames the clock was last given a block of:
     // what the frames rendered on it were rendered at. Audio thread only.

@@ -137,4 +137,8 @@ void ClockworkClock::publishClockMetrics(PerformanceMetrics* m, double ntpNow, d
     // The clock itself: how far from the host's wall clock, and how often anchored afresh (TimeSource.h).
     m->clock_drift_us.store(static_cast<uint32_t>(clockDriftUs()), std::memory_order_relaxed);
     m->clock_anchors.store(clockAnchors(), std::memory_order_relaxed);
+    // And the settle last over: the count last, so a reader that sees it settled sees its move and blocks.
+    m->clock_settle_move_us.store(static_cast<uint32_t>(clockSettleMoveUs()), std::memory_order_relaxed);
+    m->clock_settle_blocks.store(clockSettleBlocks(), std::memory_order_relaxed);
+    m->clock_settles.store(clockSettles(), std::memory_order_release);
 }

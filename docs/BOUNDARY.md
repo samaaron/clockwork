@@ -665,6 +665,15 @@ because none of those is the guest's fact for clockwork to hold:
   message is reached in the drain — for every guest, on every host,
   including the placeholder. A guest's own barrier verb, if it has one, is
   another verb to it.
+- **So is the wait for the clock.** An anchor is one reading of the host's
+  wall clock, and the clock settles over the blocks after it
+  (`src/clock/TimeSource.h`): what is scheduled before then lands off by the
+  move. `clock.settled()` sends `/clockwork/clock/settled/wait [i id]`, and
+  the engine answers `/clockwork/clock/settled/wait.reply [i id] [i move_us]
+  [i blocks]` on the audio thread once the clock has settled after its last
+  anchor: at once when it has, else on the block it does. An ask after a
+  new anchor waits for that anchor's settle. The metrics say the same
+  (`clockSettles`, `clockSettleMoveUs`, `clockSettleBlocks`).
 - **Refusing a guest's verbs is the product's business.** scsynth's `/quit`
   would stop the audio thread; SuperSonic's `send()` refuses it. Clockwork
   has no opinion.

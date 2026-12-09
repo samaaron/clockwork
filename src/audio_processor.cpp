@@ -809,6 +809,34 @@ extern "C" {
                          st.arena.layout.profile.rt_out_ring_bytes, footprint);
     }
 
+    // The answer to a wait for the clock to settle (clockwork_clock_settled_route): the asker's id, how far the
+    // settle moved the clock and in how many blocks. Written only where RT-out has room for it, so no ask is
+    // answered into a full ring and lost: one that cannot be answered now is held and answered on a later block.
+    // Audio thread.
+    static bool answer_settled(clockwork::CoreState& st, const ClockworkClock& clk, uint32_t token, int32_t id) {
+        uint8_t* const base = st.arena.laid_out();
+        if (!base) return false;
+        std::array<char, 64> buf{};
+        osc::OutboundPacketStream s(buf.data(), buf.size());
+        s << osc::BeginMessage(CLOCKWORK_SYS("clock/settled/wait.reply")) << id << clk.clockSettleMoveUs()
+          << static_cast<int32_t>(clk.clockSettleBlocks()) << osc::EndMessage;
+        const auto size = static_cast<uint32_t>(s.Size());
+        if (!rt_out_has_room(st, clockwork::cursors_in(base, st.arena.layout), size)) return false;
+        return emit_osc_out(st, token, reinterpret_cast<const uint8_t*>(s.Data()), size);
+    }
+    // The waits held for the clock to settle, on a block it is settled on: each answered, in the order asked,
+    // until the replies have no room; those left are answered on a later block.
+    static void answer_settled_waits(clockwork::CoreState& st, const ClockworkClock& clk) {
+        clockwork::CoreClock& cc = st.clock;
+        uint32_t answered = 0;
+        while (answered < cc.settled_waiting
+               && answer_settled(st, clk, cc.settled_waits[answered].token, cc.settled_waits[answered].id))
+            ++answered;
+        std::copy(cc.settled_waits.begin() + answered, cc.settled_waits.begin() + cc.settled_waiting,
+                  cc.settled_waits.begin());
+        cc.settled_waiting -= answered;
+    }
+
     // The core's state behind a host callback's context, which is the core.
     static clockwork::CoreState& state_of(void* ctx) {
         return *clockwork::state(static_cast<ClockworkCore*>(ctx));
@@ -2209,6 +2237,8 @@ extern "C" {
             // The clock's verbs, on every host with no control thread.
             routing.rt_reply = ReplyChannel{ &rt_reply_emit, core };
             default_audio_routes.add("clock/", &clockCoreRoute, &routing.rt_reply);
+            // The wait for the clock to settle, on the thread the clock is kept on, as on every host.
+            default_audio_routes.add("clock/settled/wait", &clockwork_clock_settled_route, core);
             // The asset hand-off is audio-thread work on every host: the
             // guest is only ever reached from there.
             default_audio_routes.add("asset/", &clockwork_asset_route, core);
@@ -3437,6 +3467,7 @@ extern "C" {
 #endif
             const bool asked = cc.anchor_requested.load(std::memory_order_acquire);
             const bool anchoring = !clk->audioThreadAnchored() || gap || asked;
+            const uint32_t settles = clk->clockSettles();
             if (anchoring) {
                 if (asked) cc.anchor_requested.store(false, std::memory_order_release);
                 clk->resetAudioThreadTime(sample_pos, rate, time.wall_ntp,
@@ -3449,9 +3480,13 @@ extern "C" {
             if (const double drift = clk->takeDriftReport(); drift != 0.0)
                 clockwork_log(core, "[clock] wall clock and audio clock have diverged by %+.1f ms", drift * 1000.0);
             clk->publishSampleClock(sample_pos, rate, current_ntp, time.output_latency_frames);
-            // Publish the clock metrics immediately on an anchor, not at the
-            // next flush, so readers and the history see it on that block.
-            if (anchoring) clk->publishClockMetrics(metrics, current_ntp, 4.0);
+            // Publish the clock metrics immediately on an anchor, and on the
+            // block its settle is over, not at the next flush, so readers and
+            // the history see each on its block. The waits for the settle are
+            // answered on that block too.
+            const bool settled_now = clk->clockSettles() != settles;
+            if (anchoring || settled_now) clk->publishClockMetrics(metrics, current_ntp, 4.0);
+            if (cc.settled_waiting != 0 && clk->clockSettled()) answer_settled_waits(st, *clk);
 #ifndef __EMSCRIPTEN__
             // The block's Link stamp: the host's link_host_micros when it gave one, else derived from the clock.
             if (link) host_micros = static_cast<uint64_t>(std::max<int64_t>(0, link->blockHostMicros(sample_pos, rate)));
@@ -4340,6 +4375,40 @@ bool clockwork_clockwork_sys_route(void* routeCtx, const void* callCtx,
         [st, token](const uint8_t* d, uint32_t n) { emit_osc_out(*st, token, d, n); },
         clockState, arenaInstanceGeneration(base));
     return true;   // the prefix is claimed whole, answered or refused
+}
+
+// A wait for the clock to settle (clockwork_sys.h): answered now when the
+// clock has settled since its last anchor and the reply has room, else held
+// for the block its settle is over (answer_settled_waits). On every host the
+// ask is drained on the audio thread after the block's clock is kept, so an
+// ask the block of an anchor takes waits for that anchor's settle.
+bool clockwork_clock_settled_route(void* routeCtx, const void* callCtx,
+                                   const uint8_t* data, std::size_t len) {
+    auto* const core = static_cast<ClockworkCore*>(routeCtx);
+    clockwork::CoreState* const st = clockwork::state(core);
+    if (!st) return true;
+    auto* cc = static_cast<const DrainCallCtx*>(callCtx);
+    const uint32_t token = cc ? cc->token : 0;
+    int32_t id = 0;
+    try {
+        const osc::ReceivedMessage msg(osc::ReceivedPacket(reinterpret_cast<const char*>(data),
+                                                           static_cast<osc::osc_bundle_element_size_t>(len)));
+        const auto first = msg.ArgumentsBegin();
+        if (first != msg.ArgumentsEnd() && first->IsInt32()) id = first->AsInt32Unchecked();
+    } catch (...) {
+        // malformed: asked all the same, and answered with id 0
+    }
+    const ClockworkClock* const clk = clockwork::clock_of(core);
+    if (clk && clk->clockSettled() && answer_settled(*st, *clk, token, id)) return true;
+    clockwork::CoreClock& c = st->clock;
+    if (c.settled_waiting < c.settled_waits.size()) {
+        c.settled_waits[c.settled_waiting++] = { token, id };
+        return true;
+    }
+    clockwork_sys_refuse(data, static_cast<uint32_t>(len), "too many waiting for the clock to settle",
+        arenaInstanceGeneration(st->arena.at()),
+        [st, token](const uint8_t* d, uint32_t n) { emit_osc_out(*st, token, d, n); });
+    return true;
 }
 
 bool clockwork_sched_flush_route(void* routeCtx, const void* callCtx,

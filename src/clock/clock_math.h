@@ -61,6 +61,12 @@ inline constexpr uint32_t kAnchorSettleBlocks = 64;
 // is on the wall again within a few dozen blocks; what is scheduled meanwhile
 // lands late by at most what is still to take up.
 inline constexpr double kAnchorTakeUpShare = 0.125;
+// What is scheduled while an anchor settles lands off by the move the settle
+// makes, so a client that wants its first events in time waits for the clock
+// to settle (/clockwork/clock/settled/wait), and is answered on the block it
+// does. The asks held meanwhile are this few, in a table of the core's own: a
+// client asks once before it starts, and an ask over them is refused.
+inline constexpr uint32_t kSettledWaits = 16;
 
 // The audio was away (clockwork_audio_back): the gap is the time that passed
 // since the last block less the audio rendered in it, measured by the host as

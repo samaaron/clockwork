@@ -10,6 +10,7 @@
 #include "clock/clock_math.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 
 using clockwork::bitsToDouble;
@@ -49,6 +50,16 @@ double TimeSource::settledResidual() const {
     return *mid;
 }
 
+// The last anchor's settle is over: its move and blocks first, then the count
+// a reader checks (settles()), so one that sees the count sees them.
+void TimeSource::settle(double moveSec, uint32_t blocks) {
+    const double us = moveSec * 1e6;
+    mSettleMoveUs.store(us > 2147483647.0 ? INT32_MAX : us < -2147483648.0 ? INT32_MIN : static_cast<int32_t>(std::lround(us)),
+                        std::memory_order_relaxed);
+    mSettleBlocks.store(blocks, std::memory_order_relaxed);
+    mSettles.store(mAnchors.load(std::memory_order_relaxed), std::memory_order_release);
+}
+
 double TimeSource::updateAudioThreadNTP(double samplePosition, double sampleRate, double wallNtp) {
     const double sampleOffsetSec = samplePosition / sampleRate;
     mCountRate = sampleRate;
@@ -61,6 +72,9 @@ double TimeSource::updateAudioThreadNTP(double samplePosition, double sampleRate
     if (mFreewheelClock.load(std::memory_order_relaxed)) {
         const double ntp = bitsToDouble(mBaseNTPBits.load(std::memory_order_relaxed)) + sampleOffsetSec + global;
         mCurrentAudioThreadNTPBits.store(doubleToBits(ntp), std::memory_order_release);
+        // No wall read, so nothing to settle: settled on the block of its anchor.
+        if (anchored() && mSettles.load(std::memory_order_relaxed) != mAnchors.load(std::memory_order_relaxed))
+            settle(0.0, 0);
         return ntp;
     }
 
@@ -87,8 +101,8 @@ double TimeSource::updateAudioThreadNTP(double samplePosition, double sampleRate
     // a step is reported at once; a persisting condition at most once a
     // minute (DriftLogGate). Not while an anchor settles: its first reading
     // is expected to be off, and the median takes that up.
-    const bool settled = mSettleCount >= clockwork::kAnchorSettleBlocks;
-    if (settled && mDriftLogGate.offer(drift, wallNow)) mDriftToReport = drift;
+    const bool windowOver = mSettleCount >= clockwork::kAnchorSettleBlocks;
+    if (windowOver && mDriftLogGate.offer(drift, wallNow)) mDriftToReport = drift;
 
     // What this block moves the clock against its samples by. An anchor
     // settling (kAnchorSettleBlocks): nothing, until the last block of the
@@ -109,10 +123,11 @@ double TimeSource::updateAudioThreadNTP(double samplePosition, double sampleRate
     const double blockSec = std::max(0.0, samplePosition - mLastSamplePos) / sampleRate;
     mLastSamplePos = samplePosition;
     double pull = 0.0;
-    if (!settled) {
+    if (!windowOver) {
         mSettleResidual[mSettleCount++] = drift;
         if (mSettleCount == clockwork::kAnchorSettleBlocks) {
             const double residual = settledResidual();
+            mSettleMoveSec = residual;
             if (residual >= 0.0) pull = residual;
             else mTakeUpSec = -residual;
         }
@@ -136,6 +151,13 @@ double TimeSource::updateAudioThreadNTP(double samplePosition, double sampleRate
                        std::memory_order_relaxed);
     mBaseNTPBits.store(doubleToBits(newBaseNTP), std::memory_order_relaxed);
     mCurrentAudioThreadNTPBits.store(doubleToBits(ntp), std::memory_order_release);
+    // The settle is over on the block the window's move is made in, or, for
+    // one taken up by slowing, on the block the slowing ends in.
+    if (mSettles.load(std::memory_order_relaxed) != mAnchors.load(std::memory_order_relaxed)) {
+        ++mBlocksSinceAnchor;
+        if (mSettleCount >= clockwork::kAnchorSettleBlocks && mTakeUpSec <= 0.0)
+            settle(mSettleMoveSec, mBlocksSinceAnchor);
+    }
     return ntp;
 }
 
@@ -178,6 +200,8 @@ void TimeSource::resetAudioThreadTime(double samplePosition, double sampleRate, 
     mDriftSmoothedSec = 0.0;
     mSettleCount = 0;   // the anchor settles over the blocks to come (updateAudioThreadNTP)
     mTakeUpSec = 0.0;
+    mSettleMoveSec = 0.0;
+    mBlocksSinceAnchor = 0;
     mLastSamplePos = samplePosition;
     mLastDriftUs.store(0, std::memory_order_relaxed);
     mAnchors.fetch_add(1, std::memory_order_relaxed);

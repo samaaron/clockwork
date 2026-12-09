@@ -48,6 +48,7 @@ export class ClockworkClock {
   #localGeneration = 0;
 
   #nowSource = () => 0;        // the engine's time, as a channel reads it (setNowSource)
+  #settledSource = null;       // asks the engine to say when its clock has settled (setSettledSource)
   #globalOffsetView = null;    // SAB mode: the host's global offset word in the arena (ms)
   #localClockOffsetMs = 0;
 
@@ -92,6 +93,28 @@ export class ClockworkClock {
 
   /** Where now() reads the engine's time: a channel's now() (OscChannel), which reads what the audio thread published. */
   setNowSource(fn) { this.#nowSource = fn; }
+  /** How settled() asks the engine: the client's /clockwork/clock/settled/wait, answered with { moveUs, blocks }. */
+  setSettledSource(fn) { this.#settledSource = fn; }
+
+  /**
+   * Resolves once the engine's clock has settled after its last anchor, with how far the settle moved it and in
+   * how many blocks: `{ moveUs, blocks }`, moveUs positive where it moved on and negative where it slowed to take
+   * up a start that read late. An anchor (the engine's first block, a device change, the audio back after being
+   * away) is one reading of the host's wall clock, and the engine moves its clock to the median of the readings
+   * after it, in its first 64 blocks or so; what is scheduled before then lands off by that move. So wait on this
+   * before scheduling what must be in time from the start:
+   *
+   *   await sonic.clock.settled();
+   *   sonic.sendOSC(osc.encodeBundle(sonic.clock.now() + 0.05, packets));
+   *
+   * Asked while the clock has settled, it resolves at once. Asked after an anchor, it waits for that anchor's
+   * settle, never answering from an earlier one. The engine answers on its audio thread, on every target.
+   */
+  settled() {
+    return this.#settledSource
+      ? this.#settledSource()
+      : Promise.reject(new Error('settled(): no engine to ask'));
+  }
   /** The host's global clock offset (multi-system sync), in milliseconds, as last set here. */
   getClockOffset() { return this.#localClockOffsetMs; }
   /**

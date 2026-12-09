@@ -1212,6 +1212,35 @@ TEST_CASE("embed: with time_origin_ntp set, each block's time is origin + frames
     clockwork_embed_close(h);
 }
 
+TEST_CASE("embed: a wait for the clock to settle is answered to an embedded host's client, as on every host",
+          "[embed][freewheel][settled]") {
+    // The verb is the audio thread's on every host (clockwork_sys.h, clockwork_clock_settled_route). A clock from
+    // an origin reads no wall, so it is settled on the block of its anchor, by nothing, in no blocks; an ask held
+    // through a settle is the same code, tested where the blocks are counted (test_dsp_boundary.cpp).
+    ClockworkEmbedConfig cfg = config();
+    cfg.time_origin_ntp = kOrigin;
+    ClockworkStatus st = CLOCKWORK_OK;
+    ClockworkEmbed* h = clockwork_embed_attach(&cfg, &st);
+    REQUIRE(h);
+    render(h, 512);
+    heardBy(h);
+    send(h, osc_test::message("/clockwork/clock/settled/wait", 31));
+    render(h, 512);
+    int answers = 0;
+    for (const auto& r : heardBy(h)) {
+        CHECK(r.address != "/clockwork/clock/unsupported");
+        CHECK(r.address != "/clockwork/error");
+        if (r.address != "/clockwork/clock/settled/wait.reply") continue;
+        ++answers;
+        REQUIRE(r.argCount() == 3);
+        CHECK(r.argInt(0) == 31);
+        CHECK(r.argInt(1) == 0);
+        CHECK(r.argInt(2) == 0);
+    }
+    CHECK(answers == 1);
+    clockwork_embed_close(h);
+}
+
 TEST_CASE("embed: two engines with the same time_origin_ntp and the same renders have identical clocks", "[embed][freewheel]") {
     ClockworkEmbedConfig cfg = config();
     cfg.time_origin_ntp = kOrigin;

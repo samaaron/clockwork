@@ -360,7 +360,8 @@ generation word even: every message for a guest is refused with
 
 Clockwork's own verbs are of two kinds. The audio thread performs some
 inside its block, because they are about the block: the liveness ping and
-echo, the ordering barrier (`sync`) and the clock snapshot, the schedule and
+echo, the ordering barrier (`sync`), the clock snapshot and the wait for the
+clock to settle, the schedule and
 its flush, an asset hand-off, the parameter table's verbs, an inbound event
 (and the MIDI port and game controller lists), what plays a hosted track.
 Those ride the in ring with the guest's traffic, in order with it. Every

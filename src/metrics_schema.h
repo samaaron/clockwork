@@ -106,6 +106,9 @@ inline constexpr FieldInfo kFields[] = {
     { 74, "paramMoves", "count", "Times a parameter's value moved" },
     { 75, "paramsRefused", "count", "Parameter defines and sets refused" },
     { 76, "engineSubsystems", "", "Subsystems the engine has, one bit each" },
+    { 77, "clockSettles", "count", "The anchor the audio clock last settled on: settled while this equals clockAnchors" },
+    { 78, "clockSettleMoveUs", "us", "How far the audio clock moved when it last settled (µs): positive on, negative back" },
+    { 79, "clockSettleBlocks", "count", "Blocks from the audio clock's last anchor to its settle" },
     { 80, "inBufferCapacity", "bytes", "IN ring buffer capacity" },
     { 81, "outBufferCapacity", "bytes", "OUT ring buffer capacity" },
     { 82, "nrtOutBufferCapacity", "bytes", "NRT-out ring buffer capacity" },
@@ -181,16 +184,16 @@ inline constexpr bool kMetricSigned[kMetricWords] = {
     false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
     false, false, false, false, true, false, false, false, false, false, false, false, false, false, false, false,
     false, false, true, true, false, false, false, false, false, false, false, false, false, false, false, false,
-    false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+    false, false, false, false, false, false, false, false, false, false, false, false, false, false, true, false,
 };
 inline constexpr int8_t kMetricHistorySlot[kMetricWords] = {
     0, 1, 2, 3, 4, 5, 6, -1, 7, 8, 9, 10, 11, -1, 12, 13,
     14, 15, 16, 17, 18, 19, 20, 21, 22, 23, -1, 24, 25, 26, 27, 28,
     29, 30, 31, 32, 33, 34, 35, -1, -1, -1, -1, -1, -1, -1, 36, 37,
     38, 39, 40, 41, -1, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52,
-    53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, -1, -1, -1, -1,
+    53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, -1, 65, 66, 67,
 };
-inline constexpr uint32_t kMetricHistoryCount = 65;
+inline constexpr uint32_t kMetricHistoryCount = 68;
 
 inline const char* descriptionForComposite(const char* key)
 {

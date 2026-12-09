@@ -155,7 +155,7 @@ TEST_CASE("clockwork-sys: which of clockwork's verbs the audio thread answers, a
     // other verb of clockwork's is control, and goes to the control pass
     // directly. A bundle is never clockwork's, and the guest's is never
     // control.
-    const auto audio = { "ping", "echo", "sync", "sched/flush", "schedule", "clock/state/get",
+    const auto audio = { "ping", "echo", "sync", "sched/flush", "schedule", "clock/state/get", "clock/settled/wait",
                          "asset/commit", "asset/release", "midi/in/note_on", "midi/ports",
                          "gamepad/in/button", "gamepad/devices",
                          "track/note", "track/cc", "track/bend", "track/notes_off",

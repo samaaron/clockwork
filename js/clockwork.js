@@ -176,6 +176,7 @@ export class Clockwork {
   #osc;
   #wasmMemory;
   #syncListeners;
+  #settledListeners;
   #fetchRetryConfig;
   #assetLoader;
   #guestWriteSeq = 0;
@@ -1302,11 +1303,12 @@ export class Clockwork {
     document.removeEventListener('visibilitychange', handlers.onVisibility);
   }
 
-  // Everything waiting on a sync() told the engine has gone
+  // Everything waiting on a sync() or a clock.settled() told the engine has gone
   #abandonSyncs(why) {
-    const pending = this.#syncListeners;
+    const pending = [...(this.#syncListeners?.values() ?? []), ...(this.#settledListeners?.values() ?? [])];
     this.#syncListeners = null;
-    for (const handler of pending?.values() ?? []) handler.abandon?.(why);
+    this.#settledListeners = null;
+    for (const handler of pending) handler.abandon?.(why);
   }
 
   // 'setup', where a host builds on a new instance, then 'ready'
@@ -2102,6 +2104,32 @@ export class Clockwork {
     }
   }
 
+  // clock.settled(): Clockwork's own verb (/clockwork/clock/settled/wait → .reply), answered on the audio thread
+  // once the clock has settled after its last anchor: { moveUs, blocks }.
+  #clockSettled(timeoutMs = SYNC_TIMEOUT_MS) {
+    this.#ensureInitialized("clock.settled");
+    const id = Math.floor(Math.random() * 2147483647);
+    const answer = new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        this.#settledListeners?.delete(id);
+        reject(new Error(`Timeout waiting for ${clockworkSys("clock/settled/wait.reply")}`));
+      }, timeoutMs);
+      const handler = (moveUs, blocks) => {
+        clearTimeout(timeout);
+        this.#settledListeners.delete(id);
+        resolve({ moveUs, blocks });
+      };
+      // the engine going away before the answer: said now, rather than as a timeout ten seconds later
+      handler.abandon = (why) => {
+        clearTimeout(timeout);
+        reject(new Error(why));
+      };
+      (this.#settledListeners ??= new Map()).set(id, handler);
+    });
+    this.send(clockworkSys("clock/settled/wait"), id);
+    return answer;
+  }
+
   // ============================================================================
   // INFO API
   // ============================================================================
@@ -2649,6 +2677,8 @@ export class Clockwork {
         if (this.#syncListeners?.has(syncId)) {
           this.#syncListeners.get(syncId)(msg);
         }
+      } else if (address === clockworkSys("clock/settled/wait.reply") && args.length >= 3) {
+        this.#settledListeners?.get(args[0])?.(args[1], args[2]);
       }
 
       this.#eventEmitter.emit('in', msg);
@@ -2764,6 +2794,7 @@ export class Clockwork {
             this.#clock.initSharedViews(sharedBuffer, arenaBase, bufferConstants);
             // The engine's time is read where the engine publishes it (its sample clock), never computed here
             this.#clock.setNowSource(() => this.#oscChannel?.now() ?? 0);
+            this.#clock.setSettledSource(() => this.#clockSettled());
 
             // Initialize audio capture (SAB mode only)
             if (this.#config.mode === 'sab') {

@@ -266,6 +266,13 @@ public:
     void   unanchorAudioThread();   // a cold boot: the clock starts over (TimeSource::unanchor)
     int32_t  clockDriftUs() const;    // the clock against the host's wall at the last block (TimeSource::lastDriftUs)
     uint32_t clockAnchors() const;    // anchored afresh since boot (TimeSource::anchors)
+    // The anchor's settle (TimeSource::settled): whether it is over, the
+    // anchor it was over for last, how far it moved the clock (µs, signed)
+    // and in how many blocks.
+    bool     clockSettled() const;
+    uint32_t clockSettles() const;
+    int32_t  clockSettleMoveUs() const;
+    uint32_t clockSettleBlocks() const;
     // The render NTP a reset must not go below, for a host whose blocks are
     // heard `outputLatencyFrames` after they are rendered: what the arena's
     // sample clock last published, as a reader took it. 0 with none published.

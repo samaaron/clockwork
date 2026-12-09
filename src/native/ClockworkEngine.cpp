@@ -1190,6 +1190,8 @@ void ClockworkEngine::initEngine(const Config& cfg) {
     // (clockwork_sys.h): a caller that wants the clock this block renders
     // against cannot wait for the control thread.
     mAudioRoutes.add("clock/state/get", &clockwork_clockwork_sys_route, mCore);
+    // The wait for the clock to settle, on the thread the clock is kept on, as on every host.
+    mAudioRoutes.add("clock/settled/wait", &clockwork_clock_settled_route, mCore);
     // The asset hand-off (dsp_api.h, "Assets"): audio-thread work everywhere.
     mAudioRoutes.add("asset/", &clockwork_asset_route, mCore);
     // Inbound events (clockwork_sys.h, clockwork_event_route): a subsystem's

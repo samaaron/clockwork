@@ -354,6 +354,14 @@ bool clockwork_asset_route(void* routeCtx, const void* callCtx,
 // caller. Defined in audio_processor.cpp.
 bool clockwork_sched_flush_route(void* routeCtx, const void* callCtx,
                                  const uint8_t* data, std::size_t len);
+// "/clockwork/clock/settled/wait [i id]": answered
+// "/clockwork/clock/settled/wait.reply ,iii id move_us blocks" once the clock
+// has settled after its last anchor (clock/TimeSource.h, settled): at once
+// when it has, else held (kSettledWaits) and answered on the block its settle
+// is over. An ask over those held is refused. Registered on the audio thread
+// of every host, where the clock is kept. Defined in audio_processor.cpp.
+bool clockwork_clock_settled_route(void* routeCtx, const void* callCtx,
+                                   const uint8_t* data, std::size_t len);
 
 // The DSP's route: every address the predicate did not claim, handed over
 // untouched. Defined in audio_processor.cpp.

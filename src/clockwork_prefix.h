@@ -69,7 +69,8 @@ inline bool clockwork_sys_claims(const uint8_t* osc, size_t len) noexcept {
 // ── Which of clockwork's verbs the AUDIO THREAD performs ────────────────────
 //
 // The audio thread answers a verb inside its block when the verb is about the
-// block: the liveness ping and echo; the ordering barrier (sync) and the
+// block: the liveness ping and echo; the ordering barrier (sync), the wait
+// for the clock to settle, which is over on a block, and the
 // clock snapshot, which must be answered where the hand-off to the guest
 // happens; the schedule and its flush; an asset hand-off; the parameter
 // table's verbs; an inbound event, which reaches the guest from there, and
@@ -91,7 +92,7 @@ inline bool clockwork_sys_is_audio_verb(const char* address) noexcept {
     // "midi/in/enable" opens a port: control, under a prefix whose other
     // verbs are the port's inbound events.
     return is("ping") || is("echo") || is("sync") || is("schedule") || is("sched/flush")
-        || is("clock/state/get")
+        || is("clock/state/get") || is("clock/settled/wait")
         || under("asset/") || under("param/")
         || (under("midi/in/") && !is("midi/in/enable")) || is("midi/ports")
         || under("gamepad/in/") || is("gamepad/devices")

@@ -424,3 +424,32 @@ test("sync() is clockwork's own barrier: it answers for the placeholder guest, a
   }, clockworkConfig);
   expect(r.pongBeforeSynced, `the pong sent before the barrier came back before it: ${r.seen}`).toBe(true);
 });
+
+test("clock.settled() resolves once the clock has settled after its anchor, with how far it moved and in how many "
+     + "blocks, as the metrics say; asked again, from the same settle", async ({ page, clockworkConfig }) => {
+  // The engine's clock is anchored on its first block and settles over the 64 after it (clock/TimeSource.h); what
+  // is scheduled before then lands off by the move. The page asks as it boots, so the answer is held on the audio
+  // thread until the block the settle is over on.
+  await boot(page);
+  const r = await page.evaluate(async (config) => {
+    const clockwork = new window.Clockwork(config);
+    await clockwork.init();
+    const first = await clockwork.clock.settled();
+    const m = clockwork.getMetrics();
+    const metrics = { settles: m.clockSettles, anchors: m.clockAnchors, moveUs: m.clockSettleMoveUs, blocks: m.clockSettleBlocks };
+    const again = await clockwork.clock.settled();
+    await clockwork.shutdown();
+    return { first, metrics, again };
+  }, clockworkConfig);
+  expect(Number.isInteger(r.first.moveUs), `moveUs is not a whole number of µs: ${r.first.moveUs}`).toBe(true);
+  expect(r.first.blocks, "settled before its window of 64 blocks was over").toBeGreaterThanOrEqual(64);
+  expect(r.again.blocks).toBeGreaterThanOrEqual(64);
+  // In shared memory the metrics are read in place, and the engine published them on the block it answered on.
+  // In postMessage mode they are a copy taken every snapshotIntervalMs, which may be from before that block.
+  if (clockworkConfig.mode === "sab") {
+    expect(r.metrics.anchors).toBeGreaterThan(0);
+    expect(r.metrics.settles, "the metrics do not say settled").toBe(r.metrics.anchors);
+    expect(r.metrics.moveUs).toBe(r.first.moveUs);
+    expect(r.metrics.blocks).toBe(r.first.blocks);
+  }
+});

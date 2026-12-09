@@ -115,6 +115,181 @@ TEST_CASE("dsp boundary: the clock snapshot is answered on the audio thread",
                                      static_cast<uint32_t>(f.data.size())) != "/dummy/pong");
 }
 
+// ── A wait for the clock to settle ──────────────────────────────────────────
+//
+// What a client schedules while the clock's anchor settles lands off by the move
+// the settle makes (clock/TimeSource.h). /clockwork/clock/settled/wait [i id] is
+// answered /clockwork/clock/settled/wait.reply [i id] [i move_us] [i blocks] once
+// the clock has settled: on the block its settle ends, or on the block that takes
+// the ask when it already has. Each case runs a core of its own (a Lane), whose
+// clock is anchored at the case's first block: on its own lockstep timeline a
+// settle moves it by nothing and ends on the window's last block.
+
+namespace {
+
+const lanes_test::EgressFrame* settledAnswer(const std::vector<lanes_test::EgressFrame>& frames, int32_t id) {
+    for (const auto& f : frames) {
+        if (osc_test::parseAddress(f.data.data(), static_cast<uint32_t>(f.data.size()))
+            != "/clockwork/clock/settled/wait.reply") continue;
+        if (osc_test::parseReply(f.data.data(), static_cast<uint32_t>(f.data.size())).argInt(0) == id) return &f;
+    }
+    return nullptr;
+}
+
+uint32_t metricOf(const lanes_test::Lane& lane, size_t fieldOffset) {
+    uint32_t word = 0;
+    REQUIRE(lane.metricWord(static_cast<uint32_t>(fieldOffset / sizeof(uint32_t)), word));
+    return word;
+}
+
+// The clock settled, as the metrics say: on the anchor it was made on last.
+bool settledByMetrics(const lanes_test::Lane& lane) {
+    const uint32_t anchors = metricOf(lane, offsetof(PerformanceMetrics, clock_anchors));
+    return anchors > 0 && metricOf(lane, offsetof(PerformanceMetrics, clock_settles)) == anchors;
+}
+
+// Blocks until the clock says it has settled, each checked for the answer to `id`: none while it has not, and
+// on the block it does, that answer. Returns the answer's frame, the blocks taken in `blocks`.
+lanes_test::EgressFrame tickUntilSettled(lanes_test::Lane& lane, int32_t id, uint32_t& blocks) {
+    blocks = 0;
+    while (blocks < 4 * clockwork::kAnchorSettleBlocks) {
+        lane.tick();
+        ++blocks;
+        const auto frames = lane.drainRt();
+        const auto* answer = settledAnswer(frames, id);
+        if (!settledByMetrics(lane)) {
+            CHECK(answer == nullptr);
+            continue;
+        }
+        REQUIRE(answer != nullptr);
+        return *answer;
+    }
+    FAIL("the clock never settled");
+    return {};
+}
+
+}  // namespace
+
+TEST_CASE("dsp boundary: a wait for the clock to settle is answered on the block its settle ends, to the asker, "
+          "with how far it moved and in how many blocks; asked when settled, at once",
+          "[boundary][lanes][clock][settled]") {
+    lanes_test::Lane lane;
+    const auto ask = osc_test::message("/clockwork/clock/settled/wait", 11);
+    REQUIRE(lane.ingress(ask.ptr(), ask.size(), kClient));
+    uint32_t blocks = 0;
+    const auto answer = tickUntilSettled(lane, 11, blocks);
+    CHECK(blocks == clockwork::kAnchorSettleBlocks);
+    CHECK(answer.token == kClient);
+    const auto r = osc_test::parseReply(answer.data.data(), static_cast<uint32_t>(answer.data.size()));
+    REQUIRE(r.argCount() == 3);
+    CHECK(r.argInt(1) == 0);                                                        // moved by nothing
+    CHECK(r.argInt(2) == static_cast<int32_t>(clockwork::kAnchorSettleBlocks));     // in the window's blocks
+    // The metrics say the same, from that block.
+    CHECK(static_cast<int32_t>(metricOf(lane, offsetof(PerformanceMetrics, clock_settle_move_us))) == 0);
+    CHECK(metricOf(lane, offsetof(PerformanceMetrics, clock_settle_blocks)) == clockwork::kAnchorSettleBlocks);
+
+    // Settled: an ask is answered by the block that takes it.
+    const auto again = osc_test::message("/clockwork/clock/settled/wait", 12);
+    REQUIRE(lane.ingress(again.ptr(), again.size(), kClient));
+    lane.tick();
+    const auto frames = lane.drainRt();
+    const auto* now = settledAnswer(frames, 12);
+    REQUIRE(now != nullptr);
+    CHECK(now->token == kClient);
+}
+
+TEST_CASE("dsp boundary: once the clock has anchored again, a wait is for the new settle, never answered from "
+          "the old one", "[boundary][lanes][clock][settled]") {
+    lanes_test::Lane lane;
+    uint32_t blocks = 0;
+    const auto first = osc_test::message("/clockwork/clock/settled/wait", 21);
+    REQUIRE(lane.ingress(first.ptr(), first.size(), kClient));
+    tickUntilSettled(lane, 21, blocks);
+    const uint32_t anchors = metricOf(lane, offsetof(PerformanceMetrics, clock_anchors));
+
+    // The host's audio comes back over the same memory (a device changed, a page's worklet made again): the clock
+    // is anchored afresh at the next block, and an ask that block takes waits for that anchor's own settle.
+    lane.comeBack();
+    const auto ask = osc_test::message("/clockwork/clock/settled/wait", 22);
+    REQUIRE(lane.ingress(ask.ptr(), ask.size(), kClient));
+    const auto answer = tickUntilSettled(lane, 22, blocks);
+    CHECK(metricOf(lane, offsetof(PerformanceMetrics, clock_anchors)) == anchors + 1);
+    CHECK(blocks == clockwork::kAnchorSettleBlocks);
+    CHECK(answer.token == kClient);
+}
+
+TEST_CASE("dsp boundary: the waits held for the clock to settle are a fixed few: one more is refused, and those "
+          "held are all answered", "[boundary][lanes][clock][settled]") {
+    lanes_test::Lane lane;
+    const auto ask = [&](int32_t id) {
+        const auto m = osc_test::message("/clockwork/clock/settled/wait", id);
+        REQUIRE(lane.ingress(m.ptr(), m.size(), kClient + static_cast<uint32_t>(id)));
+    };
+    for (int32_t id = 0; id < static_cast<int32_t>(clockwork::kSettledWaits); ++id) ask(id);
+    ask(static_cast<int32_t>(clockwork::kSettledWaits));   // one more than are held
+    lane.tick();   // the anchor's block: unsettled, so each is held, and the last refused
+    const auto frames = lane.drainRt();
+    const lanes_test::EgressFrame* refusal = findAddress(frames, "/clockwork/error");
+    REQUIRE(refusal != nullptr);
+    CHECK(refusal->token == kClient + clockwork::kSettledWaits);
+    const auto why = osc_test::parseReply(refusal->data.data(), static_cast<uint32_t>(refusal->data.size()));
+    CHECK(why.argString(0) == "/clockwork/clock/settled/wait");
+
+    // The rest are answered together, each to its asker, on the block the settle ends.
+    std::vector<lanes_test::EgressFrame> answered;
+    for (uint32_t b = 1; b < 4 * clockwork::kAnchorSettleBlocks && !settledByMetrics(lane); ++b) {
+        lane.tick();
+        answered = lane.drainRt();
+    }
+    REQUIRE(settledByMetrics(lane));
+    for (int32_t id = 0; id < static_cast<int32_t>(clockwork::kSettledWaits); ++id) {
+        const auto* a = settledAnswer(answered, id);
+        REQUIRE(a != nullptr);
+        CHECK(a->token == kClient + static_cast<uint32_t>(id));
+    }
+    CHECK(settledAnswer(answered, static_cast<int32_t>(clockwork::kSettledWaits)) == nullptr);
+}
+
+TEST_CASE("dsp boundary: a wait for the clock to settle whose answer has no room in the replies is kept, and "
+          "answered on the first block that has room", "[boundary][lanes][clock][settled]") {
+    // The answer is written only where the reply ring has room (answer_settled): into a full ring it would be
+    // dropped and counted, and the asker would wait for ever. Here nothing reads the replies, the guest's pongs
+    // fill the ring until one is refused, and the clock is then anchored again with an ask waiting.
+    lanes_test::Lane lane;
+    uint32_t blocks = 0;
+    const auto first = osc_test::message("/clockwork/clock/settled/wait", 41);
+    REQUIRE(lane.ingress(first.ptr(), first.size(), kClient));
+    tickUntilSettled(lane, 41, blocks);
+
+    const auto ping = osc_test::message("/dummy/ping");
+    const auto refused = [&] { return metricOf(lane, offsetof(PerformanceMetrics, egress_frames_refused)); };
+    const uint32_t refusedAtStart = refused();
+    for (uint32_t b = 0; b < 100000 && refused() == refusedAtStart; ++b) {
+        lane.ingress(ping.ptr(), ping.size(), kClient);
+        lane.tick();
+    }
+    REQUIRE(refused() > refusedAtStart);   // the ring is full: a pong had no room
+
+    lane.comeBack();
+    const auto ask = osc_test::message("/clockwork/clock/settled/wait", 42);
+    REQUIRE(lane.ingress(ask.ptr(), ask.size(), kClient));
+    const uint32_t anchors = metricOf(lane, offsetof(PerformanceMetrics, clock_anchors));
+    uint32_t held = 0;   // the blocks from the new anchor to its settle, the replies unread throughout
+    do {
+        lane.ingress(ping.ptr(), ping.size(), kClient);   // keeps the ring full through the settle
+        lane.tick();
+    } while (++held < 4 * clockwork::kAnchorSettleBlocks && !settledByMetrics(lane));
+    REQUIRE(metricOf(lane, offsetof(PerformanceMetrics, clock_anchors)) == anchors + 1);
+    REQUIRE(settledByMetrics(lane));
+    CHECK(held == clockwork::kAnchorSettleBlocks);
+    CHECK(settledAnswer(lane.drainRt(), 42) == nullptr);   // settled, and no room: not answered, and not dropped
+    lane.tick();                                           // read, the ring has room
+    const auto frames = lane.drainRt();
+    const auto* answer = settledAnswer(frames, 42);
+    REQUIRE(answer != nullptr);
+    CHECK(answer->token == kClient);
+}
+
 TEST_CASE("dsp boundary: an address clockwork claims never reaches the DSP",
           "[boundary][lanes]") {
     // The other half of the namespace rule (docs/BOUNDARY.md §3). "/clockwork/" is
