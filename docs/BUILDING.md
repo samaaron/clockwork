@@ -258,10 +258,11 @@ winrt = ["clockwork-native/winrt"]
 clockwork-native = { path = "../../clockwork/rust/clockwork-native", default-features = false }
 mysynth-dsp = { path = "../mysynth-dsp" }
 
-# clockwork's workspace patches one crate (rust/Cargo.toml). A patch applies
-# only from the workspace root, so the umbrella repeats it.
+# clockwork's workspace patches two crates (rust/Cargo.toml). A patch applies
+# only from the workspace root, so the umbrella repeats them.
 [patch.crates-io]
 symphonia-bundle-flac = { path = "../../clockwork/external/symphonia-bundle-flac" }
+symphonia-format-riff = { path = "../../clockwork/external/symphonia-format-riff" }
 
 [profile.release]
 opt-level = 3
@@ -437,9 +438,10 @@ configure with `-DCLOCKWORK_CARGO_OFFLINE=ON -DCLOCKWORK_CARGO_LOCKED=OFF`:
 the archive's versions are not the ones in `rust/Cargo.lock`, so cargo
 resolves against what is installed.
 
-Two crates stay in the tree in such a build: midir (above), and
-`external/symphonia-bundle-flac`, the crates.io release with one fix upstream
-has not released yet (`CLOCKWORK-CHANGES.md` there).
+Three crates stay in the tree in such a build: midir (above), and
+`external/symphonia-bundle-flac` and `external/symphonia-format-riff`, each the
+crates.io release with one fix upstream has not released yet
+(`CLOCKWORK-CHANGES.md` in each).
 
 ## Building without a device layer
 

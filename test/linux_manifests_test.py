@@ -147,7 +147,12 @@ class TheTree(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = pathlib.Path(tempfile.mkdtemp())
-        for sub in ("rust", "external/midir", "external/symphonia-bundle-flac"):
+        # The workspace and every crate under external/: each is a fork a build
+        # reads, by path or through [patch.crates-io], and the script reads them
+        # all. Named one by one, a fork added later was missing here, and
+        # --list-crates failed on its manifest (symphonia-format-riff, 14 Dec 2026).
+        forks = [p.parent.relative_to(ROOT) for p in sorted((ROOT / "external").glob("*/Cargo.toml"))]
+        for sub in ["rust", *forks]:
             shutil.copytree(ROOT / sub, cls.tmp / sub,
                             ignore=shutil.ignore_patterns("target", "corpus"))
         cls.done = subprocess.run(
