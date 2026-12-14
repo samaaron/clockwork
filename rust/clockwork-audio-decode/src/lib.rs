@@ -367,6 +367,85 @@ mod tests {
         assert!(out.is_empty());
     }
 
+    /// A RIFF/WAVE of these chunks, each padded to an even length.
+    fn riff_wave(chunks: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
+        let mut body = b"WAVE".to_vec();
+        for (id, payload) in chunks {
+            body.extend_from_slice(*id);
+            body.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            body.extend_from_slice(payload);
+            if payload.len() % 2 == 1 {
+                body.push(0);
+            }
+        }
+        let mut d = b"RIFF".to_vec();
+        d.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        d.extend_from_slice(&body);
+        d
+    }
+
+    /// A PCM fmt payload: format tag, channels, 44.1 kHz, 16 bits. The byte
+    /// rate and block align wrap, as a hostile header's would.
+    fn pcm_fmt(tag: u16, channels: u16) -> Vec<u8> {
+        let mut f = Vec::new();
+        f.extend_from_slice(&tag.to_le_bytes());
+        f.extend_from_slice(&channels.to_le_bytes());
+        f.extend_from_slice(&44100u32.to_le_bytes());
+        f.extend_from_slice(&(88200u32.wrapping_mul(u32::from(channels))).to_le_bytes());
+        f.extend_from_slice(&(2u16.wrapping_mul(channels)).to_le_bytes());
+        f.extend_from_slice(&16u16.to_le_bytes());
+        f
+    }
+
+    /// 100 stereo frames of 16-bit samples counting up in steps of 100.
+    fn stereo_samples() -> Vec<u8> {
+        (0..200i16).flat_map(|i| (i * 100).to_le_bytes()).collect()
+    }
+
+    fn decodes_as_the_stereo_samples(d: &[u8]) {
+        let mut out = Vec::new();
+        let info = decode(d, u64::MAX, &mut out).expect("decodes");
+        assert_eq!((info.channels, info.frames), (2, 100));
+        assert_eq!(out[1], 100.0 / 32768.0);
+        assert_eq!(out[199], 19_900.0 / 32768.0);
+    }
+
+    #[test]
+    fn a_list_of_odd_length_before_the_data_is_stepped_over() {
+        // A cue label list ("adtl") whose length is odd, so a pad byte
+        // follows it. Symphonia's list skip read that byte and its chunk walk
+        // read it again, one byte past the data chunk's header.
+        let mut adtl = b"adtl".to_vec();
+        adtl.extend_from_slice(b"label");
+        let d = riff_wave(&[
+            (b"fmt ", pcm_fmt(1, 2)),
+            (b"LIST", adtl),
+            (b"data", stereo_samples()),
+        ]);
+        decodes_as_the_stereo_samples(&d);
+    }
+
+    #[test]
+    fn a_format_chunk_longer_than_its_reader_reads_is_skipped_to_its_end() {
+        // A WAVE_FORMAT_EXTENSIBLE fmt of 64 bytes, of which symphonia reads
+        // 40. The other 24 hold a fmt chunk declaring 65,520 channels: read
+        // as the next chunk, it overflows symphonia's block align sum.
+        let mut ext = pcm_fmt(0xFFFE, 2);
+        ext.extend_from_slice(&22u16.to_le_bytes()); // extension size
+        ext.extend_from_slice(&16u16.to_le_bytes()); // valid bits
+        ext.extend_from_slice(&3u32.to_le_bytes()); // front left, front right
+        ext.extend_from_slice(&[
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38,
+            0x9B, 0x71,
+        ]); // KSDATAFORMAT_SUBTYPE_PCM
+        ext.extend_from_slice(b"fmt ");
+        ext.extend_from_slice(&16u32.to_le_bytes());
+        ext.extend_from_slice(&pcm_fmt(1, 65_520));
+        assert_eq!(ext.len(), 64);
+        let d = riff_wave(&[(b"fmt ", ext), (b"data", stereo_samples())]);
+        decodes_as_the_stereo_samples(&d);
+    }
+
     #[test]
     fn an_id3_tag_in_front_of_a_flac_is_a_flac() {
         // Some taggers put an ID3v2 tag in front of a FLAC. The tag is

@@ -92,6 +92,8 @@ test = false
 doc = false
 bench = false
 
-# As the main workspace: external/symphonia-bundle-flac/CLOCKWORK-CHANGES.md.
+# As the main workspace: CLOCKWORK-CHANGES.md in external/symphonia-bundle-flac
+# and external/symphonia-format-riff.
 [patch.crates-io]
 symphonia-bundle-flac = { path = "../../external/symphonia-bundle-flac" }
+symphonia-format-riff = { path = "../../external/symphonia-format-riff" }
