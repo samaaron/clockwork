@@ -630,6 +630,18 @@ extern "C" {
         }
     }
 
+    // Makes a NaN or an infinity among `n` samples 0, and leaves every finite sample as it is. A filter in the guest
+    // that blows up, or a division by zero in it, writes one, and a host plays what it is handed: in a DAW one NaN can
+    // silence the track, and every effect after it, until the project is reloaded. Tested on the bits, so a build
+    // with -ffinite-math-only cannot fold the test away.
+    static void clear_non_finite(float* samples, size_t n) {
+        for (size_t i = 0; i < n; ++i) {
+            uint32_t bits;
+            std::memcpy(&bits, samples + i, sizeof bits);
+            if ((bits & 0x7F800000u) == 0x7F800000u) samples[i] = 0.0f;
+        }
+    }
+
     // What the linked guest declares about itself (DspInfo): dsp_describe is
     // static, answering before any instance exists, so it is read once, the
     // first time anything asks. Null for a guest that declares nothing.
@@ -3809,6 +3821,9 @@ extern "C" {
                                 QUANTUM_SIZE,
                                 currentOscTime.abi());
                 }
+                // Before anything reads the block: the sinks below, the scope, and the host.
+                if (st.staging.out)
+                    clear_non_finite(st.staging.out, static_cast<size_t>(build.out_channels) * QUANTUM_SIZE);
 
                 // Sinks after: what a sink records is what the DSP actually
                 // emitted (the "post" answer to open question 1 in docs/PORTS.md).

@@ -27,6 +27,7 @@
 #include "clockwork_embed.h"
 #include "clockwork_config.h"   // clockwork_log
 #include "lanes/lanes.h"
+#include "lanes/lanes_internal.h"   // clockwork_control_ring_write
 // Two cases read a native core's rings directly (core_state.h). A sandboxed core (src/sandbox) keeps its rings
 // inside module memory, so those two cases are compiled out for CLOCKWORK_SANDBOX and test_sandbox_embed.cpp
 // covers the same behaviour. All other cases run against both kinds of core.
@@ -220,6 +221,28 @@ TEST_CASE("embed gamepad: a verb with the wrong arguments is refused as malforme
     }
     CHECK(malformed);
     CHECK(unknown);
+}
+
+TEST_CASE("embed gamepad: a verb on the control ring whose address does not end inside it is dropped unanswered, and the next is answered",
+          "[embed][gamepad][control-ring]") {
+    // Only something that writes the ring itself can put one there: a sandboxed engine whose memory is corrupted,
+    // or a booted engine's peer. Every handler reads the address as a C string, which would run past the verb.
+    Engine e(kHostRuns);
+    e.render();
+    e.heard();
+
+    const std::string bare = "/clockwork/gamepad/devices/list";   // no NUL
+    REQUIRE(clockwork_control_ring_write(e.core(), reinterpret_cast<const uint8_t*>(bare.data()),
+                                         static_cast<uint32_t>(bare.size()), 8));
+    const auto list = osc_test::message("/clockwork/gamepad/devices/list");
+    REQUIRE(clockwork_control_ring_write(e.core(), list.ptr(), list.size(), 9));
+    clockwork_embed_control_pass(e.h);
+    const auto all = e.heard();
+    INFO("heard: " << addresses(all));
+    for (const auto& one : all) CHECK(one.token != 8u);
+    const Heard* reply = find(all, "/clockwork/gamepad/devices.reply");
+    REQUIRE(reply != nullptr);
+    CHECK(reply->token == 9u);
 }
 
 TEST_CASE("embed gamepad: the control side takes only what is its own; the clock is answered in the render, and nobody's verb refused there",

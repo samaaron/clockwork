@@ -55,6 +55,8 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -337,4 +339,46 @@ TEST_CASE("audio path: the block size clockwork reports is the block it renders"
     const uint32_t bl = lanes_test::boot();
     REQUIRE(bl == clockwork_block_size(lanes_test::core()));
     REQUIRE(bl == lanes_test::kBufLength);
+}
+
+TEST_CASE("audio path: a NaN or infinite sample the DSP writes leaves as 0, and every finite one as it was",
+          "[audio][lanes]") {
+    // A filter in the guest that blows up, or a division by zero, writes NaN or infinity, and a host plays what
+    // clockwork_audio_out holds. A DAW passes it on to the effects after it, where one NaN can silence the track
+    // until the project is reloaded. The echo placeholder copies its input to its output, so what is put in is
+    // what the guest wrote.
+    const uint32_t bl = lanes_test::boot();
+    REQUIRE(lanes_test::kInChannels >= 2);
+    const auto echo = osc_test::message("/dummy/echo");
+    REQUIRE(lanes_test::ingress(echo.ptr(), echo.size(), 0));
+    lanes_test::tick();          // the block that applies it
+    lanes_test::drainRt();
+
+    using F = std::numeric_limits<float>;
+    // Every kind of value that is not finite, and finite ones at the edges: the largest, the smallest normal,
+    // the smallest subnormal and negative zero, each kept bit for bit.
+    const std::vector<float> wrote { F::quiet_NaN(), -F::quiet_NaN(), F::signaling_NaN(), F::infinity(),
+                                     -F::infinity(), F::max(), -F::max(), F::min(), F::denorm_min(), -0.0f,
+                                     0.5f, -1.0f };
+    const auto bitsOf = [](float v) { uint32_t b; std::memcpy(&b, &v, sizeof b); return b; };
+    float* in = clockwork_audio_in(lanes_test::core());
+    REQUIRE(in != nullptr);
+    for (uint32_t ch = 0; ch < lanes_test::kInChannels; ++ch)
+        for (uint32_t i = 0; i < bl; ++i) in[ch * bl + i] = wrote[(i + ch) % wrote.size()];
+
+    lanes_test::tick();
+    const float* out = clockwork_audio_out(lanes_test::core());
+    REQUIRE(out != nullptr);
+    for (uint32_t ch = 0; ch < lanes_test::kInChannels; ++ch)
+        for (uint32_t i = 0; i < bl; ++i) {
+            const float w = wrote[(i + ch) % wrote.size()];
+            INFO("channel " << ch << ", frame " << i << ", wrote " << w << ", left as " << out[ch * bl + i]);
+            REQUIRE(bitsOf(out[ch * bl + i]) == (std::isfinite(w) ? bitsOf(w) : bitsOf(0.0f)));
+        }
+
+    // Put the placeholder back for whatever runs next.
+    const auto restore = osc_test::message("/dummy/pulse", 10, 500);
+    REQUIRE(lanes_test::ingress(restore.ptr(), restore.size(), 0));
+    lanes_test::tick();
+    lanes_test::drainRt();
 }

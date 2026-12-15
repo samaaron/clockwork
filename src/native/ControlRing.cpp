@@ -27,6 +27,7 @@ void drainControlRing(RingReader& reader, ClockworkCore* core,
         RingReader::OnMessageVerdict(
         [core, room, each = std::move(each), alsoWaits = std::move(alsoWaits)]
         (uint32_t token, const uint8_t* d, uint32_t n, uint32_t) {
+            if (!addressEnds(d, n)) return ClockworkDrainVerdict::Consume;   // dropped unanswered
             if (!clockwork_egress_nrt_room(core, room)) return ClockworkDrainVerdict::Retain;
             if (alsoWaits && alsoWaits(room)) return ClockworkDrainVerdict::Retain;
             const DrainCallCtx cc{ token, {}, {} };

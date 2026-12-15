@@ -330,6 +330,10 @@ and change while running; neither exceeds the ceiling in `DspConfig`.
 
 - **Output is written, not accumulated.** A DSP with nothing to say writes
   silence.
+- **A sample that is not finite leaves as 0.** After the block clockwork makes
+  every NaN and infinity in the output 0, before a sink, the scope or the host
+  reads it (`clear_non_finite`, src/audio_processor.cpp). A filter that blows
+  up is heard as silence, and goes no further.
 - **`in` may be NULL** when the host captures no input.
 - **A channel index is a stable slot** for the lifetime of the stream occupying
   it. A departing peer does not renumber those after it: its slot goes silent and

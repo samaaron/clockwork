@@ -17,6 +17,7 @@
 #include "clockwork_core.h"
 
 #include <cstdint>
+#include <cstring>
 #include <functional>
 
 namespace clockwork {
@@ -35,11 +36,24 @@ namespace clockwork {
 // that makes the room wakes the pass (clockwork_egress_nrt_room). The room
 // asked for is clockwork::answerRoom of the ring (shared_memory.h).
 //
+// ONLY A VERB WHOSE ADDRESS ENDS INSIDE IT reaches `each` (addressEnds).
+// Every handler reads the address as a C string, and what writes the ring
+// is not always clockwork: a booted engine's peer writes it directly, and a
+// sandboxed engine whose memory is corrupted can forward anything. Any other
+// verb is dropped unanswered, as OscIngress::ingest drops it.
+//
 // `alsoWaits`, when given, is asked the same of a ring the answers go on to
 // (a peer's reply ring): true holds the verb back, and whoever makes that
 // room wakes the pass.
 void drainControlRing(RingReader& reader, ClockworkCore* core,
                       std::function<void(const DrainCallCtx&, const uint8_t*, uint32_t)> each,
                       std::function<bool(uint32_t answerRoom)> alsoWaits = {});
+
+// Whether a verb's address ends inside its `n` bytes. Both drains of the
+// control ring ask it: this one and the sandboxed core's
+// (src/sandbox/sandbox_control.cpp).
+inline bool addressEnds(const uint8_t* d, uint32_t n) {
+    return n != 0 && std::memchr(d, '\0', n) != nullptr;
+}
 
 } // namespace clockwork
