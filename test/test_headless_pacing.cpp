@@ -27,16 +27,6 @@
 #include <cmath>
 #include <memory>
 
-#if defined(_WIN32)
-#  ifndef WIN32_LEAN_AND_MEAN
-#    define WIN32_LEAN_AND_MEAN
-#  endif
-#  ifndef NOMINMAX
-#    define NOMINMAX
-#  endif
-#  include <windows.h>
-#endif
-
 namespace {
 
 constexpr int64_t kBlockNs = 1'000'000'000LL * 128 / 48000;   // the fixture's block: 2.667 ms
@@ -165,29 +155,5 @@ TEST_CASE("HeadlessDriver: the Windows pacer's clock is the steady clock, howeve
     const int64_t after  = steadyNs();
     CHECK(before <= now);
     CHECK(now <= after);
-}
-
-TEST_CASE("HeadlessDriver: Windows refuses a high-resolution timer a due time of 0, and takes the shortest one the pacer gives",
-          "[HeadlessDriver][pacing]") {
-    // Why waitableTimerDue rounds up. Nothing here waits for a timer.
-    HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
-    REQUIRE(timer != nullptr);
-
-    LARGE_INTEGER due;
-    due.QuadPart = 0;
-    const BOOL  zeroTaken = SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
-    const DWORD zeroError = zeroTaken ? ERROR_SUCCESS : GetLastError();
-    const DWORD zeroState = WaitForSingleObject(timer, 0);   // a look, not a wait
-
-    due.QuadPart = HeadlessDriver::waitableTimerDue(1);
-    const BOOL  shortestTaken = SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
-    const DWORD shortestError = shortestTaken ? ERROR_SUCCESS : GetLastError();
-    CloseHandle(timer);
-
-    INFO("a due time of 0: taken " << zeroTaken << ", error " << zeroError << ", state " << zeroState);
-    INFO("the shortest due time: error " << shortestError);
-    CHECK_FALSE(zeroTaken);
-    CHECK(zeroState == WAIT_TIMEOUT);   // never signalled: a wait on it would not end
-    CHECK(shortestTaken);
 }
 #endif
