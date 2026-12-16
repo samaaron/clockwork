@@ -323,7 +323,7 @@
       "bom-ref": "symphonia-format-riff",
       "name": "symphonia-format-riff",
       "version": "0.6.1",
-      "author": "Philip Deljanov",
+      "author": "Philip Deljanov, dedobbin",
       "licenses": [
         {
           "expression": "MPL-2.0"
