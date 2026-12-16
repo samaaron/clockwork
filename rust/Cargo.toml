@@ -129,8 +129,8 @@ undocumented_unsafe_blocks = "warn"
 missing_safety_doc = "warn"
 ptr_as_ptr = "warn"
 
-# symphonia-bundle-flac and symphonia-format-riff 0.6.1, each with a change of
-# clockwork's, carried until upstream releases it: CLOCKWORK-CHANGES.md in
+# symphonia-bundle-flac and symphonia-format-riff 0.6.1, each with changes of
+# clockwork's, carried until upstream releases them: CLOCKWORK-CHANGES.md in
 # each one's folder under external/. The fuzz workspace (fuzz/Cargo.toml)
 # carries the same table.
 [patch.crates-io]

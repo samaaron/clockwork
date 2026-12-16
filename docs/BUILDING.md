@@ -440,7 +440,7 @@ resolves against what is installed.
 
 Three crates stay in the tree in such a build: midir (above), and
 `external/symphonia-bundle-flac` and `external/symphonia-format-riff`, each the
-crates.io release with one fix upstream has not released yet
+crates.io release with fixes upstream has not released yet
 (`CLOCKWORK-CHANGES.md` in each).
 
 ## Building without a device layer

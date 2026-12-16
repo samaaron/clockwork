@@ -337,7 +337,7 @@
         }
       ],
       "pedigree": {
-        "notes": "The crates.io package with one change, replacing it through [patch.crates-io] in rust/Cargo.toml and rust/fuzz/Cargo.toml: see external/symphonia-format-riff/CLOCKWORK-CHANGES.md."
+        "notes": "The crates.io package with two changes, replacing it through [patch.crates-io] in rust/Cargo.toml and rust/fuzz/Cargo.toml: see external/symphonia-format-riff/CLOCKWORK-CHANGES.md."
       },
       "properties": [
         {

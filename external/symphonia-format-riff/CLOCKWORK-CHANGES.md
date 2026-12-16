@@ -2,12 +2,12 @@
 
 The crates.io package of `symphonia-format-riff` 0.6.1 (upstream
 <https://github.com/pdeljanov/Symphonia>, tag `v0.6.1`, commit
-`ee35874b571a35a9a6e15d3bc9a3aaf8f11fbeee`), byte for byte, with one change.
+`ee35874b571a35a9a6e15d3bc9a3aaf8f11fbeee`), byte for byte, with two changes.
 It replaces the crates.io crate through `[patch.crates-io]` in
 `rust/Cargo.toml` and `rust/fuzz/Cargo.toml`. Delete this directory and its
-two patch table lines once upstream releases the fix.
+two patch table lines once upstream releases both fixes.
 
-## The change
+## Chunks are read from where the last one ends
 
 `src/common.rs`, `ChunksReader`: the next chunk header is read from where
 the last chunk ends, not from wherever that chunk's parser stopped.
@@ -52,7 +52,38 @@ unread end of an extensible fmt chunk, made by hand). Tests in
 `rust/clockwork-audio-decode/src/lib.rs` decode both kinds of file, with an
 odd-length list and with a long extensible fmt.
 
-## Who gets the change
+## A channel mask with no room for the channels is refused
+
+`src/wave/chunks.rs`, `fix_wave_channel_mask`: a file whose channel mask
+cannot be completed is refused, instead of overflowing a 32-bit shift.
+
+A `WAVE_FORMAT_EXTENSIBLE` fmt chunk has a 32-bit mask with a bit for each
+channel's speaker position. Where the mask has fewer bits set than there are
+channels, the function sets the missing ones above the highest bit set, with
+`((1 << missing) - 1) << shift`. Both shifts could overflow:
+
+- With 32 or more bits missing, the first did. That is a panic where overflow
+  checks are on. Where they are off the shift is by the count modulo 32, so
+  with an empty mask a file of 33 to 50 channels was read as one of 1 to 18:
+  a 40-channel file came out as 8 channels, five times as long, with its
+  channels run together.
+- With the top bit of the mask set, `shift` is 32 and the second did: a panic,
+  or a mask that the next check refuses.
+
+The function now returns `None` when the missing bits do not fit in the 32,
+and the caller refuses the file, as it already did for a mask with a bit that
+no speaker position has. Every mask it completed correctly before, it still
+completes the same way.
+
+Found by the `audio_decode` fuzz target in the nightly run of 2026-12-15
+(GitHub run 49629663560). The inputs in
+`rust/clockwork-audio-decode/corpus/regressions/` were made by hand:
+`crash-17ef03db5456cf83e2788a3deae9dd41362c979d` (40 channels, empty mask)
+and `crash-8a4c98bc0c35ae07fbf2303bf81ba29ed88ba199` (2 channels, only the
+top bit set). Tests in `rust/clockwork-audio-decode/src/lib.rs` read files of
+1 to 18 channels and refuse 19 to 70.
+
+## Who gets the changes
 
 A build of the `rust/` workspace (the CMake build and every CI job) and of
 the fuzz workspace. Cargo applies `[patch]` only from the top-level workspace,

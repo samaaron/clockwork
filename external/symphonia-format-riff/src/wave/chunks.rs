@@ -342,7 +342,7 @@ impl WaveFormatChunk {
                 let channel_mask = fix_wave_channel_mask(channel_mask, num_channels);
 
                 // Try to map the channel mask to positioned channels.
-                match Position::from_wave_channel_mask(channel_mask) {
+                match channel_mask.and_then(Position::from_wave_channel_mask) {
                     Some(positions) => Channels::Positioned(positions),
                     _ => return unsupported_error("wav: too many channels in mask for fmt_ext"),
                 }
@@ -675,8 +675,9 @@ pub fn read_info_chunk(source: &mut MediaSourceStream<'_>, len: u32) -> Result<M
     Ok(builder.build())
 }
 
-/// Corrects a WAVE channel mask that doesn't is not valid for the stated number of channels.
-fn fix_wave_channel_mask(mut channel_mask: u32, num_channels: u16) -> u32 {
+/// Corrects a WAVE channel mask that doesn't is not valid for the stated number of channels. `None`
+/// if the mask has no room above its most significant one for the channels it leaves out.
+fn fix_wave_channel_mask(mut channel_mask: u32, num_channels: u16) -> Option<u32> {
     let channel_diff = num_channels as i32 - channel_mask.count_ones() as i32;
 
     if channel_diff != 0 {
@@ -687,7 +688,10 @@ fn fix_wave_channel_mask(mut channel_mask: u32, num_channels: u16) -> u32 {
     if channel_diff > 0 {
         // Too few ones in mask so add extra ones above the most significant one
         let shift = 32 - (!channel_mask).leading_ones();
-        channel_mask |= ((1 << channel_diff) - 1) << shift;
+        if shift + channel_diff as u32 > 32 {
+            return None;
+        }
+        channel_mask |= (((1u64 << channel_diff) - 1) << shift) as u32;
     }
     else {
         // Too many ones in mask so remove the most significant extra ones
@@ -697,19 +701,27 @@ fn fix_wave_channel_mask(mut channel_mask: u32, num_channels: u16) -> u32 {
         }
     }
 
-    channel_mask
+    Some(channel_mask)
 }
 
 #[test]
 fn test_fix_channel_mask() {
     // Too few
-    assert_eq!(fix_wave_channel_mask(0, 9), 0b111111111);
-    assert_eq!(fix_wave_channel_mask(0b101000, 5), 0b111101000);
+    assert_eq!(fix_wave_channel_mask(0, 9), Some(0b111111111));
+    assert_eq!(fix_wave_channel_mask(0b101000, 5), Some(0b111101000));
+
+    // Too few, up to the last bit and past it
+    assert_eq!(fix_wave_channel_mask(0, 32), Some(0xFFFFFFFF));
+    assert_eq!(fix_wave_channel_mask(0, 33), None);
+    assert_eq!(fix_wave_channel_mask(0x40000000, 2), Some(0xC0000000));
+    assert_eq!(fix_wave_channel_mask(0x40000000, 3), None);
+    assert_eq!(fix_wave_channel_mask(0x80000000, 2), None);
+    assert_eq!(fix_wave_channel_mask(0, u16::MAX), None);
 
     // Too many
-    assert_eq!(fix_wave_channel_mask(0b1111111, 0), 0);
-    assert_eq!(fix_wave_channel_mask(0b101110111010, 5), 0b10111010);
-    assert_eq!(fix_wave_channel_mask(0xFFFFFFFF, 8), 0b11111111);
+    assert_eq!(fix_wave_channel_mask(0b1111111, 0), Some(0));
+    assert_eq!(fix_wave_channel_mask(0b101110111010, 5), Some(0b10111010));
+    assert_eq!(fix_wave_channel_mask(0xFFFFFFFF, 8), Some(0b11111111));
 }
 
 /// Map a WAVE channel count to a set of channels.

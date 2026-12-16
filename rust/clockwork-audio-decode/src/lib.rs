@@ -397,6 +397,20 @@ mod tests {
         f
     }
 
+    /// A WAVE_FORMAT_EXTENSIBLE fmt payload of 16-bit PCM: 40 bytes, with a
+    /// speaker position for each channel in `mask`.
+    fn extensible_fmt(channels: u16, mask: u32) -> Vec<u8> {
+        let mut f = pcm_fmt(0xFFFE, channels);
+        f.extend_from_slice(&22u16.to_le_bytes()); // extension size
+        f.extend_from_slice(&16u16.to_le_bytes()); // valid bits
+        f.extend_from_slice(&mask.to_le_bytes());
+        f.extend_from_slice(&[
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38,
+            0x9B, 0x71,
+        ]); // KSDATAFORMAT_SUBTYPE_PCM
+        f
+    }
+
     /// 100 stereo frames of 16-bit samples counting up in steps of 100.
     fn stereo_samples() -> Vec<u8> {
         (0..200i16).flat_map(|i| (i * 100).to_le_bytes()).collect()
@@ -430,20 +444,68 @@ mod tests {
         // A WAVE_FORMAT_EXTENSIBLE fmt of 64 bytes, of which symphonia reads
         // 40. The other 24 hold a fmt chunk declaring 65,520 channels: read
         // as the next chunk, it overflows symphonia's block align sum.
-        let mut ext = pcm_fmt(0xFFFE, 2);
-        ext.extend_from_slice(&22u16.to_le_bytes()); // extension size
-        ext.extend_from_slice(&16u16.to_le_bytes()); // valid bits
-        ext.extend_from_slice(&3u32.to_le_bytes()); // front left, front right
-        ext.extend_from_slice(&[
-            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38,
-            0x9B, 0x71,
-        ]); // KSDATAFORMAT_SUBTYPE_PCM
+        let mut ext = extensible_fmt(2, 3); // front left, front right
         ext.extend_from_slice(b"fmt ");
         ext.extend_from_slice(&16u32.to_le_bytes());
         ext.extend_from_slice(&pcm_fmt(1, 65_520));
         assert_eq!(ext.len(), 64);
         let d = riff_wave(&[(b"fmt ", ext), (b"data", stereo_samples())]);
         decodes_as_the_stereo_samples(&d);
+    }
+
+    /// An extensible WAV of 10 frames, every sample its channel's number.
+    fn numbered_channels(channels: u16, mask: u32) -> Vec<u8> {
+        let frame: Vec<u8> = (0..channels).flat_map(u16::to_le_bytes).collect();
+        riff_wave(&[
+            (b"fmt ", extensible_fmt(channels, mask)),
+            (b"data", frame.repeat(10)),
+        ])
+    }
+
+    #[test]
+    fn a_wav_with_no_speaker_mask_is_read_up_to_the_18_positions_there_are() {
+        for channels in 1..=18u16 {
+            let mut out = Vec::new();
+            let info = decode(&numbered_channels(channels, 0), u64::MAX, &mut out)
+                .unwrap_or_else(|r| panic!("{channels} channels: {r:?}"));
+            assert_eq!((info.channels, info.frames), (u32::from(channels), 10));
+            let last_frame = &out[out.len() - usize::from(channels)..];
+            for (c, &s) in last_frame.iter().enumerate() {
+                assert_eq!(s, c as f32 / 32768.0, "channel {c} of {channels}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_wav_with_more_channels_than_speaker_positions_is_refused() {
+        // Symphonia gives each channel the mask leaves out a bit of its own.
+        // From 32 missing bits on, its 32-bit shift overflowed: a panic in a
+        // debug build, and in a release build a shift by the count modulo
+        // 32, so a file of 40 channels was read as 8 and five times as long.
+        for mask in [0, 0x3, 0xFF, 0x8000_0000] {
+            for channels in 19..=70u16 {
+                let d = numbered_channels(channels, mask);
+                let what = format!("{channels} channels, mask {mask:#x}");
+                assert_eq!(probe(&d), Err(Refusal::Malformed), "{what}");
+                let mut out = Vec::new();
+                assert_eq!(
+                    decode(&d, u64::MAX, &mut out),
+                    Err(Refusal::Malformed),
+                    "{what}"
+                );
+                assert!(out.is_empty(), "{what}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_speaker_mask_with_its_top_bit_set_is_refused() {
+        // No speaker position has that bit, and there is no bit above it for
+        // the channel the mask leaves out: the shift for one overflowed.
+        assert_eq!(
+            probe(&numbered_channels(2, 0x8000_0000)),
+            Err(Refusal::Malformed)
+        );
     }
 
     #[test]
