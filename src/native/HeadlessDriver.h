@@ -92,6 +92,13 @@ public:
     // sample-continuous.
     static int64_t cappedNextWake(int64_t nextWakeNs, int64_t nowNs);
 
+    // The due time the Windows pacer gives SetWaitableTimer to sleep for
+    // `remainingNs`, which is more than 0: in 100 ns units, rounded up, and
+    // negative, which makes it relative. It is never 0: Windows reads 0 as an
+    // absolute time, which a high-resolution timer does not take. Pure, and
+    // built on every platform so that every platform tests it.
+    static int64_t waitableTimerDue(int64_t remainingNs);
+
 private:
     // The timer loop on the pacer, until `stop` is requested.
     void run(const std::stop_token& stop);

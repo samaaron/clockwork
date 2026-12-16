@@ -12,6 +12,7 @@
 #include "lanes/lanes.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 
 #if defined(__linux__)
@@ -78,7 +79,6 @@ private:
 class SystemPacer final : public HeadlessPacer {
 public:
     SystemPacer() {
-        QueryPerformanceFrequency(&mFrequency);
         mTimer = CreateWaitableTimerExW(nullptr, nullptr,
                                         CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
         if (!mTimer) mTimer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
@@ -87,24 +87,31 @@ public:
         if (mTimer) CloseHandle(mTimer);
     }
     int64_t nowNs() override {
-        LARGE_INTEGER now;
-        QueryPerformanceCounter(&now);
-        return now.QuadPart * 1'000'000'000LL / mFrequency.QuadPart;
+        // The performance counter, converted by the standard library. Counter
+        // times 1e9 does not fit 64 bits once a machine with a 10 MHz counter
+        // has been up 15 minutes: time jumped back, and the next sleep was
+        // half an hour.
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
     }
     void sleepUntilNs(int64_t deadlineNs, const std::stop_token&) override {
         const int64_t remaining = deadlineNs - nowNs();
-        if (remaining <= 0 || !mTimer) return;
+        if (remaining <= 0) return;
         LARGE_INTEGER due;
-        due.QuadPart = -(remaining / 100);   // 100 ns units, relative
-        SetWaitableTimer(mTimer, &due, 0, nullptr, nullptr, FALSE);
-        WaitForSingleObject(mTimer, INFINITE);
+        due.QuadPart = HeadlessDriver::waitableTimerDue(remaining);
+        // Wait only on a timer that was set: one that was not never fires, and
+        // stop() would wait for this thread for ever. Sleep is coarser but
+        // always ends, and the driver renders what a late wake owes.
+        if (mTimer && SetWaitableTimer(mTimer, &due, 0, nullptr, nullptr, FALSE))
+            WaitForSingleObject(mTimer, INFINITE);
+        else
+            Sleep(static_cast<DWORD>((remaining + 999'999) / 1'000'000));
     }
     double wallNtp() override { return wallClockNTP(); }
     double monotonicSeconds() override { return clockwork::monotonicSeconds(); }
 
 private:
-    LARGE_INTEGER mFrequency{};
-    HANDLE        mTimer = nullptr;
+    HANDLE mTimer = nullptr;
 };
 
 #endif
@@ -202,6 +209,10 @@ int64_t HeadlessDriver::cappedNextWake(int64_t nextWakeNs, int64_t nowNs) {
     if (nowNs - nextWakeNs > kMaxLagNs)
         return nowNs;   // a gap: the backlog is dropped and the clock steps
     return nextWakeNs;
+}
+
+int64_t HeadlessDriver::waitableTimerDue(int64_t remainingNs) {
+    return -((remainingNs + 99) / 100);
 }
 
 void HeadlessDriver::run(const std::stop_token& stop) {

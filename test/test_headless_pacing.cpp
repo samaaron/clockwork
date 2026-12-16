@@ -23,8 +23,19 @@
 #include "clock/clock_math.h"
 #include "clockwork_client.h"
 
+#include <chrono>
 #include <cmath>
 #include <memory>
+
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#endif
 
 namespace {
 
@@ -124,3 +135,59 @@ TEST_CASE("HeadlessDriver: the catch-up rule is the clock's gap threshold", "[He
     CHECK(HeadlessDriver::cappedNextWake(next, next + step + 1) == next + step + 1);
     CHECK(HeadlessDriver::cappedNextWake(next, next - kBlockNs) == next);   // early: not a lag at all
 }
+
+TEST_CASE("HeadlessDriver: the Windows timer's due time is always relative, and never short of the deadline",
+          "[HeadlessDriver][pacing]") {
+    // Pure, so every platform checks it. The performance counter usually
+    // ticks every 100 ns, so a driver catching up can have less than one
+    // timer unit left to sleep: rounded down, that was a due time of 0.
+    for (int64_t remaining = 1; remaining <= 200; ++remaining) {
+        INFO(remaining << " ns left");
+        const int64_t due = HeadlessDriver::waitableTimerDue(remaining);
+        CHECK(due < 0);                        // relative
+        CHECK(-due * 100 >= remaining);        // not short
+        CHECK(-due * 100 < remaining + 100);   // and under a unit over
+    }
+    CHECK(HeadlessDriver::waitableTimerDue(kBlockNs) == -26'667);   // 2,666,666 ns
+}
+
+#if defined(_WIN32)
+TEST_CASE("HeadlessDriver: the Windows pacer's clock is the steady clock, however long the machine has been up",
+          "[HeadlessDriver][pacing]") {
+    // Read between two looks at the steady clock, it lies between them.
+    const auto steadyNs = [] {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+    const auto pacer = systemPacer();
+    const int64_t before = steadyNs();
+    const int64_t now    = pacer->nowNs();
+    const int64_t after  = steadyNs();
+    CHECK(before <= now);
+    CHECK(now <= after);
+}
+
+TEST_CASE("HeadlessDriver: Windows refuses a high-resolution timer a due time of 0, and takes the shortest one the pacer gives",
+          "[HeadlessDriver][pacing]") {
+    // Why waitableTimerDue rounds up. Nothing here waits for a timer.
+    HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    REQUIRE(timer != nullptr);
+
+    LARGE_INTEGER due;
+    due.QuadPart = 0;
+    const BOOL  zeroTaken = SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
+    const DWORD zeroError = zeroTaken ? ERROR_SUCCESS : GetLastError();
+    const DWORD zeroState = WaitForSingleObject(timer, 0);   // a look, not a wait
+
+    due.QuadPart = HeadlessDriver::waitableTimerDue(1);
+    const BOOL  shortestTaken = SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
+    const DWORD shortestError = shortestTaken ? ERROR_SUCCESS : GetLastError();
+    CloseHandle(timer);
+
+    INFO("a due time of 0: taken " << zeroTaken << ", error " << zeroError << ", state " << zeroState);
+    INFO("the shortest due time: error " << shortestError);
+    CHECK_FALSE(zeroTaken);
+    CHECK(zeroState == WAIT_TIMEOUT);   // never signalled: a wait on it would not end
+    CHECK(shortestTaken);
+}
+#endif
