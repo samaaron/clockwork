@@ -157,6 +157,10 @@ int main(void) {
     S(ClockworkEmbedMidiStats);
     F(ClockworkEmbedMidiStats, struct_bytes); F(ClockworkEmbedMidiStats, in_dropped);
     F(ClockworkEmbedMidiStats, out_dropped); F(ClockworkEmbedMidiStats, out_late);
+    F(ClockworkEmbedMidiStats, outlet_dropped); F(ClockworkEmbedMidiStats, outlet_missed);
+    F(ClockworkEmbedMidiStats, outlets_idle);
+    S(ClockworkMidiOutletCounts);
+    F(ClockworkMidiOutletCounts, late); F(ClockworkMidiOutletCounts, dropped); F(ClockworkMidiOutletCounts, missed);
     S(ClockworkArenaHeader);
     F(ClockworkArenaHeader, magic); F(ClockworkArenaHeader, version); F(ClockworkArenaHeader, header_bytes);
     F(ClockworkArenaHeader, instance_id); F(ClockworkArenaHeader, arena_bytes); F(ClockworkArenaHeader, clockwork_bytes);

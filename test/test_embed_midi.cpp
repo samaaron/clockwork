@@ -622,7 +622,7 @@ struct OutletHost {
     void send(const osc_test::Packet& p) { REQUIRE(sendTo(h, p) == CLOCKWORK_OK); }
     // A channel message scheduled in the engine for the time of `frame` of this host's count, for `port`.
     void sendAt(uint64_t frame, uint8_t status, uint8_t a, uint8_t b, const char* port = "daw") {
-        const char* kind = (status & 0xF0) == 0x90 ? "note_on" : "control_change";
+        const char* kind = (status & 0xF0) == 0x90 ? "note_on" : (status & 0xF0) == 0x80 ? "note_off" : "control_change";
         send(scheduled(timeOf(frame), midiOut(kind, port, { (status & 0x0F) + 1, a, b })));
     }
     // "/clockwork/sched/flush", with a tag or with none.
@@ -839,6 +839,153 @@ TEST_CASE("midi outlet: copies beyond what it holds are counted, for it and for 
     CHECK(host.fromOutlet.size() == 1024);
     // 64 a render is all this host takes: the first 64 came out on their frame, and the rest in the renders after
     CHECK(clockwork_midi_outlet_counts(host.outlet).late == 960);
+}
+
+// A little over a second of the group's clock, in cycles of 64 frames: past it, an outlet that is not rendered is idle.
+static constexpr int kPastIdle = 800;
+
+TEST_CASE("midi outlet: one its host stops rendering misses what is sent, and rendered again ends its notes and sends none of it", "[embed][midi][outlet]") {
+    for (const bool outletFirst : { false, true }) {
+        INFO("the outlet rendered " << (outletFirst ? "first" : "second"));
+        OutletHost host(on({ 3 }), outletFirst);
+        host.sendAt(host.rendered + 100, 0x92, 60, 100);
+        host.run(8);
+        REQUIRE(bytesOf(host.fromOutlet) == Bytes { { 0x92, 60, 100 } });
+        // the host says nothing; and more is sent than an outlet holds
+        host.run(kPastIdle, false);
+        for (int i = 0; i < 1500; ++i) {
+            host.sendAt(host.rendered + 100, 0x92, 61, 100);
+            host.run(1, false);
+        }
+        CHECK(clockwork_midi_outlet_counts(host.outlet).dropped == 0);
+        CHECK(clockwork_midi_outlet_counts(host.outlet).missed == 1500);
+        CHECK(host.stats().outlet_dropped == 0);
+        CHECK(host.stats().outlet_missed == 1500);
+        CHECK(host.stats().outlets_idle == 1);
+
+        host.fromOutlet.clear();
+        host.run(8);
+        CHECK(bytesOf(host.fromOutlet) == Bytes { { 0x82, 60, 0 } });
+
+        host.fromOutlet.clear();
+        const uint64_t f = host.rendered + 200;
+        host.sendAt(f, 0x92, 62, 100);
+        host.run(8);
+        CHECK(bytesOf(host.fromOutlet) == Bytes { { 0x92, 62, 100 } });
+        CHECK(framesOf(host.fromOutlet) == std::vector<uint64_t> { f });
+        CHECK(host.stats().outlets_idle == 0);
+        CHECK(host.stats().outlet_missed == 1500);
+        CHECK(clockwork_midi_outlet_counts(host.outlet).late == 0);
+    }
+}
+
+TEST_CASE("midi outlet: of what it held as it went idle, what is due goes and what is for later comes out at its time", "[embed][midi][outlet]") {
+    OutletHost host(on({ 3 }));
+    const uint64_t later = host.rendered + 64u * static_cast<uint64_t>(kPastIdle + 100);
+    host.sendAt(host.rendered + 200, 0x92, 60, 100);
+    host.sendAt(later, 0x92, 61, 100);
+    host.send(midiOut("note_on", "daw", { 3, 62, 100 }));
+    host.run(kPastIdle, false);
+    host.run(200);
+    CHECK(bytesOf(host.fromOutlet) == Bytes { { 0x92, 61, 100 } });
+    CHECK(framesOf(host.fromOutlet) == std::vector<uint64_t> { later });
+    CHECK(clockwork_midi_outlet_counts(host.outlet).missed == 2);
+    CHECK(clockwork_midi_outlet_counts(host.outlet).late == 0);
+}
+
+TEST_CASE("midi outlet: one whose host says it is idle misses what is sent from then until its next render", "[embed][midi][outlet]") {
+    OutletHost host(on({ 3 }));
+    host.sendAt(host.rendered + 100, 0x92, 60, 100);
+    host.run(8);
+    clockwork_midi_outlet_idle(host.outlet);
+    host.sendAt(host.rendered + 100, 0x92, 61, 100);
+    host.run(4, false);
+    CHECK(host.stats().outlet_missed == 1);
+    CHECK(host.stats().outlets_idle == 1);
+    host.fromOutlet.clear();
+    host.run(8);
+    CHECK(bytesOf(host.fromOutlet) == Bytes { { 0x82, 60, 0 } });
+    host.sendAt(host.rendered + 100, 0x92, 62, 100);
+    host.run(8);
+    CHECK(bytesOf(host.fromOutlet) == Bytes { { 0x82, 60, 0 }, { 0x92, 62, 100 } });
+    CHECK(host.stats().outlets_idle == 0);
+}
+
+TEST_CASE("midi outlet: one rendered a little behind the engines is not idle, and sends all it was sent", "[embed][midi][outlet]") {
+    OutletHost host(on({ 3 }));
+    for (int i = 0; i < 20; ++i) {
+        host.sendAt(host.rendered + 100, 0x92, static_cast<uint8_t>(40 + i), 100);
+        host.run(10, false);
+    }
+    CHECK(host.stats().outlets_idle == 0);
+    host.run(8);
+    CHECK(host.fromOutlet.size() == 20);
+    CHECK(clockwork_midi_outlet_counts(host.outlet).missed == 0);
+    CHECK(clockwork_midi_outlet_counts(host.outlet).late == 20);
+}
+
+TEST_CASE("midi outlet: after it was idle it ends every note it left sounding, once, and no other, however few a render takes", "[embed][midi][outlet]") {
+    OutletHost host(on({ 3, 4 }));
+    for (uint8_t n = 0; n < 100; ++n) host.sendAt(host.rendered + 100 + 64u * (n / 50u), 0x92, n, 100);
+    host.run(8);
+    // on channel 4, notes that have ended: by a note off, by a note on of velocity 0, and by All Notes Off
+    const auto send = [&host](const char* kind, int32_t a, int32_t b) { host.send(midiOut(kind, "daw", { 4, a, b })); host.run(1); };
+    send("note_on", 70, 100);
+    send("note_off", 70, 0);
+    send("note_on", 71, 100);
+    send("note_on", 71, 0);
+    send("note_on", 72, 100);
+    send("control_change", 123, 0);
+    REQUIRE(host.fromOutlet.size() == 106);
+    host.run(kPastIdle, false);
+    host.fromOutlet.clear();
+    host.run(12);   // this host takes 64 a render
+    Bytes ends;
+    for (uint8_t n = 0; n < 100; ++n) ends.push_back({ 0x82, n, 0 });
+    CHECK(bytesOf(host.fromOutlet) == ends);
+}
+
+TEST_CASE("midi outlet: a note whose note off was lost ends when that was due, and what is sent next comes out on its frame", "[embed][midi][outlet]") {
+    OutletHost host(on({ 3 }));
+    for (const uint8_t note : { uint8_t { 60 }, uint8_t { 61 } }) host.sendAt(host.rendered + 100, 0x92, note, 100);
+    host.run(8);
+    host.fromOutlet.clear();
+    // more than it holds, sent while it is rendered; the last of them is the note off of one of the two notes
+    const uint64_t due = host.rendered + 64 * 40;
+    for (int batch = 0; batch < 15; ++batch) {
+        for (int i = 0; i < 100; ++i) host.sendAt(due, 0xB2, 1, static_cast<uint8_t>(i));
+        host.run(1);
+    }
+    host.sendAt(due, 0x82, 60, 0);
+    host.run(1);
+    CHECK(clockwork_midi_outlet_counts(host.outlet).dropped == 477);
+    CHECK(host.stats().outlet_dropped == 477);
+    CHECK(host.fromOutlet.empty());
+    host.run(60);   // this host takes 64 a render
+    REQUIRE(host.fromOutlet.size() == 1025);
+    CHECK(bytesOf(host.fromOutlet).back() == Bytes::value_type { 0x82, 60, 0 });
+
+    host.fromOutlet.clear();
+    const uint64_t f = host.rendered + 200;
+    host.sendAt(f, 0x92, 62, 100);
+    host.run(8);
+    CHECK(bytesOf(host.fromOutlet) == Bytes { { 0x92, 62, 100 } });
+    CHECK(framesOf(host.fromOutlet) == std::vector<uint64_t> { f });
+}
+
+TEST_CASE("midi outlet: a note it held as it went idle ends when the note off it missed was due", "[embed][midi][outlet]") {
+    OutletHost host(on({ 3 }));
+    const uint64_t start = host.rendered + 64u * static_cast<uint64_t>(kPastIdle + 100), end = start + 64 * 20;
+    host.sendAt(start, 0x92, 60, 100);
+    host.run(kPastIdle, false);
+    host.sendAt(end, 0x82, 60, 0);
+    host.run(200);
+    CHECK(bytesOf(host.fromOutlet) == Bytes { { 0x92, 60, 100 }, { 0x82, 60, 0 } });
+    const std::vector<uint64_t> frames = framesOf(host.fromOutlet);
+    REQUIRE(frames.size() == 2);
+    CHECK(frames[0] == start);
+    CHECK(frames[1] >= end);
+    CHECK(frames[1] <= end + 2 * 64);
 }
 
 TEST_CASE("midi outlet: watched, it is told of every channel as each message's time comes, and unwatched of none", "[embed][midi][outlet]") {

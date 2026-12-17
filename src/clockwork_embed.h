@@ -332,6 +332,8 @@ typedef struct ClockworkEmbedMidiStats {
     uint64_t out_dropped;   /* sent with the store full */
     uint64_t out_late;      /* sent for a time that had passed */
     uint64_t outlet_dropped; /* copies for MIDI outlets lost because an outlet held too many */
+    uint64_t outlet_missed;  /* copies a MIDI outlet missed because it was idle */
+    uint32_t outlets_idle;   /* MIDI outlets with channels that were idle at this engine's last channel message */
 } ClockworkEmbedMidiStats;
 ClockworkStatus clockwork_embed_midi_ports(ClockworkEmbed* h, const char* in, const char* out);
 ClockworkStatus clockwork_embed_midi_in(ClockworkEmbed* h, const uint8_t* bytes, uint32_t length, uint32_t frame);
@@ -364,8 +366,11 @@ ClockworkStatus clockwork_embed_midi_stats(const ClockworkEmbed* h, ClockworkEmb
  * frame, up to `capacity`, and returns how many. More than `capacity` holds
  * come out at frame 0 of the next. A message whose time had passed comes out
  * at frame 0, and is counted late. No allocation, no lock.
- * counts: the messages that came out late, and the ones lost because the
- * outlet held too many (1024 not yet rendered), since it joined. Any thread.
+ * idle: the host says it has stopped rendering the outlet, until it next
+ * does (WHILE IT IS IDLE). Any thread, the audio thread too. No lock.
+ * counts: the messages that came out late, the ones lost because the outlet
+ * held too many (1024 not yet rendered), and the ones it missed while it was
+ * idle, since it joined. Any thread.
  * watch, seen: for a window that shows what is being sent. A watched outlet
  * is told of every channel message copied from the engines of its group, on
  * any channel. seen copies out the ones whose time its renders have reached
@@ -388,11 +393,25 @@ ClockworkStatus clockwork_embed_midi_stats(const ClockworkEmbed* h, ClockworkEmb
  * engine's close. The copies an outlet lost are counted for the engine too
  * (ClockworkEmbedMidiStats, outlet_dropped). An engine refuses a send whose
  * own timetag is for later than the block it meets it in; an outlet holds
- * its copy to that time. */
+ * its copy to that time.
+ *
+ * WHILE IT IS IDLE
+ * A host may stop rendering an outlet and go on rendering the engines of its
+ * group, and need not say so. An outlet is idle from when its host says so,
+ * or from when the group's clock is a second past its last render, until its
+ * next. It is sent no copies, and nor is its window: the ones on its channels
+ * are counted missed, for it and for the engine. The render that ends it sends
+ * a note off at frame 0 for each note the outlet had sent on and not off, and
+ * lets go of what it still held that is due, which is counted missed too.
+ * What it held for later comes out at its time.
+ * A note whose note off an outlet missed, or lost because it held too many,
+ * does not sound on: the outlet sends a note off for it once it has rendered
+ * the time of the one it did not get. */
 typedef struct ClockworkMidiOutlet ClockworkMidiOutlet;
 typedef struct ClockworkMidiOutletCounts {
     uint64_t late;
     uint64_t dropped;
+    uint64_t missed;
 } ClockworkMidiOutletCounts;
 ClockworkMidiOutlet* clockwork_midi_outlet_join(uint64_t clock_group, double sample_rate, double origin_ntp,
                                                 ClockworkStatus* status);
@@ -400,6 +419,7 @@ ClockworkStatus clockwork_midi_outlet_rate(ClockworkMidiOutlet* outlet, double s
 void     clockwork_midi_outlet_leave(ClockworkMidiOutlet* outlet);
 void     clockwork_midi_outlet_set_channels(ClockworkMidiOutlet* outlet, uint16_t channels);
 uint16_t clockwork_midi_outlet_channels(const ClockworkMidiOutlet* outlet);
+void     clockwork_midi_outlet_idle(ClockworkMidiOutlet* outlet);
 uint32_t clockwork_midi_outlet_render(ClockworkMidiOutlet* outlet, double stamp_seconds, uint32_t frames,
                                       ClockworkEmbedMidi* events, uint32_t capacity);
 ClockworkMidiOutletCounts clockwork_midi_outlet_counts(const ClockworkMidiOutlet* outlet);

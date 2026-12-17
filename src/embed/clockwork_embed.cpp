@@ -421,13 +421,15 @@ void clockwork_midi_outlet_set_channels(ClockworkMidiOutlet* outlet, uint16_t ch
 uint16_t clockwork_midi_outlet_channels(const ClockworkMidiOutlet* outlet) {
     return outlet ? outlet->channels.load(std::memory_order_relaxed) : 0;
 }
+void clockwork_midi_outlet_idle(ClockworkMidiOutlet* outlet) { clockwork::midi_outlet::idle(outlet); }
 uint32_t clockwork_midi_outlet_render(ClockworkMidiOutlet* outlet, double stamp_seconds, uint32_t frames,
                                       ClockworkEmbedMidi* events, uint32_t capacity) {
     return clockwork::midi_outlet::render(outlet, stamp_seconds, frames, events, events ? capacity : 0u);
 }
 ClockworkMidiOutletCounts clockwork_midi_outlet_counts(const ClockworkMidiOutlet* outlet) {
-    if (!outlet) return { 0, 0 };
-    return { outlet->late.load(std::memory_order_relaxed), outlet->dropped.load(std::memory_order_relaxed) };
+    if (!outlet) return { 0, 0, 0 };
+    return { outlet->late.load(std::memory_order_relaxed), outlet->dropped.load(std::memory_order_relaxed),
+             outlet->missed.load(std::memory_order_relaxed) };
 }
 void clockwork_midi_outlet_watch(ClockworkMidiOutlet* outlet, int watched) { clockwork::midi_outlet::watch(outlet, watched != 0); }
 uint32_t clockwork_midi_outlet_seen(ClockworkMidiOutlet* outlet, ClockworkEmbedMidi* seen, uint32_t capacity) {
@@ -654,6 +656,8 @@ ClockworkStatus clockwork_embed_midi_stats(const ClockworkEmbed* h, ClockworkEmb
     stats->out_dropped = core.out_dropped + h->midiOutDropped;
     stats->out_late    = core.out_late;
     stats->outlet_dropped = clockwork::midi_outlet::senderDropped(h->midiSender);
+    stats->outlet_missed  = clockwork::midi_outlet::senderMissed(h->midiSender);
+    stats->outlets_idle   = clockwork::midi_outlet::senderIdle(h->midiSender);
     return CLOCKWORK_OK;
 }
 

@@ -204,6 +204,19 @@ message, for a display of what is being sent. The outlets of a process are
 kept by one binary: two binaries of a plugin (its formats) do not yet hand
 over to each other.
 
+An engine its host does not render stands still, since its time is the frames
+it has rendered. The engines that send to an outlet do not stand still with it:
+a host may stop rendering the outlet alone (its track switched off, or a plugin
+the host takes to have nothing to do) and need not say so. So an outlet can be
+idle: from when its host says so (`clockwork_midi_outlet_idle`), or from when
+the group's clock is a second past its last render, until its next. An idle
+outlet is sent nothing, and what it misses is counted, for it and for the
+engine (`ClockworkEmbedMidiStats`, with how many outlets are idle, for a host
+to show). The render that ends it ends the notes the outlet left sounding,
+lets go of what it still held that is due, and goes on from there. Nor does a
+note sound on when an outlet holds all it can and its note off is lost: the
+outlet ends it when that was due.
+
 Measured in Ableton Live 12 (2026-12-03): it hands a plugin no stamp it can
 use while stopped, calls every instance for a cycle within microseconds of
 each other on different threads, and its cycles come anything from 0.3 to

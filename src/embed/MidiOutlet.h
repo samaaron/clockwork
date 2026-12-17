@@ -29,13 +29,30 @@
  * later than the block it meets it in, and an outlet holds its copy to that
  * time.
  *
+ * An outlet is IDLE while its host does not render it. A sender's clock counts
+ * the frames its own host renders, so a host that stops rendering the outlet
+ * alone does not stop the senders, and what they went on sending would pile up
+ * in it. So an idle outlet is sent nothing, and what it misses is counted. It
+ * is idle from when its host says so (`idle`), or from when its group's clock
+ * is kIdleAfter past its last render, as a host need not say so; and until its
+ * next render. That one ends the notes the outlet left sounding, since their
+ * note offs may be among what it missed, and lets go of what it still holds
+ * that is due, as clockwork_ingress_mark_stale does for an engine: what is for
+ * later comes out at its time.
+ *
+ * An outlet holds kHeld messages. One sent while it holds that many is lost,
+ * and counted. A note does not sound on because its note off was lost, or was
+ * missed while the outlet was idle: the outlet ends the note itself, once it
+ * has rendered the time the note off was for.
+ *
  * A WATCHED outlet is also told of every channel message the senders of its
  * group hand over, on any channel, and gives them as their times come
  * (clockwork_midi_outlet_seen): for a window that shows what is being sent.
  *
  * THREADS. An outlet's render is its host's audio thread's alone: it takes
- * no lock and allocates nothing. Everything else is any thread but that one,
- * and takes the table's lock for a few instructions. A client's send takes
+ * no lock and allocates nothing, and nor does `idle`, which is any thread's.
+ * Everything else is any thread but the audio thread, and takes the table's
+ * lock for a few instructions. A client's send takes
  * it only for a message that may be a MIDI send or a flush, and only while
  * the process has an outlet.
  *
@@ -49,6 +66,7 @@
 
 #include "client_send_tap.h"
 #include "clock/timetag.h"
+#include "embed/ClockGroup.h"
 #include "clockwork_prefix.h"
 #include "host/osc_reader.h"
 #include "midi_wire.h"
@@ -56,10 +74,12 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <vector>
@@ -70,9 +90,13 @@ namespace clockwork::midi_outlet {
 // their way from the senders to its render, the most its render holds for
 // their times, and the most it keeps for clockwork_midi_outlet_seen.
 constexpr uint32_t kSenders = 64;
-constexpr uint32_t kRing    = 1024;
-constexpr uint32_t kStore   = 1024;
+constexpr uint32_t kHeld    = 1024;
 constexpr size_t   kSeen    = 2048;
+
+// How far the group's clock goes past an outlet's last render, in seconds,
+// before the outlet is idle without its host having said so. It is more than
+// a host renders some of its plugins ahead of others by.
+constexpr double kIdleAfter = 1.0;
 
 // A channel message on its way out, with the time it is for and who sent it.
 struct Held {
@@ -95,15 +119,32 @@ struct ClockworkMidiOutlet {
     std::atomic<uint16_t> channels { 0 };   // bit 0 is channel 1
 
     // From the senders to the render: written under the table's lock, one
-    // writer at a time, and read by the render alone.
-    std::array<Held, clockwork::midi_outlet::kRing> ring {};
-    std::atomic<uint32_t> written { 0 }, read { 0 };
+    // writer at a time, and read by the render alone. `written` counts what
+    // has gone in, and `left` what has come out or been let go of since: the
+    // outlet holds the difference, in the ring and the store.
+    std::array<Held, clockwork::midi_outlet::kHeld> ring {};
+    std::atomic<uint32_t> written { 0 }, left { 0 };
 
-    // The render's alone: what it holds, in time order.
-    std::array<Held, clockwork::midi_outlet::kStore> store {};
+    // The render's alone: how far it has read the ring, and what it has taken
+    // from it, in time order.
+    uint32_t read = 0;
+    std::array<Held, clockwork::midi_outlet::kHeld> store {};
     uint32_t stored = 0;
 
-    std::atomic<uint64_t> late { 0 }, dropped { 0 };
+    // Sets of notes, a bit each, 128 to a channel. The render's: the ones it
+    // has sent on and not off, and of those the ones it is to end itself. The
+    // senders': the ones whose note offs did not reach it, and the time of the
+    // latest of those note offs (0: none).
+    std::array<uint64_t, 32> sounding {}, ending {};
+    std::array<std::atomic<uint64_t>, 32> unended {};
+    std::atomic<double> unendedAt { 0.0 };
+
+    std::atomic<uint64_t> late { 0 }, dropped { 0 }, missed { 0 };
+
+    // Its group's clock, and the time on it that its last render ended, or
+    // that it joined. 0: its host has said since that it is idle.
+    std::shared_ptr<clockwork::ClockGroup> clock;
+    std::atomic<double> ran { 0.0 };
 
     // For a window (clockwork_midi_outlet_watch). `reached`: the time its
     // renders have got to, which is the time a message must be before to
@@ -115,16 +156,57 @@ struct ClockworkMidiOutlet {
 
     bool join(ClockworkStatus* status) {
         member = clockwork_clock_member_join(group, rate, origin, status);
-        return member != nullptr;
+        if (!member) return false;
+        clock = clockwork::ClockGroup::of(group);   // open already: the member holds it
+        ran.store(clockwork_clock_member_time(member, 0), std::memory_order_relaxed);
+        return true;
     }
 
-    // Under the table's lock. False: it holds all it can, and the message is lost.
+    // Whether it is idle when its group's clock is at `now`.
+    bool idleAt(double now) const {
+        const double last = ran.load(std::memory_order_relaxed);
+        return last == 0.0 || now - last > clockwork::midi_outlet::kIdleAfter;
+    }
+
+    // The notes a channel message ends, as `end(index, bits)` of a set.
+    template <typename End>
+    static void ends(const uint8_t* bytes, End end) {
+        const size_t  channel = (bytes[0] & 0x0Fu) * 2u;
+        const uint8_t kind    = bytes[0] & 0xF0u;
+        if (kind == 0x80 || (kind == 0x90 && bytes[2] == 0)) {
+            end(channel + bytes[1] / 64u, uint64_t { 1 } << (bytes[1] % 64u));
+        } else if (kind == 0xB0 && (bytes[1] == 120 || bytes[1] >= 123)) {
+            // All Sound Off, and All Notes Off with the mode messages that are one too
+            end(channel, ~uint64_t { 0 });
+            end(channel + 1, ~uint64_t { 0 });
+        }
+    }
+
+    // The render's: keep `sounding` with a channel message as it is sent.
+    void sounds(const uint8_t* bytes) {
+        if ((bytes[0] & 0xF0u) == 0x90 && bytes[2] != 0)
+            sounding[(bytes[0] & 0x0Fu) * 2u + bytes[1] / 64u] |= uint64_t { 1 } << (bytes[1] % 64u);
+        else
+            ends(bytes, [this](size_t i, uint64_t notes) { sounding[i] &= ~notes; });
+    }
+
+    // Under the table's lock. False: it holds all it can.
     bool push(const Held& held) {
         const uint32_t at = written.load(std::memory_order_relaxed);
-        if (at - read.load(std::memory_order_acquire) == clockwork::midi_outlet::kRing) return false;
-        ring[at % clockwork::midi_outlet::kRing] = held;
+        if (at - left.load(std::memory_order_acquire) == clockwork::midi_outlet::kHeld) return false;
+        ring[at % clockwork::midi_outlet::kHeld] = held;
         written.store(at + 1, std::memory_order_release);
         return true;
+    }
+
+    // Under the table's lock: a message does not reach it, the group's clock
+    // being at `now`. The notes it would have ended are the render's to end.
+    void lose(const Held& held, double now) {
+        ends(held.bytes, [&](size_t i, uint64_t notes) {
+            unended[i].fetch_or(notes, std::memory_order_relaxed);
+            const double at = held.time == 0.0 ? now : held.time;
+            if (at > unendedAt.load(std::memory_order_relaxed)) unendedAt.store(at, std::memory_order_release);
+        });
     }
 };
 
@@ -151,6 +233,10 @@ struct Table {
     // The copies of each sender's messages that were lost because an outlet
     // held all it could.
     std::array<std::atomic<uint64_t>, kSenders> dropped {};
+    // The ones an outlet missed because it was idle, and how many outlets of
+    // its group, of those with channels, were idle at its last channel message.
+    std::array<std::atomic<uint64_t>, kSenders> missed {};
+    std::array<std::atomic<uint32_t>, kSenders> idle {};
 };
 
 inline Table& table() {
@@ -212,55 +298,95 @@ inline ClockworkStatus rate(ClockworkMidiOutlet* outlet, double rate) {
 inline uint32_t render(ClockworkMidiOutlet* outlet, double stamp, uint32_t frames, ClockworkEmbedMidi* events, uint32_t capacity) {
     if (!outlet || !outlet->member || frames == 0) return 0;
     Table& t = table();
+    // The time of this render's first frame, on the clock the engines keep.
+    // 0: the outlet is finding its place on that clock, and what it has been
+    // sent waits for the next render.
+    const double first = clockwork_clock_member_render(outlet->member, stamp, frames);
+    if (first == 0.0) return 0;
+    // The frame of this render nearest to a message's time, as the engine finds
+    // the frame of one for its host's own port (clockwork_host_midi_out_route).
+    // Below 0 its time has passed. One for now is for the first frame.
+    const auto frameOf = [first, rate = outlet->rate](const Held& held) {
+        return held.time == 0.0 ? 0.0 : std::floor((held.time - first) * rate + 0.5);
+    };
+
+    // Whether a message is to be let go of: its sender has stopped since, or
+    // the outlet has been idle and it is due.
+    const bool woken = outlet->idleAt(first);
+    const auto gone = [&](const Held& held) {
+        if (!current(t, held)) return true;
+        if (!woken || (held.time != 0.0 && frameOf(held) >= 0.0)) return false;
+        outlet->missed.fetch_add(1, std::memory_order_relaxed);
+        t.missed[held.sender].fetch_add(1, std::memory_order_relaxed);
+        return true;
+    };
+    if (woken) {
+        outlet->ending = outlet->sounding;
+        const auto store = outlet->store.begin();
+        outlet->stored = static_cast<uint32_t>(std::remove_if(store, store + outlet->stored, gone) - store);
+    }
+
     // What the senders have handed over since the last render, each put in
     // its place by its time: after the ones for the same time, so that what
     // was sent first comes out first.
     const uint32_t written = outlet->written.load(std::memory_order_acquire);
-    for (uint32_t at = outlet->read.load(std::memory_order_relaxed); at != written; ++at) {
-        const Held& held = outlet->ring[at % kRing];
-        if (!current(t, held)) continue;
-        if (outlet->stored == kStore) {
-            outlet->dropped.fetch_add(1, std::memory_order_relaxed);
-            t.dropped[held.sender].fetch_add(1, std::memory_order_relaxed);
-            continue;
-        }
+    for (; outlet->read != written; ++outlet->read) {
+        const Held& held = outlet->ring[outlet->read % kHeld];
+        if (gone(held)) continue;
         uint32_t place = outlet->stored;
         while (place > 0 && outlet->store[place - 1].time > held.time) --place;
         std::memmove(&outlet->store[place + 1], &outlet->store[place], sizeof(Held) * (outlet->stored - place));
         outlet->store[place] = held;
         ++outlet->stored;
     }
-    outlet->read.store(written, std::memory_order_release);
 
-    // The time of this render's first frame, on the clock the engines keep.
-    // 0: the outlet is finding its place on that clock, and what it holds
-    // waits for the next render.
-    const double first = clockwork_clock_member_render(outlet->member, stamp, frames);
-    if (first == 0.0) return 0;
+    outlet->ran.store(first + static_cast<double>(frames) / outlet->rate, std::memory_order_relaxed);
     // A message comes out in this render when its nearest frame is one of
     // the render's (below).
-    outlet->reached.store(first + (static_cast<double>(frames) - 0.5) / outlet->rate, std::memory_order_relaxed);
+    const double reached = first + (static_cast<double>(frames) - 0.5) / outlet->rate;
+    outlet->reached.store(reached, std::memory_order_relaxed);
 
     uint32_t taken = 0, out = 0;
+    // The notes it is to end itself end before anything else comes out, over
+    // as many renders as that takes.
+    for (size_t i = 0; i < outlet->ending.size(); ++i)
+        for (uint64_t& notes = outlet->ending[i]; notes != 0 && out < capacity; notes &= notes - 1) {
+            const size_t note = (i % 2) * 64 + static_cast<size_t>(std::countr_zero(notes));
+            ClockworkEmbedMidi& e = events[out++];
+            e = { 0, { static_cast<uint8_t>(0x80 | (i / 2)), static_cast<uint8_t>(note), 0 }, 3 };
+            outlet->sounds(e.bytes);
+        }
     for (; taken < outlet->stored && out < capacity; ++taken) {
         const Held& held = outlet->store[taken];
         if (!current(t, held)) continue;
-        // The nearest frame to its time, as the engine finds the frame of a
-        // message for its host's own port (clockwork_host_midi_out_route). A
-        // time a hair before the next render's first frame is that frame,
+        // A time a hair before the next render's first frame is that frame,
         // and waits for it.
-        // One for now is for this render's first frame.
-        const double nearest = held.time == 0.0 ? 0.0 : std::floor((held.time - first) * outlet->rate + 0.5);
-        if (nearest >= static_cast<double>(frames)) break;
-        if (nearest < 0.0) outlet->late.fetch_add(1, std::memory_order_relaxed);
+        const double frame = frameOf(held);
+        if (frame >= static_cast<double>(frames)) break;
+        if (frame < 0.0) outlet->late.fetch_add(1, std::memory_order_relaxed);
         ClockworkEmbedMidi& e = events[out++];
-        e.frame = nearest < 0.0 ? 0u : static_cast<uint32_t>(nearest);
+        e.frame = frame < 0.0 ? 0u : static_cast<uint32_t>(frame);
         std::memcpy(e.bytes, held.bytes, sizeof e.bytes);
         e.length = held.length;
+        outlet->sounds(held.bytes);
     }
     outlet->stored -= taken;
     std::memmove(&outlet->store[0], &outlet->store[taken], sizeof(Held) * outlet->stored);
+    outlet->left.store(outlet->read - outlet->stored, std::memory_order_release);
+
+    // With all that was due out, and the time of the note offs that did not
+    // reach it past, the notes they were for that still sound are its to end,
+    // from the next render.
+    double at = outlet->unendedAt.load(std::memory_order_acquire);
+    if (out < capacity && at != 0.0 && at < reached && outlet->unendedAt.compare_exchange_strong(at, 0.0))
+        for (size_t i = 0; i < outlet->ending.size(); ++i)
+            outlet->ending[i] |= outlet->unended[i].exchange(0, std::memory_order_relaxed) & outlet->sounding[i];
     return out;
+}
+
+// The host has stopped rendering it, until it next does. Any thread.
+inline void idle(ClockworkMidiOutlet* outlet) {
+    if (outlet) outlet->ran.store(0.0, std::memory_order_relaxed);
 }
 
 inline void watch(ClockworkMidiOutlet* outlet, bool watched) {
@@ -306,6 +432,8 @@ inline int senderJoin(uint64_t group, const void* base) {
         if (!t.senders[i].taken) {
             t.senders[i] = Sender { true, group, base, {} };
             t.dropped[i].store(0, std::memory_order_relaxed);
+            t.missed[i].store(0, std::memory_order_relaxed);
+            t.idle[i].store(0, std::memory_order_relaxed);
             // From the first there is, a client's send is read (`sent`).
             clientSendTap().store(&sent, std::memory_order_release);
             return static_cast<int>(i);
@@ -341,6 +469,21 @@ inline uint64_t senderDropped(int place) {
     return place < 0 ? 0u : table().dropped[static_cast<uint32_t>(place)].load(std::memory_order_relaxed);
 }
 
+inline uint64_t senderMissed(int place) {
+    return place < 0 ? 0u : table().missed[static_cast<uint32_t>(place)].load(std::memory_order_relaxed);
+}
+
+inline uint32_t senderIdle(int place) {
+    return place < 0 ? 0u : table().idle[static_cast<uint32_t>(place)].load(std::memory_order_relaxed);
+}
+
+// The time a group's clock has got to: the end of its latest cycle. 0: no
+// clock is running.
+inline double timeOf(const ClockGroup& clock) {
+    ClockGroup::Block latest;
+    return clock.latest(latest) ? latest.epoch + static_cast<double>(latest.position + latest.frames) / latest.rate : 0.0;
+}
+
 // Under the table's lock: a channel message of the sender at `place`, for
 // `time` (0: now), to the outlets of its group that send its channel, and to
 // the ones that are watched.
@@ -352,17 +495,31 @@ inline void hand(Table& t, uint32_t place, double time, const uint8_t* bytes, ui
     held.sender = static_cast<uint8_t>(place);
     std::memcpy(held.bytes, bytes, length);
     held.length = static_cast<uint8_t>(length);
+    uint32_t idle = 0;
     for (ClockworkMidiOutlet* outlet : t.outlets) {
         if (outlet->group != t.senders[place].group) continue;
-        if ((outlet->channels.load(std::memory_order_relaxed) & channel) && !outlet->push(held)) {
+        const uint16_t channels = outlet->channels.load(std::memory_order_relaxed);
+        const double now = timeOf(*outlet->clock);
+        if (outlet->idleAt(now)) {
+            if (channels) ++idle;
+            if (channels & channel) {
+                outlet->missed.fetch_add(1, std::memory_order_relaxed);
+                t.missed[place].fetch_add(1, std::memory_order_relaxed);
+                outlet->lose(held, now);
+            }
+            continue;
+        }
+        if ((channels & channel) && !outlet->push(held)) {
             outlet->dropped.fetch_add(1, std::memory_order_relaxed);
             t.dropped[place].fetch_add(1, std::memory_order_relaxed);
+            outlet->lose(held, now);
         }
         if (outlet->watched.load(std::memory_order_relaxed)) {
             if (outlet->seen.size() == kSeen) outlet->seen.erase(outlet->seen.begin());
             outlet->seen.push_back(held);
         }
     }
+    t.idle[place].store(idle, std::memory_order_relaxed);
 }
 
 // The sender whose arena is `base`, under the table's lock: its place, or -1.

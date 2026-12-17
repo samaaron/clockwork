@@ -114,7 +114,8 @@ fn every_struct_is_the_header_s_size_and_every_field_is_at_the_header_s_offset()
         input_channels, output_channels, output_latency_frames, input_latency_frames,
     });
     expect!(mine, ClockworkEmbedMidi { frame, bytes, length });
-    expect!(mine, ClockworkEmbedMidiStats { struct_bytes, in_dropped, out_dropped, out_late });
+    expect!(mine, ClockworkEmbedMidiStats { struct_bytes, in_dropped, out_dropped, out_late, outlet_dropped, outlet_missed, outlets_idle });
+    expect!(mine, ClockworkMidiOutletCounts { late, dropped, missed });
     expect!(mine, ClockworkArenaAreaEntry { area, space, base_lo, base_hi, bytes_lo, bytes_hi });
     expect!(mine, ClockworkArenaEntry { id, offset, bytes, owner, audience, cadence, tier, lifetime, geom });
     expect!(mine, ClockworkArenaHeader {

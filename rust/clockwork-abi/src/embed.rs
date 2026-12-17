@@ -26,12 +26,14 @@ pub struct ClockworkMidiOutlet {
     _private: [u8; 0],
 }
 
-/// An outlet's messages that came out after their time, and the ones lost because it held too many.
+/// An outlet's messages that came out after their time, the ones lost because it held too many, and the ones it
+/// missed while it was idle.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ClockworkMidiOutletCounts {
     pub late: u64,
     pub dropped: u64,
+    pub missed: u64,
 }
 
 #[repr(C)]
@@ -169,12 +171,24 @@ pub struct ClockworkEmbedMidiStats {
     pub out_late: u64,
     /// Copies for MIDI outlets lost because an outlet held too many.
     pub outlet_dropped: u64,
+    /// Copies a MIDI outlet missed because it was idle.
+    pub outlet_missed: u64,
+    /// MIDI outlets with channels that were idle at this engine's last channel message.
+    pub outlets_idle: u32,
 }
 
 impl ClockworkEmbedMidiStats {
     /// Every count zero, and `struct_bytes` set.
     pub const fn new() -> Self {
-        Self { struct_bytes: core::mem::size_of::<Self>() as u32, in_dropped: 0, out_dropped: 0, out_late: 0, outlet_dropped: 0 }
+        Self {
+            struct_bytes: core::mem::size_of::<Self>() as u32,
+            in_dropped: 0,
+            out_dropped: 0,
+            out_late: 0,
+            outlet_dropped: 0,
+            outlet_missed: 0,
+            outlets_idle: 0,
+        }
     }
 }
 
@@ -275,6 +289,9 @@ unsafe extern "C" {
     /// The channels it sends: bit 0 is channel 1.
     pub fn clockwork_midi_outlet_set_channels(outlet: *mut ClockworkMidiOutlet, channels: u16);
     pub fn clockwork_midi_outlet_channels(outlet: *const ClockworkMidiOutlet) -> u16;
+    /// The host says it has stopped rendering the outlet, until it next does: an idle outlet is sent no copies. Any
+    /// thread. One whose host stops without saying so is idle after a second of the group's clock.
+    pub fn clockwork_midi_outlet_idle(outlet: *mut ClockworkMidiOutlet);
     pub fn clockwork_midi_outlet_render(outlet: *mut ClockworkMidiOutlet, stamp_seconds: f64, frames: u32, events: *mut ClockworkEmbedMidi, capacity: u32) -> u32;
     pub fn clockwork_midi_outlet_counts(outlet: *const ClockworkMidiOutlet) -> ClockworkMidiOutletCounts;
     /// Watched, an outlet is told of every channel message copied from its group's engines, and seen gives the ones
