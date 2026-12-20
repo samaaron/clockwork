@@ -62,6 +62,11 @@ target_include_directories(clockwork_plugin_clap PUBLIC "${CLOCKWORK_SRC}" "${CL
 target_link_libraries(clockwork_plugin_clap
     PRIVATE clap
     PUBLIC  ${CMAKE_DL_LIBS})
+# macOS: a CLAP is a bundle, and CFBundle is what reads which binary in it to
+# load. PUBLIC for the same reason libdl is.
+if(APPLE)
+    target_link_libraries(clockwork_plugin_clap PUBLIC "-framework CoreFoundation")
+endif()
 # PUBLIC: plugin_host.cpp compiles its CLAP branch only when this is set.
 target_compile_definitions(clockwork_plugin_clap PUBLIC CLOCKWORK_PLUGIN_CLAP=1)
 set_target_properties(clockwork_plugin_clap PROPERTIES POSITION_INDEPENDENT_CODE ON)

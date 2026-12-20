@@ -67,6 +67,11 @@
 
 #include <clap/clap.h>
 
+#if defined(__APPLE__)
+#  include <CoreFoundation/CoreFoundation.h>
+#  include <sys/stat.h>
+#endif
+
 #include <atomic>
 #include <cmath>
 #include <cstring>
@@ -107,6 +112,52 @@ struct SuspendRtGuard {
 
 /* ── DSO handling ─────────────────────────────────────────────────────────── */
 
+#if defined(__APPLE__)
+// An installed CLAP on macOS is a bundle: Name.clap is a folder, and the
+// binary is Contents/MacOS/<executable>. dlopen takes a file, so hand it the
+// folder and it refuses a perfectly good plugin. The executable is the one
+// Info.plist names (CFBundleExecutable), which is the vendor's to choose and
+// need not match the folder; a bundle with no Info.plist is taken to hold a
+// binary of its own name. Empty when `path` is not a folder — a bare .clap
+// file, which is what a build tree holds — or holds no such binary.
+//
+// Only the binary's path changes. entry->init() is still given the bundle,
+// which is what CLAP says it takes on macOS and where a plugin looks for its
+// resources.
+std::string bundle_binary(const char* path) {
+    struct stat st {};
+    if (::stat(path, &st) != 0 || !S_ISDIR(st.st_mode)) return {};
+
+    std::string found;
+    if (CFURLRef url = CFURLCreateFromFileSystemRepresentation(
+            nullptr, reinterpret_cast<const UInt8*>(path),
+            static_cast<CFIndex>(std::strlen(path)), true)) {
+        if (CFBundleRef bundle = CFBundleCreate(nullptr, url)) {
+            if (CFURLRef exe = CFBundleCopyExecutableURL(bundle)) {
+                char buf[4096];
+                if (CFURLGetFileSystemRepresentation(exe, true, reinterpret_cast<UInt8*>(buf),
+                                                     sizeof(buf)))
+                    found = buf;
+                CFRelease(exe);
+            }
+            CFRelease(bundle);
+        }
+        CFRelease(url);
+    }
+    if (!found.empty()) return found;
+
+    std::string dir(path);
+    while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
+    const size_t slash = dir.find_last_of('/');
+    std::string stem = slash == std::string::npos ? dir : dir.substr(slash + 1);
+    const size_t dot = stem.find_last_of('.');
+    if (dot != std::string::npos && dot > 0) stem.resize(dot);
+    const std::string guess = dir + "/Contents/MacOS/" + stem;
+    if (::stat(guess.c_str(), &st) == 0 && S_ISREG(st.st_mode)) return guess;
+    return {};
+}
+#endif
+
 void* dso_open(const char* path) {
 #if defined(_WIN32)
     // The path is UTF-8 off the wire, so the wide entry point. ALTERED_SEARCH_PATH
@@ -125,6 +176,10 @@ void* dso_open(const char* path) {
     ::SetLastError(err);
     return h;
 #else
+#  if defined(__APPLE__)
+    const std::string binary = bundle_binary(path);
+    if (!binary.empty()) return ::dlopen(binary.c_str(), RTLD_LOCAL | RTLD_NOW);
+#  endif
     return ::dlopen(path, RTLD_LOCAL | RTLD_NOW);
 #endif
 }

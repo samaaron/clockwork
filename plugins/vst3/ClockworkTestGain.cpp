@@ -111,12 +111,27 @@ struct LastContext {
     int32  timeSigNumerator = 0, timeSigDenominator = 0;
 } gLastContext;
 
+// ClockworkTestGainDeferState, below: stand in for a plugin whose state lands late.
+// Plenty of real ones do this — a synth that, while audio is running, queues a
+// loaded patch for its audio thread to apply at the top of the next block, and
+// whose controller answers setComponentState from what the processor holds
+// rather than from the bytes it is handed. A host that primes the controller
+// straight after setState reads the OLD values from such a plugin, and is told
+// nothing when the new ones land.
+std::atomic<bool> gDeferState {false};
+class GainProcessor;
+GainProcessor* gLastProcessor = nullptr;
+
 // ── The processor ────────────────────────────────────────────────────────────
 class GainProcessor : public IComponent,
                       public IAudioProcessor,
                       public IConnectionPoint
 {
 public:
+    GainProcessor () { gLastProcessor = this; }
+    virtual ~GainProcessor () { if (gLastProcessor == this) gLastProcessor = nullptr; }
+    double liveGain () const { return mGain.load (std::memory_order_relaxed); }
+
     // ── FUnknown ─────────────────────────────────────────────────────────────
     tresult PLUGIN_API queryInterface (const TUID iid, void** obj) override
     {
@@ -211,6 +226,12 @@ public:
         std::memcpy (&v, raw, 8);      // little-endian host; see file header
         if (!(v >= kGainMin && v <= kGainMax))
             return kResultFalse;
+        if (gDeferState.load (std::memory_order_relaxed)) {
+            // Accepted now, applied by the next block. See gDeferState.
+            mPendingGain.store (v, std::memory_order_relaxed);
+            mHasPending.store (true, std::memory_order_release);
+            return kResultOk;
+        }
         mGain.store (v, std::memory_order_relaxed);
         return kResultOk;
     }
@@ -298,6 +319,9 @@ public:
             gLastContext.timeSigNumerator   = c->timeSigNumerator;
             gLastContext.timeSigDenominator = c->timeSigDenominator;
         }
+        if (mHasPending.exchange (false, std::memory_order_acquire))
+            mGain.store (mPendingGain.load (std::memory_order_relaxed), std::memory_order_relaxed);
+
         const int32 n = data.numSamples;
         if (n <= 0)
             return kResultOk;
@@ -353,6 +377,8 @@ public:
 private:
     std::atomic<int32> mRefCount {1};
     std::atomic<double> mGain {kGainDefault};
+    std::atomic<double> mPendingGain {kGainDefault};   // a deferred setState; see gDeferState
+    std::atomic<bool>   mHasPending {false};
     ProcessSetup mSetup {kRealtime, kSample32, 0, 48000.0};
     bool mActive = false, mProcessing = false;
     bool mInBusActive = true, mOutBusActive = true;
@@ -406,6 +432,11 @@ public:
     {
         if (!state)
             return kResultFalse;
+        if (gDeferState.load (std::memory_order_relaxed) && gLastProcessor) {
+            // What the processor holds now, whatever the bytes say. See gDeferState.
+            mNorm = plainToNorm (gLastProcessor->liveGain ());
+            return kResultOk;
+        }
         uint8_t raw[8];
         int32 got = 0;
         if (state->read (raw, 8, &got) != kResultOk || got != 8)
@@ -666,6 +697,14 @@ CLOCKWORK_TESTGAIN_EXPORT bool ClockworkTestGainTurn (double plain)
         return false;
     gLastController->turn (plainToNorm (plain));
     return true;
+}
+
+// Not VST3: a test boundary. While on, a loaded state is applied by the next
+// block and not by setState, and the controller is primed from what the
+// processor holds at that moment. See gDeferState.
+CLOCKWORK_TESTGAIN_EXPORT void ClockworkTestGainDeferState (bool on)
+{
+    gDeferState.store (on, std::memory_order_relaxed);
 }
 
 // Not VST3: a test boundary. The musical-time fields of the ProcessContext the

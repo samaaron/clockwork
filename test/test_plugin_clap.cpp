@@ -39,6 +39,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -134,6 +135,86 @@ TEST_CASE("clap: opening and closing", "[plugin][clap]") {
     CHECK(err == nullptr);
     CHECK(clap_host::latency(o.p) == 0u);
 }
+
+#if defined(__APPLE__)
+namespace {
+
+// A CLAP as macOS installs one: a bundle folder, the binary inside it at
+// Contents/MacOS/<executable>. `plist_executable` is what Info.plist names as
+// the binary; empty writes no Info.plist, and the binary takes the bundle's
+// own name. The caller removes the returned folder's parent.
+std::filesystem::path makeClapBundle(const char* bundle_stem, const char* plist_executable) {
+    namespace fs = std::filesystem;
+    static int seq = 0;
+    const fs::path root = fs::temp_directory_path()
+        / ("clockwork-clap-bundle-" + std::to_string(dsoTestPid()) + "-" + std::to_string(++seq));
+    const fs::path bundle = root / (std::string(bundle_stem) + ".clap");
+    const std::string exe = *plist_executable ? plist_executable : bundle_stem;
+    fs::create_directories(bundle / "Contents" / "MacOS");
+    fs::copy_file(kPluginPath, bundle / "Contents" / "MacOS" / exe);
+    if (*plist_executable) {
+        std::ofstream(bundle / "Contents" / "Info.plist")
+            << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+               "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+               "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+               "<plist version=\"1.0\"><dict>\n"
+               "<key>CFBundleExecutable</key><string>" << exe << "</string>\n"
+               "<key>CFBundleIdentifier</key><string>clockwork.clap.gain.test</string>\n"
+               "<key>CFBundlePackageType</key><string>BNDL</string>\n"
+               "</dict></plist>\n";
+    }
+    return bundle;
+}
+
+} // namespace
+
+// On macOS an installed CLAP is a bundle, and the path a scan is handed is the
+// bundle's folder, which dlopen refuses. The binary is the one Info.plist
+// names, which need not match the folder's name.
+TEST_CASE("clap: a macOS bundle scans and opens by its folder", "[plugin][clap]") {
+    const auto bundle = makeClapBundle("Bundled Gain", "gain-binary");
+    const std::string path = bundle.string();
+
+    PluginDesc descs[2]{};
+    REQUIRE(clap_host::scan(path.c_str(), descs, 2) == 1);
+    CHECK(std::string(descs[0].id) == "clockwork.clap.gain");
+
+    const char* err = "unset";
+    {
+        Opened o;
+        o.p = clap_host::open(path.c_str(), 0, kSampleRate, kMaxBlock, &err);
+        REQUIRE(o.p != nullptr);
+        CHECK(err == nullptr);
+
+        constexpr uint32_t kFrames = 16;
+        Buffers b(kFrames);
+        clap_host::process(o.p, b.in_ptrs.data(), 2, b.out_ptrs.data(), 2, kFrames, clockwork::Timetag());
+        CHECK(b.out_l[kFrames - 1] == b.in_l[kFrames - 1] * 0.5f);
+    }
+    std::filesystem::remove_all(bundle.parent_path());
+}
+
+TEST_CASE("clap: a macOS bundle with no Info.plist loads the binary of its own name",
+          "[plugin][clap]") {
+    const auto bundle = makeClapBundle("Plain Gain", "");
+    CHECK(clap_host::scan(bundle.string().c_str(), nullptr, 0) == 1);
+    std::filesystem::remove_all(bundle.parent_path());
+}
+
+TEST_CASE("clap: a folder named .clap with no binary in it is refused", "[plugin][clap]") {
+    namespace fs = std::filesystem;
+    const fs::path bundle = fs::temp_directory_path()
+        / ("clockwork-clap-empty-" + std::to_string(dsoTestPid()) + ".clap");
+    fs::create_directories(bundle / "Contents" / "MacOS");
+    CHECK(clap_host::scan(bundle.string().c_str(), nullptr, 0) == 0);
+
+    const char* err = nullptr;
+    CHECK(clap_host::open(bundle.string().c_str(), 0, kSampleRate, kMaxBlock, &err) == nullptr);
+    REQUIRE(err != nullptr);
+    CHECK(std::string(err).find(bundle.string()) != std::string::npos);
+    fs::remove_all(bundle);
+}
+#endif // __APPLE__
 
 TEST_CASE("clap: opening a path that is not there fails with a message", "[plugin][clap]") {
     const char* err = nullptr;

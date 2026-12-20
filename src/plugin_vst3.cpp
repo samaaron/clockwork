@@ -950,6 +950,20 @@ struct Instance {
 
     int64_t framesSeen = 0;
 
+    // A state load whose values the controller may not hold yet. Some plugins,
+    // while audio is running, take setState by queueing it for their audio
+    // thread, and answer setComponentState from what the processor holds: the
+    // priming in state_load then copies the values from BEFORE the load, and
+    // the plugin says nothing when the new ones land (no performEdit, no
+    // restartComponent). So the controller is primed a second time, from the
+    // component's state as it then is, once blocks have run since the load —
+    // see refresh_after_state_load. blocksRun is the audio thread's count;
+    // the other two belong to the control thread, and are mutable because the
+    // refresh happens where a value is read (param_info), which is const.
+    std::atomic<uint32_t> blocksRun{0};
+    mutable bool     primeDue  = false;
+    mutable uint32_t primeMark = 0;
+
     // The session clock, or null. Read per block as one clockwork::Timeline
     // snapshot (Timeline::fromClockState) — never field by field, which is
     // how the coherence protocol gets broken.
@@ -1578,6 +1592,7 @@ void process(Instance* p, const float* const* in, uint32_t n_in,
             std::memset(out[c], 0, sizeof(float) * frames);
     }
     p->framesSeen += frames;
+    p->blocksRun.fetch_add(1, std::memory_order_release);
 }
 
 uint32_t latency(const Instance* p) {
@@ -1591,8 +1606,25 @@ uint32_t param_count(const Instance* p) {
     return p ? static_cast<uint32_t>(p->params.size()) : 0;
 }
 
+// The second priming a state load may need (see Instance::primeDue). Two
+// blocks, not one: a block already under way when setState was called has
+// passed the point where the plugin takes a queued state, and still counts.
+// From the component's state NOW and not the loaded bytes, so a parameter set
+// since the load — which the processor has by then — is not put back.
+// Control thread, like state_load and every setParamNormalized here.
+static void refresh_after_state_load(const Instance* p) {
+    if (!p->primeDue || !p->controller || !p->component) return;
+    if (p->blocksRun.load(std::memory_order_acquire) - p->primeMark < 2) return;
+    p->primeDue = false;
+    MemStream st;
+    if (p->component->getState(&st) != kResultOk) return;
+    st.rewind();
+    p->controller->setComponentState(&st);
+}
+
 int param_info(const Instance* p, uint32_t index, PluginParam* out) {
     if (!p || !out || index >= p->params.size()) return 0;
+    refresh_after_state_load(p);
     const Instance::ParamDesc& d = p->params[index];
     out->id   = d.id;
     out->name = d.name.c_str();
@@ -1733,6 +1765,10 @@ int state_load(Instance* p, const uint8_t* bytes, uint32_t len) {
     if (p->controller) {
         st.rewind();
         p->controller->setComponentState(&st);
+        // Right for a plugin that applied the state before returning. One that
+        // applies it on its next block needs asking again: refresh_after_state_load.
+        p->primeMark = p->blocksRun.load(std::memory_order_acquire);
+        p->primeDue  = true;
     }
     return 1;
 }

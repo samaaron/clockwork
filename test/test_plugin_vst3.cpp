@@ -319,6 +319,84 @@ TEST_CASE("vst3: state saves, changes, and reloads", "[plugin][vst3]") {
     for (uint32_t i = 0; i < kFrames; ++i) CHECK(out.ch[0][i] == 0.5f);
 }
 
+namespace {
+
+// The test plugin's "my state lands late" switch (ClockworkTestGainDeferState),
+// held on for a scope so a failed assertion cannot leave it on for the next case.
+struct DeferredState {
+    void* h = nullptr;
+    void (*set)(bool) = nullptr;
+    DeferredState() {
+        h = dlopen(kSo, RTLD_NOW | RTLD_LOCAL);
+        if (h) set = reinterpret_cast<void (*)(bool)>(dlsym(h, "ClockworkTestGainDeferState"));
+        if (set) set(true);
+    }
+    ~DeferredState() {
+        if (set) set(false);
+        if (h) dlclose(h);
+    }
+    DeferredState(const DeferredState&) = delete;
+    DeferredState& operator=(const DeferredState&) = delete;
+};
+
+std::vector<uint8_t> gainState(double gain) {
+    std::vector<uint8_t> blob(sizeof(double));
+    std::memcpy(blob.data(), &gain, sizeof(double));
+    return blob;
+}
+
+} // namespace
+
+TEST_CASE("vst3: a state the plugin applies on its next block reaches the parameter's value",
+          "[plugin][vst3]") {
+    // Some plugins, while audio is running, take setState by queueing it for
+    // their audio thread, and answer setComponentState from what the processor
+    // holds rather than from the bytes. Prime the controller straight after
+    // setState and it copies the OLD values; nothing says when the new ones
+    // land. The sound is right and every value the host reports is wrong.
+    Opened o(kBundle);
+    REQUIRE(o.p != nullptr);
+    DeferredState deferred;
+    REQUIRE(deferred.set != nullptr);
+
+    const std::vector<uint8_t> blob = gainState(1.25);
+    REQUIRE(plugin_state_load(o.p, blob.data(), static_cast<uint32_t>(blob.size())) == 1);
+
+    constexpr uint32_t kFrames = 32;
+    Block in(2, kFrames), out(2, kFrames);
+    for (uint32_t i = 0; i < kFrames; ++i) { in.ch[0][i] = 1.0f; in.ch[1][i] = 1.0f; }
+    plugin_process(o.p, in.cp(), 2, out.p(), 2, kFrames, ClockworkTimetag{});
+    CHECK(out.ch[0][0] == 1.25f);               // the plugin has it...
+    plugin_process(o.p, in.cp(), 2, out.p(), 2, kFrames, ClockworkTimetag{});
+
+    PluginParam pp {};
+    REQUIRE(plugin_param_info(o.p, 0, &pp) == 1);
+    CHECK(pp.value == 1.25);                    // ...and so does the host's view of it
+}
+
+TEST_CASE("vst3: a value set after a late-landing state is not put back by it",
+          "[plugin][vst3]") {
+    Opened o(kBundle);
+    REQUIRE(o.p != nullptr);
+    DeferredState deferred;
+    REQUIRE(deferred.set != nullptr);
+
+    const std::vector<uint8_t> blob = gainState(1.25);
+    REQUIRE(plugin_state_load(o.p, blob.data(), static_cast<uint32_t>(blob.size())) == 1);
+    plugin_param_set(o.p, 0, 2.0, 0);
+
+    constexpr uint32_t kFrames = 32;
+    Block in(2, kFrames), out(2, kFrames);
+    for (uint32_t i = 0; i < kFrames; ++i) { in.ch[0][i] = 1.0f; in.ch[1][i] = 1.0f; }
+    for (int b = 0; b < 3; ++b)
+        plugin_process(o.p, in.cp(), 2, out.p(), 2, kFrames, ClockworkTimetag{});
+    CHECK(out.ch[0][kFrames - 1] == 2.0f);
+
+    PluginParam pp {};
+    REQUIRE(plugin_param_info(o.p, 0, &pp) == 1);
+    CHECK(pp.value == 2.0);
+}
+
 TEST_CASE("vst3: a state blob the plugin does not recognise is rejected",
           "[plugin][vst3]") {
     Opened o(kBundle);
