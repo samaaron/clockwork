@@ -293,6 +293,91 @@ TEST_CASE("Link Audio: a stand-in peer's channel is listed and subscribed over O
     CHECK(subscribe(fx, "FakeLive", "Nothing") == -1);
 }
 
+// The reply's two values as they came: whether it was added, and the channel.
+std::pair<int32_t, int32_t> subscribeSaying(EngineFixture& fx, const char* peer, const char* channel) {
+    osc_test::Builder b;
+    b.begin(CLOCKWORK_SYS("clock/audio/input/add")) << peer << channel;
+    fx.clearReplies();
+    fx.send(b.end());
+    OscReply r;
+    REQUIRE(fx.waitForReply(CLOCKWORK_SYS("clock/audio/input/add.reply"), r));
+    const auto p = r.parsed();
+    return {p.argInt(0), p.argInt(1)};
+}
+
+TEST_CASE("Link Audio: a refused subscription's reply says why, where the channel would be",
+          "[link-audio][stand-in]") {
+    EngineFixture fx{exactConfig(48000)};
+    auto& link = fx.engine().linkAudio();
+    link.addStandInChannel("FakeLive", "Main");
+
+    // Nobody of that name publishes anything; the peer is there and publishes
+    // other things. A client tells its user which, without asking what there is.
+    CHECK(subscribeSaying(fx, "Nobody", "Main") == std::pair<int32_t, int32_t>{0, link_audio::kRefusedNoPeer});
+    CHECK(subscribeSaying(fx, "FakeLive", "Nothing") == std::pair<int32_t, int32_t>{0, link_audio::kRefusedNoChannel});
+
+    // Every pair of the Link Audio lanes taken: the next has nowhere to arrive.
+    const uint32_t pairs = LinkAudioBridge::kLanes / 2;
+    for (uint32_t i = 0; i <= pairs; ++i)
+        link.addStandInChannel("FakeLive", ("Stem" + std::to_string(i)).c_str());
+    for (uint32_t i = 0; i < pairs; ++i) {
+        const auto added = subscribeSaying(fx, "FakeLive", ("Stem" + std::to_string(i)).c_str());
+        INFO("stem " << i);
+        CHECK(added.first == 1);
+        CHECK(added.second >= 0);
+    }
+    CHECK(subscribeSaying(fx, "FakeLive", ("Stem" + std::to_string(pairs)).c_str())
+          == std::pair<int32_t, int32_t>{0, link_audio::kRefusedNoPairFree});
+    // Every refusal is below zero, as -1 was: a client that reads only that is as it was.
+    CHECK(link_audio::kRefusedNoPeer < 0);
+    CHECK(link_audio::kRefusedNoChannel < 0);
+    CHECK(link_audio::kRefusedNoPairFree < 0);
+}
+
+TEST_CASE("Link Audio: one latency for every input, those open and those opened after",
+          "[link-audio][stand-in]") {
+    EngineFixture fx{exactConfig(48000)};
+    auto& link = fx.engine().linkAudio();
+    link.addStandInChannel("FakeLive", "Main");
+    link.addStandInChannel("FakeLive", "Drums");
+    REQUIRE(subscribe(fx, "FakeLive", "Main") >= 0);
+
+    const auto setAll = [&](float seconds) {
+        osc_test::Builder b;
+        b.begin(CLOCKWORK_SYS("clock/audio/inputs/latency/set")) << seconds;
+        fx.clearReplies();
+        fx.send(b.end());
+        OscReply r;
+        REQUIRE(fx.waitForReply(CLOCKWORK_SYS("clock/audio/inputs/latency/set.reply"), r));
+        return r.parsed().argInt(0);
+    };
+    const auto latencyOf = [&](const std::string& channel) {
+        for (const auto& in : link.listInputs())
+            if (in.channelName == channel) return in.latencySeconds;
+        return -1.0;
+    };
+
+    CHECK(setAll(0.15f) == 1);
+    CHECK(std::fabs(latencyOf("Main") - 0.15) < 1e-6);
+    REQUIRE(subscribe(fx, "FakeLive", "Drums") >= 0);
+    CHECK(std::fabs(latencyOf("Drums") - 0.15) < 1e-6);   // one opened after has it too
+
+    // One input's own setting is still its own, until every input is set again.
+    osc_test::Builder b;
+    b.begin(CLOCKWORK_SYS("clock/audio/input/latency/set")) << "FakeLive" << "Drums" << 0.05f;
+    fx.clearReplies();
+    fx.send(b.end());
+    OscReply r;
+    REQUIRE(fx.waitForReply(CLOCKWORK_SYS("clock/audio/input/latency/set.reply"), r));
+    CHECK(std::fabs(latencyOf("Drums") - 0.05) < 1e-6);
+    CHECK(std::fabs(latencyOf("Main") - 0.15) < 1e-6);
+
+    // Out of range changes nothing and says so.
+    CHECK(setAll(-1.0f) == 0);
+    CHECK(setAll(static_cast<float>(link_audio::kMaxInputLatencySeconds) + 1.0f) == 0);
+    CHECK(std::fabs(latencyOf("Main") - 0.15) < 1e-6);
+}
+
 TEST_CASE("Link Audio: a peer's sine is heard whole at every engine rate, device buffer and peer buffer",
           "[link-audio][stand-in]") {
     for (const uint32_t peerBlock : {64u, 1024u}) {

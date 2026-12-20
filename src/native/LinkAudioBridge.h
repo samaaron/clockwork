@@ -129,6 +129,15 @@ inline std::optional<uint32_t> firstFreePair(uint32_t base, uint32_t lanes,
 // Per-subscription lookahead cap: the renderer's ring capacity.
 constexpr double kMaxInputLatencySeconds = 2.0;
 
+// Why a subscription was refused, where its channel would be in
+// /clockwork/clock/audio/input/add.reply. All below zero, as the one refusal
+// there used to be (-1), so a client that reads only "below zero" is as it
+// was; one that reads which can tell its user without asking what there is.
+constexpr int32_t kRefused           = -1;   // any other reason: it is in the log
+constexpr int32_t kRefusedNoPeer     = -2;   // no peer of that name publishes anything
+constexpr int32_t kRefusedNoChannel  = -3;   // the peer is there and does not publish that
+constexpr int32_t kRefusedNoPairFree = -4;   // every pair of the Link Audio lanes is in use
+
 } // namespace link_audio
 
 // CLOCKWORK_LINK_AUDIO selects the audio half of Link: peer audio in, and a publish
@@ -206,11 +215,17 @@ public:
     // The peer's channel onto a pair of the Link Audio lanes, which the bridge
     // chooses; the pair it chose, or nothing if refused (logged). Adding the
     // same (peer, channel) again keeps its pair.
-    std::optional<uint32_t> addInput(const char* peerName, const char* channelName);
+    // `refused`, when given, is why not: one of link_audio::kRefused*.
+    std::optional<uint32_t> addInput(const char* peerName, const char* channelName,
+                                     int32_t* refused = nullptr);
     void removeInput(const char* peerName, const char* channelName);
     void clearInputs();
     bool setInputLatencySeconds(const char* peerName, const char* channelName,
                                 double seconds);
+    // One latency for every subscription: those there now, and each added
+    // after, until it is given its own. False, and nothing changed, outside
+    // [0, kMaxInputLatencySeconds].
+    bool setInputsLatencySeconds(double seconds);
     std::vector<link_audio::InputStatus> listInputs() const;
 
     // ─── Auxiliary sinks ──────────────────────────────────────────────────
@@ -372,6 +387,9 @@ private:
     // outlives the engine. Call with mInputSubMutex held.
     void endInput(InputSubscription& sub);
     std::vector<InputSubscription> mInputSubs;
+    // What a new subscription starts at (setInputsLatencySeconds); the
+    // renderer's own until one is set. Under mInputSubMutex.
+    std::optional<double> mInputsLatency;
     // The stand-in peer's channels (LinkAudioBridge.cpp). Under mInputSubMutex.
     struct StandInChannel;
     std::vector<std::unique_ptr<StandInChannel>> mStandIns;
@@ -514,10 +532,14 @@ public:
     std::vector<link_audio::Channel> listChannels() const { return {}; }
 
     static void reserveLanes(ClockworkCore*) {}
-    std::optional<uint32_t> addInput(const char*, const char*) { return std::nullopt; }
+    std::optional<uint32_t> addInput(const char*, const char*, int32_t* refused = nullptr) {
+        if (refused) *refused = link_audio::kRefused;
+        return std::nullopt;
+    }
     void removeInput(const char*, const char*) {}
     void clearInputs() {}
     bool setInputLatencySeconds(const char*, const char*, double) { return false; }
+    bool setInputsLatencySeconds(double) { return false; }
     std::vector<link_audio::InputStatus> listInputs() const { return {}; }
 
     bool addSink(const char*, uint32_t, uint32_t) { return false; }

@@ -229,7 +229,11 @@ void LinkAudioBridge::reserveLanes(ClockworkCore* core) { clockwork_reserve_link
 
 // ─── Input subscriptions ──────────────────────────────────────────────────
 
-std::optional<uint32_t> LinkAudioBridge::addInput(const char* peerName, const char* channelName) {
+std::optional<uint32_t> LinkAudioBridge::addInput(const char* peerName, const char* channelName,
+                                                  int32_t* refused) {
+    int32_t unused = 0;
+    int32_t& why = refused ? *refused : unused;
+    why = link_audio::kRefused;
     if (!peerName || !channelName) return std::nullopt;
 
     auto channels = mLink.channels();
@@ -238,11 +242,15 @@ std::optional<uint32_t> LinkAudioBridge::addInput(const char* peerName, const ch
             return c.peerName == peerName && c.name == channelName;
         });
     std::optional<ableton::ChannelId> standInId;
+    bool peerThere = std::any_of(channels.begin(), channels.end(),
+        [&](const auto& c) { return c.peerName == peerName; });
     if (match == channels.end()) {
         std::lock_guard<std::mutex> lk(mInputSubMutex);
         if (const auto* c = standInNamed(peerName, channelName)) standInId = c->id;
+        for (const auto& c : mStandIns) peerThere = peerThere || c->peerName == peerName;
     }
     if (match == channels.end() && !standInId) {
+        why = peerThere ? link_audio::kRefusedNoChannel : link_audio::kRefusedNoPeer;
         clockwork_log(core(), "[link-audio] no channel '%s' published by peer '%s'",
                 channelName, peerName);
         return std::nullopt;
@@ -256,8 +264,10 @@ std::optional<uint32_t> LinkAudioBridge::addInput(const char* peerName, const ch
      * first the others do not hold.
      */
     uint32_t busIdx = 0;
+    std::optional<double> latency;
     {
         std::lock_guard<std::mutex> lk(mInputSubMutex);
+        latency = mInputsLatency;
         std::vector<uint32_t> held;
         const InputSubscription* existing = nullptr;
         for (const auto& s : mInputSubs) {
@@ -272,9 +282,11 @@ std::optional<uint32_t> LinkAudioBridge::addInput(const char* peerName, const ch
             if (mLanes == 0)
                 clockwork_log(core(), "[link-audio] no Link Audio lanes reserved, so %s/%s has "
                         "nowhere to arrive", peerName, channelName);
-            else
+            else {
+                why = link_audio::kRefusedNoPairFree;
                 clockwork_log(core(), "[link-audio] no channel pair free for %s/%s: the %u Link "
                         "Audio lanes are all in use", peerName, channelName, mLanes);
+            }
             return std::nullopt;
         }
         busIdx = *pair;
@@ -300,6 +312,7 @@ std::optional<uint32_t> LinkAudioBridge::addInput(const char* peerName, const ch
     sub.standIn     = standInId.has_value();
     sub.renderer = std::make_unique<
         clockwork_link::LinkAudioInputRenderer<ableton::LinkAudio>>(mLink, &mEndpointWake);
+    if (latency) sub.renderer->setLatencySeconds(*latency);
     if (!sub.standIn) sub.renderer->subscribe(newChannelId);
 
     // The port this peer's audio arrives through, bound to the pair. Stereo
@@ -400,6 +413,14 @@ bool LinkAudioBridge::setInputLatencySeconds(const char* peerName,
         }
     }
     return false;
+}
+
+bool LinkAudioBridge::setInputsLatencySeconds(double seconds) {
+    if (!(seconds >= 0.0) || seconds > link_audio::kMaxInputLatencySeconds) return false;
+    std::lock_guard<std::mutex> lk(mInputSubMutex);
+    mInputsLatency = seconds;
+    for (auto& sub : mInputSubs) sub.renderer->setLatencySeconds(seconds);
+    return true;
 }
 
 // The frames heard short since the stream began: what the audio thread found

@@ -157,8 +157,11 @@ bool EngineControl::handleLinkCommand(const DrainCallCtx& meta, const uint8_t* d
             // pair of the Link Audio lanes (LinkAudioBridge::addInput), and the
             // reply names the first of them, so the client knows where to read
             // it. A client cannot choose: it does not know where the lanes are,
-            // and they move up when a wider device arrives. -1 when refused,
-            // with the reason in the log.
+            // and they move up when a wider device arrives. Below zero when
+            // refused, and which says why (link_audio::kRefused*): -2 no peer
+            // of that name publishes anything, -3 the peer does not publish
+            // that channel, -4 every pair is in use, -1 anything else, with
+            // the reason in the log.
             auto it = msg.ArgumentsBegin();
             const char* peerName = nullptr;
             const char* channelName = nullptr;
@@ -168,13 +171,14 @@ bool EngineControl::handleLinkCommand(const DrainCallCtx& meta, const uint8_t* d
             if (it != msg.ArgumentsEnd() && it->IsString()) {
                 channelName = it->AsStringUnchecked(); ++it;
             }
+            int32_t refused = link_audio::kRefused;
             const std::optional<uint32_t> pair = (peerName && channelName && mLinkAudio)
-                ? mLinkAudio->addInput(peerName, channelName) : std::nullopt;
+                ? mLinkAudio->addInput(peerName, channelName, &refused) : std::nullopt;
             std::array<char, 64> buf{};
             osc::OutboundPacketStream s(buf.data(), buf.size());
             s << osc::BeginMessage(CLOCKWORK_SYS("clock/audio/input/add.reply"))
               << static_cast<int32_t>(pair ? 1 : 0)
-              << static_cast<int32_t>(pair ? static_cast<int32_t>(*pair) : -1);
+              << static_cast<int32_t>(pair ? static_cast<int32_t>(*pair) : refused);
             if (hasEchoToken) s << static_cast<osc::int32>(echoToken);
             s << osc::EndMessage;
             mEgress->reply(token, reinterpret_cast<const uint8_t*>(s.Data()),
@@ -227,6 +231,26 @@ bool EngineControl::handleLinkCommand(const DrainCallCtx& meta, const uint8_t* d
             std::array<char, 64> buf{};
             osc::OutboundPacketStream s(buf.data(), buf.size());
             s << osc::BeginMessage(CLOCKWORK_SYS("clock/audio/input/latency/set.reply"))
+              << static_cast<int32_t>(ok ? 1 : 0);
+            if (hasEchoToken) s << static_cast<osc::int32>(echoToken);
+            s << osc::EndMessage;
+            mEgress->reply(token, reinterpret_cast<const uint8_t*>(s.Data()),
+                      static_cast<uint32_t>(s.Size()));
+            return true;
+        }
+
+        if (std::strcmp(addr, CLOCKWORK_SYS("clock/audio/inputs/latency/set")) == 0) {
+            // /clockwork/clock/audio/inputs/latency/set <seconds:float>
+            // One latency for every input: those open now and each opened
+            // after, until it is given its own (input/latency/set). A client
+            // with one latency control sends this once and keeps nothing in step.
+            // Reply /clockwork/clock/audio/inputs/latency/set.reply <success:int 0|1>.
+            auto it = msg.ArgumentsBegin();
+            const bool given = it != msg.ArgumentsEnd() && it->IsFloat();
+            const bool ok = given && mLinkAudio->setInputsLatencySeconds(it->AsFloatUnchecked());
+            std::array<char, 64> buf{};
+            osc::OutboundPacketStream s(buf.data(), buf.size());
+            s << osc::BeginMessage(CLOCKWORK_SYS("clock/audio/inputs/latency/set.reply"))
               << static_cast<int32_t>(ok ? 1 : 0);
             if (hasEchoToken) s << static_cast<osc::int32>(echoToken);
             s << osc::EndMessage;

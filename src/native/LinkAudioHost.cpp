@@ -43,8 +43,9 @@ std::vector<LinkAudioHost::Channel> LinkAudioHost::listChannels() const {
     return mBridge.listChannels();
 }
 
-std::optional<uint32_t> LinkAudioHost::addInput(const char* peerName, const char* channelName) {
-    return mBridge.addInput(peerName, channelName);
+std::optional<uint32_t> LinkAudioHost::addInput(const char* peerName, const char* channelName,
+                                                int32_t* refused) {
+    return mBridge.addInput(peerName, channelName, refused);
 }
 
 void LinkAudioHost::removeInput(const char* peerName, const char* channelName) {
@@ -58,6 +59,10 @@ void LinkAudioHost::clearInputs() {
 bool LinkAudioHost::setInputLatencySeconds(const char* peerName, const char* channelName,
                                            double seconds) {
     return mBridge.setInputLatencySeconds(peerName, channelName, seconds);
+}
+
+bool LinkAudioHost::setInputsLatencySeconds(double seconds) {
+    return mBridge.setInputsLatencySeconds(seconds);
 }
 
 std::vector<LinkAudioHost::InputStatus> LinkAudioHost::listInputs() const {

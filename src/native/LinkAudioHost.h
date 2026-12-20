@@ -65,8 +65,10 @@ public:
     // on a pair of input channels in the Link Audio lanes, which this chooses
     // and returns — Link Audio caps a channel at stereo and mono sources are
     // mirrored. (peerName, channelName) is the replacement key, and keeps its
-    // pair. Nothing if no such channel is published or no pair is free.
-    std::optional<uint32_t> addInput(const char* peerName, const char* channelName);
+    // pair. Nothing if no such channel is published or no pair is free, and
+    // `refused`, when given, is which: one of link_audio::kRefused*.
+    std::optional<uint32_t> addInput(const char* peerName, const char* channelName,
+                                     int32_t* refused = nullptr);
     void removeInput(const char* peerName, const char* channelName);
     void clearInputs();
     // Per-subscription playback lookahead in seconds, like Live's per-track
@@ -74,6 +76,9 @@ public:
     // the subscription exists and the value is in range.
     bool setInputLatencySeconds(const char* peerName, const char* channelName,
                                 double seconds);
+    // The same for every subscription, those there and each added after: a
+    // client with one latency control has nothing to keep in step.
+    bool setInputsLatencySeconds(double seconds);
     std::vector<InputStatus> listInputs() const;
 
     // ─── Auxiliary sinks ──────────────────────────────────────────────────
