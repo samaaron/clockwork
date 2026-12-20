@@ -297,6 +297,17 @@ option(CLOCKWORK_SYSTEM_SAMPLERATE "Use the system libsamplerate (pkg-config: sa
 # still say yes.
 option(CLOCKWORK_PLUGINS "Host CLAP and VST3 plugins (system SDK headers if installed, else fetched)" ON)
 
+# The engine's side of plugin tracks and nothing else: TrackControl, which
+# starts the bridge process, shares a segment with it and relays the
+# /clockwork/track/* verbs across. CLOCKWORK_PLUGINS has it already; this is
+# for a tree that cannot have CLOCKWORK_PLUGINS — a Rust program's, configured
+# with CLOCKWORK_RUST=OFF (rust/clockwork-sys, feature `plugin-tracks`), which
+# builds no binary and so no bridge. Its bridge is clockwork_plugin_bridge
+# from a build of this tree with CLOCKWORK_PLUGINS on, named the same
+# (CLOCKWORK_PLUGIN_BRIDGE_NAME) and put where the engine looks, or where the
+# host says it is (ClockworkEngine::Config::pluginBridgePath).
+option(CLOCKWORK_PLUGIN_TRACKS "The engine's side of plugin tracks without hosting: no adapters and no bridge, which is built elsewhere (CLOCKWORK_PLUGINS has it already)" OFF)
+
 # What the plugin-bridge process is called on disk and in the process list.
 # Plugins run in this separate process (plugin_bridge.h), so it is the name a
 # user sees when one misbehaves; an embedder gives it a product-facing one.
@@ -396,11 +407,11 @@ endif()
 # that asks for one without a device layer is asking for something that cannot
 # link. Saying so here beats an undefined symbol several minutes later.
 if(NOT CLOCKWORK_DEVICE)
-    foreach(_needs_device CLOCKWORK_NIF CLOCKWORK_PLUGINS)
+    foreach(_needs_device CLOCKWORK_NIF CLOCKWORK_PLUGINS CLOCKWORK_PLUGIN_TRACKS)
         if(${_needs_device})
             message(FATAL_ERROR
                 "${_needs_device}=ON needs CLOCKWORK_DEVICE=ON: it drives an audio "
-                "device (or, for CLOCKWORK_PLUGINS, the track lanes that feed one). "
+                "device (or, for the plugin options, the track lanes that feed one). "
                 "Build the substrate with -D${_needs_device}=OFF, or keep the "
                 "device layer.")
         endif()
@@ -1718,14 +1729,8 @@ if(CLOCKWORK_PLUGINS)
     # The binary sits beside the host binary under a product-facing name
     # (CLOCKWORK_PLUGIN_BRIDGE_NAME), because it is what a user sees in Activity
     # Monitor when a plugin misbehaves, and what an entitlement is granted to.
-    target_sources(clockwork PRIVATE ${NATIVE_SRC}/TrackControl.cpp)
-    target_compile_definitions(clockwork PUBLIC
-        CLOCKWORK_HAS_PLUGIN_TRACKS=1
-        CLOCKWORK_PLUGIN_BRIDGE_NAME="${CLOCKWORK_PLUGIN_BRIDGE_NAME}")
-    if(CLOCKWORK_PLUGIN_BRIDGE_DIR)
-        target_compile_definitions(clockwork PUBLIC
-            CLOCKWORK_PLUGIN_BRIDGE_DIR="${CLOCKWORK_PLUGIN_BRIDGE_DIR}")
-    endif()
+    # That part is added below, for this option and for CLOCKWORK_PLUGIN_TRACKS,
+    # which is it alone.
 
     if(NOT EMSCRIPTEN)
         # The bridge's own Rust staticlib: only the port substrate. It cannot
@@ -1809,6 +1814,19 @@ if(CLOCKWORK_PLUGINS)
                 VERBATIM)
         endif()
         # Anything that builds the host binary gets the bridge beside it.
+    endif()
+endif()
+
+# The engine's side of tracks: with hosting (above), or alone
+# (CLOCKWORK_PLUGIN_TRACKS), where the bridge comes from another build.
+if((CLOCKWORK_PLUGINS OR CLOCKWORK_PLUGIN_TRACKS) AND NOT EMSCRIPTEN)
+    target_sources(clockwork PRIVATE ${NATIVE_SRC}/TrackControl.cpp)
+    target_compile_definitions(clockwork PUBLIC
+        CLOCKWORK_HAS_PLUGIN_TRACKS=1
+        CLOCKWORK_PLUGIN_BRIDGE_NAME="${CLOCKWORK_PLUGIN_BRIDGE_NAME}")
+    if(CLOCKWORK_PLUGIN_BRIDGE_DIR)
+        target_compile_definitions(clockwork PUBLIC
+            CLOCKWORK_PLUGIN_BRIDGE_DIR="${CLOCKWORK_PLUGIN_BRIDGE_DIR}")
     endif()
 endif()
 

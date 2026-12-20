@@ -43,6 +43,12 @@
 //!   existing tree to share it with a C++ host or the tests; it is
 //!   reconfigured with the options below on every run, which a configured
 //!   tree takes in a second.
+//! PLUGIN TRACKS. Hosting plugins (`CLOCKWORK_PLUGINS`) is always off here: it
+//! builds the bridge process, a binary, and this tree links none. The
+//! `plugin-tracks` feature turns on `CLOCKWORK_PLUGIN_TRACKS` instead — the
+//! engine's side alone, which starts a bridge the host built elsewhere and
+//! talks to it. `DEP_CLOCKWORK_PLUGIN_TRACKS` says which was built.
+//!
 //! * `CLOCKWORK_SYS_CONFIG` — the CMake configuration, `Release` unless
 //!   said otherwise. Release for a debug binary is deliberate: rustc links
 //!   the release CRT on MSVC whatever the profile, and an engine compiled
@@ -294,6 +300,11 @@ fn main() {
         features.push("schedule");
     }
     println!("cargo:features={}", features.join(","));
+    // DEP_CLOCKWORK_PLUGIN_TRACKS: 1 when the engine answers /clockwork/track/*
+    // (the `plugin-tracks` feature, or a tree that turned it on itself), so a
+    // dependent's build script knows whether there is a bridge to ship.
+    let tracks = cache.0.get("CLOCKWORK_PLUGIN_TRACKS").is_some() && cache.flag("CLOCKWORK_PLUGIN_TRACKS");
+    println!("cargo:plugin_tracks={}", if tracks { 1 } else { 0 });
     println!("cargo:build_dir={}", build.display());
 }
 
@@ -347,6 +358,12 @@ fn configure(source: &Path, build: &Path, config: &str, msvc: bool) {
         "-DCLOCKWORK_PLUGINS=OFF",
         "-DCLOCKWORK_NIF=OFF",
     ]);
+    // Plugin hosting is off above because it builds the bridge, a binary. The
+    // engine's side of tracks is C++ in `clockwork` itself and is the
+    // `plugin-tracks` feature's; said both ways, so a build directory that
+    // had it loses it when the feature goes.
+    let tracks = env::var_os("CARGO_FEATURE_PLUGIN_TRACKS").is_some();
+    cmd.arg(format!("-DCLOCKWORK_PLUGIN_TRACKS={}", if tracks { "ON" } else { "OFF" }));
     if let Ok(extra) = env::var("CLOCKWORK_SYS_CMAKE_ARGS") {
         cmd.args(extra.split_whitespace());
     }

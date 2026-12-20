@@ -24,5 +24,11 @@ crate-type = ["rlib"]
 # that stands up command transports. Its Rust half is the clockwork-comms
 # crate, which such a host adds to its own dependencies.
 comms = []
+# The engine's side of plugin tracks (CLOCKWORK_PLUGIN_TRACKS): TrackControl,
+# which starts the plugin bridge and answers /clockwork/track/*. Not the
+# bridge, which is a binary and needs a tree that builds one: the host builds
+# clockwork_plugin_bridge from a CMake configure of its own with
+# CLOCKWORK_PLUGINS on, ships it beside its binary and names it to the engine.
+plugin-tracks = []
 
 [dependencies]
