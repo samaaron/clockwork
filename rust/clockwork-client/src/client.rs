@@ -17,7 +17,7 @@ use clockwork_abi::client::{
     clockwork_client_close, clockwork_client_default_endpoint, clockwork_client_info,
     clockwork_client_open_memory, clockwork_client_open_shm, clockwork_client_open_shm_handle,
     clockwork_client_open_shm_peer,
-    clockwork_client_poll, clockwork_client_region, clockwork_client_scope_read, clockwork_client_send,
+    clockwork_client_grow_assets, clockwork_client_poll, clockwork_client_region, clockwork_client_scope_read, clockwork_client_send,
     clockwork_client_send_abort, clockwork_client_send_begin, clockwork_client_send_commit,
     clockwork_client_tap_close, clockwork_client_tap_missed, clockwork_client_tap_open,
     clockwork_client_tap_poll, clockwork_client_wait, clockwork_client_wake,
@@ -420,6 +420,15 @@ impl Client {
             Some(base) => Ok(Region { base, bytes: raw.bytes, writable: raw.writable != 0, _client: PhantomData }),
             None => Err(Error::Absent),
         }
+    }
+
+    /// Makes the assets area at least `bytes` larger. Its base does not move:
+    /// ask [`Client::region`] for the new size. For the thread that stages,
+    /// never an audio callback. An engine whose area is one size from boot
+    /// refuses every call ([`Error::TooBig`]).
+    pub fn grow_assets(&self, bytes: u32) -> Result<()> {
+        // SAFETY: a live handle.
+        check(unsafe { clockwork_client_grow_assets(self.raw.as_ptr(), bytes) })
     }
 
     /// The parameter table, read directly from the engine's memory: facts kept

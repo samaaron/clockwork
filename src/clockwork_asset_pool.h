@@ -38,6 +38,11 @@ int clockwork_asset_pool_alloc(ClockworkAssetPool* pool, uint32_t bytes, uint32_
  * a live allocation — never freed twice, never freed from the middle. */
 int clockwork_asset_pool_free(ClockworkAssetPool* pool, uint32_t offset);
 
+/* The lane has grown to `bytes`: the pool now hands out offsets up to there.
+ * What is allocated stays where it is. 0 on success; non-zero when `bytes` is
+ * less than the pool already covers (a lane never shrinks under its pool). */
+int clockwork_asset_pool_extend(ClockworkAssetPool* pool, uint32_t bytes);
+
 /* Bytes not currently allocated (including alignment slack). */
 uint32_t clockwork_asset_pool_free_bytes(const ClockworkAssetPool* pool);
 

@@ -456,6 +456,13 @@ TEST_CASE("client abi: regions are named, and absent is an answer",
         // than handing back a pointer into whatever is next along: an engine
         // booted with no lanes has none to name.
         REQUIRE(clockwork_client_region(c, CLOCKWORK_REGION_ASSETS, &reg) == CLOCKWORK_OK);
+        // This engine's assets area is one size from boot, so it cannot be made larger.
+        const uint32_t assetsBytes = reg.bytes;
+        CHECK(clockwork_client_grow_assets(c, 65536) == CLOCKWORK_E_TOO_BIG);
+        CHECK(clockwork_client_grow_assets(c, 0) == CLOCKWORK_OK);
+        CHECK(clockwork_client_grow_assets(nullptr, 65536) == CLOCKWORK_E_ARG);
+        REQUIRE(clockwork_client_region(c, CLOCKWORK_REGION_ASSETS, &reg) == CLOCKWORK_OK);
+        CHECK(reg.bytes == assetsBytes);
         clockwork_client_close(c);
     }
 
@@ -464,6 +471,7 @@ TEST_CASE("client abi: regions are named, and absent is an answer",
     ClockworkClient* c = openInProcess(bare, &st);
     REQUIRE(st == CLOCKWORK_OK);
     CHECK(clockwork_client_region(c, CLOCKWORK_REGION_ASSETS, &reg) == CLOCKWORK_E_ABSENT);
+    CHECK(clockwork_client_grow_assets(c, 65536) == CLOCKWORK_E_ABSENT);
     CHECK(clockwork_client_region(c, CLOCKWORK_REGION_RETURNS, &reg) == CLOCKWORK_E_ABSENT);
     clockwork_client_close(c);
 }

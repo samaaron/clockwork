@@ -151,6 +151,15 @@ void make_copy(ClockworkCore* c) {
 
 // Passes queued client messages to the module's clockwork_client_send() until the module's ring is full. The
 // rest stay in c->in for the next block.
+// Sets the module's memory size to the end of the assets lane, which clockwork_client_grow_assets() may have
+// raised since the last call. The engine measures the lane from its base to the end of the memory when a client
+// commits an asset (audio_processor.cpp), so it needs no other word of the growth. Returns the lane's size.
+uint32_t show_assets(ClockworkCore* c) {
+    const uint32_t bytes = c->assetsBytes.load(std::memory_order_acquire);
+    clockwork_sandbox_publish(c->module, static_cast<uint64_t>(c->assetsAt) + bytes);
+    return bytes;
+}
+
 void take_in(ClockworkCore* c) {
     Queued m;
     while (c->in.peek(m)) {
@@ -377,7 +386,7 @@ void clockwork_init(ClockworkCore* c, double sample_rate, uint32_t block_size, u
             c->returnsAt = static_cast<uint32_t>(returnsAt);
             c->returnsBytes = returns_bytes;
             c->assetsAt = static_cast<uint32_t>(assetsAt);
-            c->assetsBytes = static_cast<uint32_t>(end - assetsAt);
+            c->assetsBytes.store(static_cast<uint32_t>(end - assetsAt), std::memory_order_release);
             if (!w2c_clockwork_clockwork_memory_claim(m, c->engineBytes)) {
                 std::snprintf(c->bootError, sizeof c->bootError, "sandbox module: clockwork_memory_claim() failed");
                 return;
@@ -393,9 +402,10 @@ void clockwork_init(ClockworkCore* c, double sample_rate, uint32_t block_size, u
             }
             c->laidOut = true;
         }
+        const uint32_t assetsBytes = show_assets(c);
         w2c_clockwork_clockwork_init(m, c->core, sample_rate, block_size, input_channels, output_channels, verbosity,
                                      0, 0, configAt, configAt ? guest_config_bytes : 0, c->engineBytes,
-                                     c->assetsAt, c->assetsBytes, c->returnsBytes ? c->returnsAt : 0, c->returnsBytes);
+                                     c->assetsAt, assetsBytes, c->returnsBytes ? c->returnsAt : 0, c->returnsBytes);
         read_boot_error(c);
         if (c->bootError[0]) return;
         // Forward unanswered requests to the host only while a control side is set (sandbox_control.cpp). Without
@@ -638,6 +648,7 @@ ClockworkTick clockwork_tick(ClockworkCore* c, ClockworkBlockTime* time, uint32_
         // end of its memory. The generated C range-checks the read and traps (WASM_RT_TRAP_OOB).
         if (c->trapNext.exchange(false, std::memory_order_acq_rel))
             w2c_clockwork_clockwork_client_send(c->inside, c->client, 0xFFFFFF00u, 256, 0);
+        show_assets(c);
         take_in(c);
         if (!into(c, c->timeAt, time, sizeof *time)) return;
         tick = w2c_clockwork_clockwork_tick(c->inside, c->core, c->timeAt, out_channels, in_channels);

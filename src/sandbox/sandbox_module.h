@@ -63,8 +63,9 @@ bool clockwork_sandbox_enter(ClockworkSandboxModule* m, void (*fn)(void* arg), v
 const char* clockwork_sandbox_stopped(const ClockworkSandboxModule* m);
 
 /* Returns a pointer to `bytes` bytes of module memory at `offset`, or NULL
- * unless the whole range is inside the memory at its current size. Don't
- * keep the pointer: the memory can move when it grows. */
+ * unless the whole range is inside the memory at its current size. For the
+ * thread that runs module code: the size is the module's, which
+ * clockwork_sandbox_publish() changes. */
 void* clockwork_sandbox_at(ClockworkSandboxModule* m, uint64_t offset, uint64_t bytes);
 
 /* Copies the NUL-terminated string at `offset` into `out`, truncated to
@@ -79,6 +80,33 @@ bool clockwork_sandbox_text(ClockworkSandboxModule* m, uint64_t offset, char* ou
  * room for the assets lane. */
 uint64_t clockwork_sandbox_memory_bytes(const ClockworkSandboxModule* m);
 bool clockwork_sandbox_grow(ClockworkSandboxModule* m, uint64_t bytes, uint64_t* offset_of_new);
+
+/* Growing the memory while the module renders, in two steps.
+ *
+ * The memory's whole address range, up to the module's limit, is reserved
+ * when the module is made (wasm-rt with WASM_RT_USE_MMAP), and growing takes
+ * pages from the system inside that range. So the memory never moves, and a
+ * pointer into it stays good.
+ *
+ * clockwork_sandbox_commit() takes the pages of [from, from + bytes) from the
+ * system: a system call, for a host thread, one at a time. Both numbers are
+ * whole 64 KiB pages and `from` is the end of what is already committed. The
+ * host can write the new pages at once. The module cannot read them yet: its
+ * memory size has not changed. Returns false if the range runs past the
+ * module's limit or the system refuses the pages.
+ *
+ * clockwork_sandbox_publish() sets the module's memory size to `bytes`, if
+ * that is more than it is: two assignments, for the thread that runs module
+ * code, between two calls into the module.
+ *
+ * clockwork_sandbox_lane() returns a pointer to [offset, offset + bytes) of
+ * the reserved range, or NULL if it runs past the module's limit. It does not
+ * look at the module's memory size, so a host thread can call it while the
+ * module renders. The caller reads and writes only pages it knows to be
+ * committed. */
+bool clockwork_sandbox_commit(ClockworkSandboxModule* m, uint64_t from, uint64_t bytes);
+void clockwork_sandbox_publish(ClockworkSandboxModule* m, uint64_t bytes);
+void* clockwork_sandbox_lane(ClockworkSandboxModule* m, uint64_t offset, uint64_t bytes);
 
 #ifdef __cplusplus
 }

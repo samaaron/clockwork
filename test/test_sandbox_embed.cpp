@@ -17,6 +17,7 @@
 #include "clockwork_config.h"   // clockwork_log
 #include "clockwork_arena.h"
 #include "clockwork_embed.h"
+#include "dsp_api.h"   // CLOCKWORK_ASSET_RAW
 #include "sandbox_imports.h"
 
 #include <atomic>
@@ -94,6 +95,45 @@ float peak(const std::vector<float>& v) {
     float p = 0.0f;
     for (float x : v) p = std::max(p, std::fabs(x));
     return p;
+}
+
+// The first queued reply at `address`. Its address is empty if there is none.
+osc_test::ParsedReply replyAt(ClockworkClient* c, const std::string& address) {
+    ClockworkClientMessage m[64];
+    for (uint32_t n; (n = clockwork_client_poll(c, m, 64)) > 0;)
+        for (uint32_t i = 0; i < n; ++i) {
+            auto p = osc_test::parseReply(m[i].bytes, m[i].length);
+            if (p.address == address) return p;
+        }
+    return {};
+}
+
+ClockworkRegion assetsOf(ClockworkClient* c) {
+    ClockworkRegion lane {};
+    REQUIRE(clockwork_client_region(c, CLOCKWORK_REGION_ASSETS, &lane) == CLOCKWORK_OK);
+    return lane;
+}
+
+// Writes a pattern to `n` bytes of the assets area at `offset` and returns the checksum the dummy guest computes
+// for them (FNV-1a).
+uint32_t fill(const ClockworkRegion& lane, uint32_t offset, uint32_t n, uint32_t seed) {
+    auto* bytes = static_cast<uint8_t*>(lane.base) + offset;
+    uint32_t h = 2166136261u;
+    for (uint32_t i = 0; i < n; ++i) {
+        bytes[i] = static_cast<uint8_t>((i * 7) ^ seed);
+        h ^= bytes[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+// /clockwork/asset/commit for `n` raw bytes of the assets area at `offset`.
+osc_test::Packet commitRaw(int32_t id, uint32_t offset, uint32_t n) {
+    osc_test::Builder b;
+    auto& s = b.begin("/clockwork/asset/commit");
+    s << id << static_cast<int32_t>(CLOCKWORK_ASSET_RAW) << static_cast<int32_t>(offset) << static_cast<int32_t>(n)
+      << int32_t(0) << int32_t(0) << 0.f;
+    return b.end();
 }
 
 }  // namespace
@@ -191,6 +231,132 @@ TEST_CASE("sandbox: the ASSETS region has the configured size and every byte is 
     render(e.h, 64, 64);
     CHECK(bytes[0] == 0x5a);
     CHECK(bytes[lane.bytes - 1] == 0xa5);
+}
+
+constexpr uint32_t kPage = 65536;
+
+TEST_CASE("sandbox: the assets area grows in place, and the guest reads an asset committed in the new part before any block", "[sandbox][assets-grow]") {
+    Handle e;
+    REQUIRE(e.h != nullptr);
+    ClockworkClient* c = clockwork_embed_client(e.h);
+    const ClockworkRegion before = assetsOf(c);
+    const uint32_t old = fill(before, 4096, 1000, 0x5a);
+    render(e.h, 64, 64);
+
+    REQUIRE(clockwork_client_grow_assets(c, 1) == CLOCKWORK_OK);   // rounded up to a page
+    const ClockworkRegion after = assetsOf(c);
+    CHECK(after.base == before.base);
+    CHECK(after.bytes == before.bytes + kPage);
+    CHECK(after.writable == 1);
+
+    // The new part is the caller's to write at once. No block has rendered since the area grew: the commit
+    // below is delivered by the same clockwork_tick() that shows the engine the new pages.
+    const uint32_t at = before.bytes + 100, n = 1000;
+    const uint32_t sum = fill(after, at, n, 0xa5);
+    const auto commit = commitRaw(7, at, n);
+    REQUIRE(clockwork_client_send(c, commit.ptr(), commit.size(), 0) == CLOCKWORK_OK);
+    const auto last = osc_test::message("/dummy/asset/last");
+    REQUIRE(clockwork_client_send(c, last.ptr(), last.size(), 0) == CLOCKWORK_OK);
+    render(e.h, 256, 64);
+
+    ClockworkClientMessage m[64];
+    osc_test::ParsedReply committed, seen;
+    for (uint32_t got; (got = clockwork_client_poll(c, m, 64)) > 0;)
+        for (uint32_t i = 0; i < got; ++i) {
+            auto p = osc_test::parseReply(m[i].bytes, m[i].length);
+            if (p.address == "/clockwork/asset/committed") committed = p;
+            if (p.address == "/dummy/asset/last.reply") seen = p;
+        }
+    REQUIRE(committed.address == "/clockwork/asset/committed");
+    CHECK(committed.argInt(0) == 7);
+    REQUIRE(seen.argCount() == 7);
+    CHECK(seen.argInt(0) == 7);
+    CHECK(seen.argInt(2) == static_cast<int32_t>(n));
+    CHECK(static_cast<uint32_t>(seen.argInt(6)) == sum);   // the guest read the bytes in the new pages
+
+    // What was in the area before it grew is where it was.
+    CHECK(fill(before, 4096, 1000, 0x5a) == old);
+}
+
+TEST_CASE("sandbox: an asset past the end of the assets area is refused, and accepted there once the area has grown", "[sandbox][assets-grow]") {
+    Handle e;
+    REQUIRE(e.h != nullptr);
+    ClockworkClient* c = clockwork_embed_client(e.h);
+    const uint32_t end = assetsOf(c).bytes;
+    const auto commit = commitRaw(3, end, 64);
+
+    REQUIRE(clockwork_client_send(c, commit.ptr(), commit.size(), 0) == CLOCKWORK_OK);
+    render(e.h, 128, 64);
+    CHECK(replyAt(c, "/clockwork/asset/refused").argInt(0) == 3);
+
+    REQUIRE(clockwork_client_grow_assets(c, kPage) == CLOCKWORK_OK);
+    fill(assetsOf(c), end, 64, 0x33);
+    REQUIRE(clockwork_client_send(c, commit.ptr(), commit.size(), 0) == CLOCKWORK_OK);
+    render(e.h, 128, 64);
+    const auto ok = replyAt(c, "/clockwork/asset/committed");
+    REQUIRE(ok.address == "/clockwork/asset/committed");
+    CHECK(ok.argInt(0) == 3);
+}
+
+TEST_CASE("sandbox: growing the assets area past the module's memory limit returns E_TOO_BIG and the area keeps its size", "[sandbox][assets-grow]") {
+    Handle e;
+    REQUIRE(e.h != nullptr);
+    ClockworkClient* c = clockwork_embed_client(e.h);
+    const ClockworkRegion before = assetsOf(c);
+    CHECK(clockwork_client_grow_assets(c, 0x7fffffffu) == CLOCKWORK_E_TOO_BIG);
+    CHECK(clockwork_client_grow_assets(c, 0xffffffffu) == CLOCKWORK_E_TOO_BIG);
+    CHECK(clockwork_client_grow_assets(c, 0) == CLOCKWORK_OK);
+    CHECK(clockwork_client_grow_assets(nullptr, kPage) == CLOCKWORK_E_ARG);
+    const ClockworkRegion after = assetsOf(c);
+    CHECK(after.base == before.base);
+    CHECK(after.bytes == before.bytes);
+    // The area still grows after a refusal.
+    REQUIRE(clockwork_client_grow_assets(c, kPage) == CLOCKWORK_OK);
+    CHECK(assetsOf(c).bytes == before.bytes + kPage);
+}
+
+TEST_CASE("sandbox: the assets area grows from another thread while blocks render, and the guest reads every asset committed in a new part", "[sandbox][assets-grow]") {
+    Handle e;
+    REQUIRE(e.h != nullptr);
+    ClockworkClient* c = clockwork_embed_client(e.h);
+    constexpr int kGrows = 24;
+    constexpr uint32_t kStep = 16 * kPage, kBytes = 4096;
+    std::atomic<bool> done { false };
+    std::atomic<int> grown { 0 }, sent { 0 };
+    std::thread loader([&] {
+        // Catch2's assertions are for the test's own thread, so this one counts and the test checks the counts.
+        ClockworkRegion lane {};
+        for (int k = 0; k < kGrows; ++k) {
+            if (clockwork_client_region(c, CLOCKWORK_REGION_ASSETS, &lane) != CLOCKWORK_OK) break;
+            const uint32_t end = lane.bytes;
+            if (clockwork_client_grow_assets(c, kStep) != CLOCKWORK_OK) break;
+            if (clockwork_client_region(c, CLOCKWORK_REGION_ASSETS, &lane) != CLOCKWORK_OK || lane.bytes != end + kStep) break;
+            ++grown;
+            // The last bytes of the new part.
+            fill(lane, end + kStep - kBytes, kBytes, static_cast<uint32_t>(k));
+            const auto commit = commitRaw(100 + k, end + kStep - kBytes, kBytes);
+            if (clockwork_client_send(c, commit.ptr(), commit.size(), 0) == CLOCKWORK_OK) ++sent;
+        }
+        done.store(true);
+    });
+    int committed = 0, refused = 0;
+    const auto take = [&] {
+        ClockworkClientMessage m[64];
+        for (uint32_t n; (n = clockwork_client_poll(c, m, 64)) > 0;)
+            for (uint32_t i = 0; i < n; ++i) {
+                const auto a = osc_test::parseAddress(m[i].bytes, m[i].length);
+                if (a == "/clockwork/asset/committed") ++committed;
+                if (a == "/clockwork/asset/refused") ++refused;
+            }
+    };
+    while (!done.load()) { render(e.h, 64, 64); take(); }
+    loader.join();
+    render(e.h, 512, 64);
+    take();
+    CHECK(grown.load() == kGrows);
+    CHECK(sent.load() == kGrows);
+    CHECK(committed == kGrows);
+    CHECK(refused == 0);
 }
 
 TEST_CASE("sandbox: clockwork_client_wait returns when a reply arrives", "[sandbox]") {

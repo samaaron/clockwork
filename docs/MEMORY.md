@@ -116,7 +116,7 @@ by anything:
 | where the RT pool lives | heap | guest memory | falls out of the sizes |
 | how a sample is bound | `/b_allocPtr` with a guarded range | asset commit with a payload offset | "the web client's spelling" |
 | guard frames | every buffer | loaded samples only | none |
-| assets sizing | grows 4 → 768 MiB | 512 MiB reserved up front | none; native reserves address space too |
+| assets sizing | grows 4 → 768 MiB | 512 MiB reserved up front. The sandboxed engine's (`src/sandbox`) is the top of its module's memory, as on the web: the host's `assets_bytes` at boot, else 4 MiB, and it grows when a client asks (`clockwork_client_grow_assets`) up to the module's 2 GiB of memory | none; native reserves address space too |
 | pool bookkeeping | inside the assets area (SAB) | the client's own memory | none |
 | `/b_read`, `/b_write` | fail | work | none; the lanes exist on the web |
 | who intercepts buffer verbs | `send()` only | every transport | — |

@@ -629,6 +629,7 @@ CLI, a browser tab running the same code compiled to WebAssembly.
 | `clockwork_client_count_undelivered`       | count what the client could not deliver of what it took |
 | `clockwork_client_tap_*`                   | watch a ring without taking from it              |
 | `clockwork_client_region`                  | address metrics, the guest's window, the rings   |
+| `clockwork_client_grow_assets`             | make the assets area larger, where the engine's can grow |
 | `clockwork_client_clock` / `_beat_at`      | the tempo grid, so every binding agrees to the bit |
 | `clockwork_client_sample_clock` / `_ntp_at_frame` | the engine's time: which frame is heard when, to stamp a timed message from |
 | `clockwork_client_audio_tap_*`, `_scope_read` | read the audio a guest publishes in a tap, and the device's scope |

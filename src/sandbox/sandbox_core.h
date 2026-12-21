@@ -42,6 +42,14 @@
 //   not read those bytes until clockwork_tick() delivers that message, and
 //   `in` keeps the two in order. The returns lane works the same way in the
 //   other direction.
+//
+//   The assets lane is the top of module memory and grows while the module
+//   renders (clockwork_client_grow_assets). The client's thread takes the new
+//   pages from the system and stores the lane's new size in assetsBytes. It
+//   can write them at once. clockwork_tick() sets the module's memory size
+//   from assetsBytes before it delivers messages, so the module sees the
+//   pages before any message that refers to them. Module memory does not
+//   move when it grows (sandbox_module.h).
 #pragma once
 
 #include "sandbox_module.h"
@@ -57,6 +65,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <mutex>
 
 struct w2c_clockwork;
 
@@ -75,7 +84,11 @@ struct ClockworkCore {
     uint32_t sendBytes = 0;
     uint32_t copyAt = 0;       // scratch: output of the module's clockwork_client_copy(), copyBytes long
     uint32_t copyBytes = 0;
-    uint32_t assetsAt = 0, assetsBytes = 0, returnsAt = 0, returnsBytes = 0;
+    uint32_t assetsAt = 0, returnsAt = 0, returnsBytes = 0;
+    // The assets lane's size: the pages taken from the system so far. clockwork_client_grow_assets() raises it
+    // under `growing`, on a client's thread; clockwork_tick() sets the module's memory size from it.
+    std::atomic<uint32_t> assetsBytes { 0 };
+    std::mutex growing;
     uint32_t engineBytes = 0;  // size of the engine memory block: the arena plus the guest's memory
     static constexpr uint32_t kSmall = 4096;
 
@@ -170,7 +183,7 @@ ClockworkCore* core_of(const void* base);
 void queue_outside(ClockworkCore* core, const uint8_t* osc, uint32_t length, uint32_t token);
 
 // Returns a pointer to `bytes` bytes of module memory at `offset`, or null if the range is not inside the memory.
-// Don't keep the pointer: the memory can move when it grows.
+// For the thread that runs module code (sandbox_module.h).
 inline void* at(ClockworkCore* core, uint64_t offset, uint64_t bytes) {
     return clockwork_sandbox_at(core->module, offset, bytes);
 }

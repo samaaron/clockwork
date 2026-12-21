@@ -62,6 +62,12 @@ int clockwork_asset_pool_free(ClockworkAssetPool* pool, uint32_t offset) {
     return 0;
 }
 
+int clockwork_asset_pool_extend(ClockworkAssetPool* pool, uint32_t bytes) {
+    if (!pool || bytes < pool->size) return 1;
+    pool->size = bytes;
+    return 0;
+}
+
 uint32_t clockwork_asset_pool_free_bytes(const ClockworkAssetPool* pool) {
     if (!pool) return 0;
     uint64_t used = 0;

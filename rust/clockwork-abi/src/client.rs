@@ -279,6 +279,7 @@ extern "C" {
     pub fn clockwork_client_tap_missed(t: *const ClockworkClientTap) -> u64;
 
     pub fn clockwork_client_region(c: *mut ClockworkClient, id: ClockworkRegionId, out: *mut ClockworkRegion) -> ClockworkStatus;
+    pub fn clockwork_client_grow_assets(c: *mut ClockworkClient, bytes: u32) -> ClockworkStatus;
     pub fn clockwork_client_metrics(c: *mut ClockworkClient, out: *mut u32, max: u32) -> u32;
     pub fn clockwork_client_clock(c: *mut ClockworkClient, out: *mut ClockworkClientClock) -> ClockworkStatus;
     pub fn clockwork_client_beat_at(clock: *const ClockworkClientClock, ntp_seconds: f64) -> f64;

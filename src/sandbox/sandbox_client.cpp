@@ -13,6 +13,7 @@
 // CLOCKWORK_E_ABSENT, the status the API already has for a feature an engine
 // does not provide.
 #include "sandbox_core.h"
+#include "clockwork_module_layout.h"
 
 #include "client_send_tap.h"    // the MIDI outlets' copies
 
@@ -20,6 +21,7 @@
 #include "lanes/lanes_internal.h"
 
 #include <cstring>
+#include <mutex>
 #include <new>
 
 using clockwork::sandbox::Queued;
@@ -134,7 +136,8 @@ ClockworkStatus clockwork_client_clock(ClockworkClient* c, ClockworkClientClock*
 }
 
 // ASSETS and RETURNS are returned as pointers into module memory (sandbox_core.h explains why only these two).
-// METRICS is the copy clockwork_tick() refreshes after each block.
+// The pointers stay good: module memory does not move. ASSETS has the size clockwork_client_grow_assets() last
+// gave it. METRICS is the copy clockwork_tick() refreshes after each block.
 ClockworkStatus clockwork_client_region(ClockworkClient* c, ClockworkRegionId id, ClockworkRegion* out) {
     if (!c || !out) return CLOCKWORK_E_ARG;
     ClockworkCore* core = c->core;
@@ -145,13 +148,31 @@ ClockworkStatus clockwork_client_region(ClockworkClient* c, ClockworkRegionId id
         out->bytes = core->metricsWords * 4;
         return CLOCKWORK_OK;
     }
-    if (id == CLOCKWORK_REGION_ASSETS) { where = core->assetsAt; bytes = core->assetsBytes; }
+    if (id == CLOCKWORK_REGION_ASSETS) { where = core->assetsAt; bytes = core->assetsBytes.load(std::memory_order_acquire); }
     else if (id == CLOCKWORK_REGION_RETURNS) { where = core->returnsAt; bytes = core->returnsBytes; }
-    void* base = bytes ? clockwork::sandbox::at(core, where, bytes) : nullptr;
+    void* base = bytes ? clockwork_sandbox_lane(core->module, where, bytes) : nullptr;
     if (!base) return CLOCKWORK_E_ABSENT;
     out->base = base;
     out->bytes = bytes;
     out->writable = id == CLOCKWORK_REGION_ASSETS;
+    return CLOCKWORK_OK;
+}
+
+// Takes the pages from the system here, on the caller's thread, and stores the lane's new size. clockwork_tick()
+// sets the module's memory size from it before the next block's messages (sandbox_core.h).
+ClockworkStatus clockwork_client_grow_assets(ClockworkClient* c, uint32_t bytes) {
+    if (!c) return CLOCKWORK_E_ARG;
+    ClockworkCore* core = c->core;
+    const uint64_t page = 65536;
+    const uint64_t more = (static_cast<uint64_t>(bytes) + page - 1) / page * page;
+    const std::lock_guard<std::mutex> one(core->growing);
+    const uint64_t have = core->assetsBytes.load(std::memory_order_relaxed);
+    if (!have) return CLOCKWORK_E_ABSENT;
+    if (!more) return CLOCKWORK_OK;
+    const uint64_t end = core->assetsAt + have;
+    if (end + more > CLOCKWORK_MODULE_MAX_BYTES) return CLOCKWORK_E_TOO_BIG;
+    if (!clockwork_sandbox_commit(core->module, end, more)) return CLOCKWORK_E_NOMEM;
+    core->assetsBytes.store(static_cast<uint32_t>(have + more), std::memory_order_release);
     return CLOCKWORK_OK;
 }
 

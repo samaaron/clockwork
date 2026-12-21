@@ -689,6 +689,17 @@ void clockwork_client_count_undelivered(ClockworkClient* handle, uint32_t n) {
     pm->egress_frames_undelivered.fetch_add(n, std::memory_order_relaxed);
 }
 
+// This engine's assets area is one size from boot: address space, its pages
+// taken as they are written (docs/MEMORY.md). The sandboxed engine's grows
+// (src/sandbox/sandbox_client.cpp).
+ClockworkStatus clockwork_client_grow_assets(ClockworkClient* handle, uint32_t bytes) {
+    if (!handle) return CLOCKWORK_E_ARG;
+    ClockworkRegion assets {};
+    const ClockworkStatus st = clockwork_client_region(handle, CLOCKWORK_REGION_ASSETS, &assets);
+    if (st != CLOCKWORK_OK) return st;
+    return bytes ? CLOCKWORK_E_TOO_BIG : CLOCKWORK_OK;
+}
+
 ClockworkStatus clockwork_client_region(ClockworkClient* handle, ClockworkRegionId id,
                                         ClockworkRegion* out) {
     auto* c = reinterpret_cast<ClientImpl*>(handle);

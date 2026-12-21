@@ -564,6 +564,19 @@ typedef struct ClockworkRegion {
 ClockworkStatus clockwork_client_region(ClockworkClient* c, ClockworkRegionId id,
                                         ClockworkRegion* out);
 
+/* Makes the assets area at least `bytes` larger, for a client that has more
+ * to stage than it holds. Call it from the thread that stages (it may ask the
+ * system for memory), never from an audio callback. The area's base does not
+ * move and what is in it stays: ask clockwork_client_region for the new size,
+ * and tell the pool (clockwork_asset_pool_extend).
+ *
+ * CLOCKWORK_E_TOO_BIG: the area cannot be that large. An engine whose area
+ * is one size from boot answers this to every call: size that one when the
+ * engine is made (docs/MEMORY.md). CLOCKWORK_E_NOMEM: the system refused the
+ * memory. CLOCKWORK_E_ABSENT: no assets area. On all three the area is as it
+ * was. */
+ClockworkStatus clockwork_client_grow_assets(ClockworkClient* c, uint32_t bytes);
+
 /* ── Metrics ─────────────────────────────────────────────────────────────────
  *
  * The counters are a flat array of uint32, described by a schema the engine

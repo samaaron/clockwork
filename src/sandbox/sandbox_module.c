@@ -18,6 +18,8 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#else
+#include <sys/mman.h>
 #endif
 
 #define PAGE_BYTES 65536u
@@ -62,6 +64,36 @@ bool clockwork_sandbox_grow(ClockworkSandboxModule* m, uint64_t bytes, uint64_t*
     if (was == (uint64_t)-1) return false;
     if (offset_of_new) *offset_of_new = was * PAGE_BYTES;
     return true;
+}
+
+static uint64_t limit_of(const wasm_rt_memory_t* memory) { return memory->max_pages * (uint64_t)PAGE_BYTES; }
+
+bool clockwork_sandbox_commit(ClockworkSandboxModule* m, uint64_t from, uint64_t bytes) {
+    const wasm_rt_memory_t* memory = &m->instance.w2c_memory;
+    const uint64_t limit = limit_of(memory);
+    if (from % PAGE_BYTES || bytes % PAGE_BYTES || from > limit || bytes > limit - from) return false;
+    if (!bytes) return true;
+#if !WASM_RT_USE_MMAP
+    return false;   /* nothing is reserved to take pages in: growing would move the memory */
+#elif defined(_WIN32)
+    return VirtualAlloc(memory->data + from, (SIZE_T)bytes, MEM_COMMIT, PAGE_READWRITE) != NULL;
+#else
+    return mprotect(memory->data + from, (size_t)bytes, PROT_READ | PROT_WRITE) == 0;
+#endif
+}
+
+void clockwork_sandbox_publish(ClockworkSandboxModule* m, uint64_t bytes) {
+    wasm_rt_memory_t* memory = &m->instance.w2c_memory;
+    if (bytes <= memory->size || bytes > limit_of(memory)) return;
+    memory->pages = bytes / PAGE_BYTES;
+    memory->size = memory->pages * PAGE_BYTES;
+}
+
+void* clockwork_sandbox_lane(ClockworkSandboxModule* m, uint64_t offset, uint64_t bytes) {
+    const wasm_rt_memory_t* memory = &m->instance.w2c_memory;
+    const uint64_t limit = limit_of(memory);
+    if (offset > limit || bytes > limit - offset) return NULL;
+    return memory->data + offset;
 }
 
 /* ── Imports ───────────────────────────────────────────────────────────── */
