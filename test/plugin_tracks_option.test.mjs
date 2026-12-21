@@ -9,7 +9,9 @@
 // off in it and the bridge comes from a build of its own.
 //
 // Each case configures the tree as rust/clockwork-sys/build.rs does and reads
-// what the `clockwork` library would be compiled from. Nothing is built.
+// what the `clockwork` library would be compiled from. Nothing is built, but
+// the configure looks for what the device layer links: on Linux, ALSA's
+// headers (libasound2-dev), which CI's js and web jobs install for this file.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";

@@ -749,6 +749,14 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
+      # test/plugin_tracks_option.test.mjs configures the native tree with
+      # cmake, as clockwork-sys does, and on Linux the device layer's
+      # configure needs ALSA's headers (smoothie/CMakeLists.txt). Nothing
+      # else in this job is native.
+      - name: Install ALSA's headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev
       - uses: actions/setup-node@v6
         with:
           node-version: 22.x
@@ -779,6 +787,12 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
+      # The node tests run here too, against the built wasm, and one of them
+      # configures the native tree: see the js job.
+      - name: Install ALSA's headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev
       - uses: actions/setup-node@v6
         with:
           node-version: 22.x

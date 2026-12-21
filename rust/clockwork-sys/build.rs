@@ -43,16 +43,16 @@
 //!   existing tree to share it with a C++ host or the tests; it is
 //!   reconfigured with the options below on every run, which a configured
 //!   tree takes in a second.
+//! * `CLOCKWORK_SYS_CONFIG` — the CMake configuration, `Release` unless
+//!   said otherwise. Release for a debug binary is deliberate: rustc links
+//!   the release CRT on MSVC whatever the profile, and an engine compiled
+//!   -O0 is not an engine anyone wants to hear.
+//!
 //! PLUGIN TRACKS. Hosting plugins (`CLOCKWORK_PLUGINS`) is always off here: it
 //! builds the bridge process, a binary, and this tree links none. The
 //! `plugin-tracks` feature turns on `CLOCKWORK_PLUGIN_TRACKS` instead — the
 //! engine's side alone, which starts a bridge the host built elsewhere and
 //! talks to it. `DEP_CLOCKWORK_PLUGIN_TRACKS` says which was built.
-//!
-//! * `CLOCKWORK_SYS_CONFIG` — the CMake configuration, `Release` unless
-//!   said otherwise. Release for a debug binary is deliberate: rustc links
-//!   the release CRT on MSVC whatever the profile, and an engine compiled
-//!   -O0 is not an engine anyone wants to hear.
 //!
 //! `CMAKE_GENERATOR` is honoured by cmake itself. `CLOCKWORK_SYS_CMAKE_ARGS`
 //! passes extra `-D`s through, space-separated.
@@ -303,7 +303,7 @@ fn main() {
     // DEP_CLOCKWORK_PLUGIN_TRACKS: 1 when the engine answers /clockwork/track/*
     // (the `plugin-tracks` feature, or a tree that turned it on itself), so a
     // dependent's build script knows whether there is a bridge to ship.
-    let tracks = cache.0.get("CLOCKWORK_PLUGIN_TRACKS").is_some() && cache.flag("CLOCKWORK_PLUGIN_TRACKS");
+    let tracks = cache.0.contains_key("CLOCKWORK_PLUGIN_TRACKS") && cache.flag("CLOCKWORK_PLUGIN_TRACKS");
     println!("cargo:plugin_tracks={}", if tracks { 1 } else { 0 });
     println!("cargo:build_dir={}", build.display());
 }
