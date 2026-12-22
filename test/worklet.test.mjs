@@ -34,3 +34,33 @@ test("a retired worklet ignores every other message", async () => {
   assert.equal(p.egressListening, false);
   assert.deepEqual(sent, []);
 });
+
+// The frame count each clockwork_tick is given (ClockworkBlockTime +8, u64), for an engine that is up before the
+// first process(): `times` is the currentTime each process() reads.
+async function framesTicked(times, init = {}) {
+  const p = new Processor();
+  await p.handleMessage({ data: { type: "init", mode: "postMessage", ...init } });
+  const memory = new WebAssembly.Memory({ initial: 1 }), frames = [];
+  p.wasmMemory = memory;
+  p.blockTimePtr = 64;
+  p.wasmInstance = { exports: { clockwork_tick: (_, at) => { frames.push(Number(new BigUint64Array(memory.buffer, at + 8, 1)[0])); return 1; } } };
+  p.isInitialized = true;
+  try {
+    for (const t of times) {
+      globalThis.currentTime = t / 48000;
+      assert.equal(p.process([], [[new Float32Array(128)]], {}), true, "the browser goes on calling process()");
+    }
+  } finally { globalThis.currentTime = 0; }
+  return frames;
+}
+
+test("the engine is not given the first process() call's time, which WebKit leaves as it was when the worklet was made", async () => {
+  // The context was running while the engine loaded: 402 ms of audio between the worklet's making and its first block
+  // (Safari, 22 December 2026). Anchored on the old time, the clock was 402 ms ahead and took 3.4 s to settle.
+  const made = 1664, now = made + 19296;
+  assert.deepEqual(await framesTicked([made, now, now + 128, now + 256]), [now, now + 128, now + 256]);
+});
+
+test("an offline render's first block is rendered: its audio starts at frame 0", async () => {
+  assert.deepEqual(await framesTicked([0, 128, 256], { offline: true }), [0, 128, 256]);
+});

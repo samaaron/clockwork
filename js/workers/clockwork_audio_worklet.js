@@ -75,6 +75,7 @@ class ClockworkProcessor extends AudioWorkletProcessor {
         this.retired = false;
         this.stopWord = null;
         this.processCallCount = 0;
+        this.offline = false;          // on an OfflineAudioContext (init): its first block is rendered (process())
         this.lastRenderWall = 0;       // Date.now() at the last render (RESUME_GAP_MS)
         this.fadeInDone = 0;           // samples of the fade-in rendered, while one is under way (RESUME_FADE_SECONDS)
         this.fadeInLength = 0;
@@ -830,6 +831,7 @@ class ClockworkProcessor extends AudioWorkletProcessor {
                 }
                 // The latest a timed event may play (lanes.h): told to the engine once it is up
                 this.schedulerLateLimitMs = data.schedulerLateLimitMs | 0;
+                this.offline = !!data.offline;
 
                 if (this.mode === 'sab' && data.sharedBuffer) {
                     this.sharedBuffer = data.sharedBuffer;
@@ -1371,6 +1373,13 @@ class ClockworkProcessor extends AudioWorkletProcessor {
         if (!this.isInitialized) {
             return true;
         }
+
+        // The first call is not rendered. WebKit gives it the currentTime the worklet was made at, and the next call
+        // the right one. On a context that was already running while the engine loaded, the first is out of date by
+        // all of that time: a clock anchored on it is ahead by as much, and takes eight times as long to settle
+        // (kAnchorTakeUpShare). An offline context renders nothing while the engine loads, so its first call has the
+        // right time, and what it renders is the start of the audio asked for.
+        if (this.processCallCount === 1 && !this.offline) return true;
 
         // back after the audio was away: what follows fades in (RESUME_FADE_SECONDS)
         const wall = Date.now();

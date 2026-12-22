@@ -2413,6 +2413,7 @@ export class Clockwork {
       stopBuffer: this.#workletStop?.buffer ?? null,
       snapshotIntervalMs: this.#config.snapshotIntervalMs,
       schedulerLateLimitMs: this.#config.schedulerLateLimitMs,
+      offline: this.#audioSource === 'requests',
     });
 
     const loadWasmMsg = {
