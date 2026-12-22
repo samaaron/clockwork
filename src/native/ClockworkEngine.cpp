@@ -3637,17 +3637,35 @@ double ClockworkEngine::rateHeldElsewhere() {
     // function's to judge: a second, and nothing is said.
     using namespace std::chrono;
     const uint32_t want = static_cast<uint32_t>(std::max(16, session / (3 * buffer)));
-    const uint32_t first = mProcessor.processCount.value.load(std::memory_order_acquire);
-    const auto start = steady_clock::now();
-    const auto giveUp = start + seconds(1);
-    uint32_t count = first;
-    while (count - first < want && steady_clock::now() < giveUp) {
-        clockwork::wait_until(mProcessor.processCount, count, giveUp);
-        count = mProcessor.processCount.value.load(std::memory_order_acquire);
+    const auto clock = [this] {
+        return mCurrentConfig.deviceClockUs
+             ? microseconds(mCurrentConfig.deviceClockUs())
+             : duration_cast<microseconds>(steady_clock::now().time_since_epoch());
+    };
+    // The blocks so far and the time, read as one: read again if a block came
+    // in between. This thread may be held up between the two reads, and the
+    // blocks that came meanwhile would be counted without their time.
+    struct Reading { uint32_t blocks; microseconds at; };
+    const auto read = [&] {
+        for (;;) {
+            const uint32_t blocks = mProcessor.processCount.value.load(std::memory_order_acquire);
+            const auto at = clock();
+            if (mProcessor.processCount.value.load(std::memory_order_acquire) == blocks)
+                return Reading{blocks, at};
+        }
+    };
+    const Reading first = read();
+    Reading last = first;
+    while (last.blocks - first.blocks < want && last.at - first.at < seconds(1)) {
+        clockwork::wait_until(mProcessor.processCount, last.blocks, steady_clock::now() + seconds(1));
+        const Reading next = read();
+        if (next.blocks == last.blocks) return 0.0;   // a second and no block
+        last = next;
     }
-    const double elapsed = duration<double>(steady_clock::now() - start).count();
-    if (count - first < want || elapsed <= 0.0) return 0.0;
-    const double ratio = static_cast<double>(count - first) * buffer / (elapsed * session);
+    const uint32_t blocks = last.blocks - first.blocks;
+    const double elapsed = duration<double>(last.at - first.at).count();
+    if (blocks < want || elapsed <= 0.0) return 0.0;
+    const double ratio = static_cast<double>(blocks) * buffer / (elapsed * session);
 
     // The driver's word, read after the blocks: CoreAudio reports a rate
     // the engine has itself just set only some time later, so a report of

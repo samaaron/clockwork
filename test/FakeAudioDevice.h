@@ -103,6 +103,11 @@ struct FakeDeviceSpec {
     // Cycles its driver says the device missed since it opened.
     std::atomic<int> missedCycles { 0 };
 
+    // Its thread is held up once, as a busy machine does: after this many
+    // blocks, the next `heldUpFor` are late and come all at once. 0 = never.
+    // On wall time only. Set before the device starts.
+    int heldUpAfter = 0, heldUpFor = 0;
+
     // What the device played on its first output, when a case listens: every
     // block in the order played, and the sample count at each stop — where a
     // run of blocks ended. Null: nothing is kept.
@@ -195,6 +200,16 @@ struct FakeSystem {
     int64_t nowUs() const { return mNowUs.load(); }
     int64_t nowMs() const { return mNowUs.load() / 1000; }
 
+    // When the last block a device delivered was due, on wall time or the
+    // case's: moved by each block by exactly the time it plays for at the rate
+    // the device keeps, however late its thread ran. What the engine counts
+    // blocks against (Config::deviceClockUs).
+    int64_t playedUs() const { return mPlayedUs.load(); }
+    void blockDue(int64_t us) {
+        int64_t was = mPlayedUs.load();
+        while (us > was && !mPlayedUs.compare_exchange_weak(was, us)) {}
+    }
+
     // The device side of the clock (FakeAudioIODevice), under clockMutex.
     std::mutex                      clockMutex;
     std::condition_variable         clockCv;
@@ -203,6 +218,7 @@ struct FakeSystem {
 
 private:
     std::atomic<int64_t> mNowUs { 0 };
+    std::atomic<int64_t> mPlayedUs { 0 };
 };
 
 class FakeAudioIODevice : public juce::AudioIODevice {
@@ -412,6 +428,8 @@ private:
         auto next = std::chrono::steady_clock::now();
         FakeSystem& sys = *mSystem;
         double sampleTime = 0;   // the device's own clock, from 0 as it starts
+        double dueUs = static_cast<double>(sys.playedUs());   // when this block is due (FakeSystem::playedUs)
+        int blocks = 0;
         while (mPlaying.load()) {
             periodUs = 1e6 * mBufferSize / tickRateNow();
             period = std::chrono::microseconds(static_cast<int64_t>(periodUs));
@@ -439,6 +457,8 @@ private:
                     }
                 }
             }
+            sys.blockDue(static_cast<int64_t>(dueUs));
+            dueUs += periodUs;
             sampleTime += static_cast<double>(primary()->skipFrames.exchange(0));
             juce::AudioIODeviceCallbackContext context;
             context.deviceSampleTime = &sampleTime;
@@ -459,6 +479,7 @@ private:
                 sys.clockCv.notify_all();
             } else {
                 next += period;
+                if (++blocks == primary()->heldUpAfter) next -= period * primary()->heldUpFor;
                 std::this_thread::sleep_until(next);
             }
         }
@@ -794,6 +815,7 @@ inline ClockworkEngine::Config fakeEngineConfig(
     cfg.numOutputChannels    = 2;
     cfg.numInputChannels     = 0;   // skip mac aggregate-promotion CoreAudio reads
     cfg.hardwareDevice       = bootOutput;  // skip mac default-output CoreAudio reads
+    cfg.deviceClockUs        = [system] { return system->playedUs(); };
     cfg.drivers              = makeDrivers(std::move(system));
     return cfg;
 }

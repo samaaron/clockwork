@@ -212,6 +212,13 @@ public:
         // watchdogPoll() itself, so time passes only when the test says.
         // Empty: steady_clock, polled every watchdogPollMs on a thread.
         std::function<int64_t()> watchdogClockMs;
+        // The clock a device's blocks are counted against to find the rate it
+        // is run at (rateHeldElsewhere), for a test: microseconds from any
+        // origin, never going back. A fake device gives the time each block
+        // was due, so one whose thread is held up, and then delivers late
+        // blocks all at once, still measures at its own rate. Empty:
+        // steady_clock.
+        std::function<int64_t()> deviceClockUs;
         // The headless driver's clock, for a test: what time it is, how to
         // sleep until a time, and the wall clocks a block is stamped with
         // (HeadlessPacer). Set, the driver renders a block only when this

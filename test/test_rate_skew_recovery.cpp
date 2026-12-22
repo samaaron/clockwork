@@ -201,6 +201,22 @@ TEST_CASE("RateSkew: a device held at another rate when the engine boots on it i
     REQUIRE(fix.waitForReply("/dummy/pong", r, 2000));
 }
 
+TEST_CASE("RateSkew: a held device's rate is found at boot though its thread is held up "
+          "and its late blocks come all at once",
+          "[RateSkew][Watchdog][held]") {
+    // On a busy machine the fake device's thread wakes late and delivers what
+    // it owes in a burst. Fourteen blocks in no time, of the 125 counted,
+    // make 44.1k look like more than 48k by the wall clock.
+    auto sys = makeSimpleSystem();
+    auto& speakers = sys->at("Fake Speakers");
+    speakers.heldRate = 44100.0;
+    speakers.heldUpAfter = 40;
+    speakers.heldUpFor = 14;
+    EngineFixture fix(lyingDeviceConfig(sys));
+    CHECK(sessionRate(fix) == 44100);
+    CHECK(fix.engine().rateSkewRecoveryCount() == 0);
+}
+
 TEST_CASE("RateSkew: a device held at another rate when the engine is switched to it "
           "is never played at the wrong rate",
           "[RateSkew][Watchdog][held]") {
