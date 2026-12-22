@@ -1376,7 +1376,7 @@ class ClockworkProcessor extends AudioWorkletProcessor {
 
         // The first call is not rendered. WebKit gives it the currentTime the worklet was made at, and the next call
         // the right one. On a context that was already running while the engine loaded, the first is out of date by
-        // all of that time: a clock anchored on it is ahead by as much, and takes eight times as long to settle
+        // all of that time: a clock anchored on it is ahead by as much, and takes twice as long again to settle
         // (kAnchorTakeUpShare). An offline context renders nothing while the engine loads, so its first call has the
         // right time, and what it renders is the start of the audio asked for.
         if (this.processCallCount === 1 && !this.offline) return true;

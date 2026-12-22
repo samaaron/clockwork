@@ -21,13 +21,16 @@
  * blocks (settled), as what was scheduled before then lands off by that move.
  * The clock never steps on a wall reading: a wall set forward is
  * followed at the bound, as one set back is. A gap — no block rendered while
- * time passed: a stall, a context suspended, a sleep, a reload — is the
- * host's to see, against the audio it rendered (clockwork_audio_back), and it
- * anchors the clock afresh at the block back (resetAudioThreadTime), since a
- * clock that converges from seconds behind runs fast until it has caught up
- * and everything scheduled against it plays compressed. The audio thread
- * anchors itself on its first block, and a host at its audio start and after
- * a gap; nothing else writes its time, so no block reads an anchor another
+ * time passed — is the host's to see, against the audio it rendered
+ * (clockwork_audio_back). The block back does not say which kind it is: a
+ * thread that froze renders what it missed in the blocks to come, and the
+ * clock it had is right; a context suspended or a sleep loses it, and the
+ * clock is behind by the gap. So the clock goes on from its samples and
+ * settles afresh (settleAfresh): the window starts again while the audio is
+ * catching up (kCatchUpSeconds), and its median then moves the clock by what
+ * was lost, once, or by nothing. The audio thread anchors itself on its
+ * first block, and a host at its audio start; nothing else writes its time,
+ * so no block reads an anchor another
  * writer is half-way through (a start and a drift written into the arena in
  * separate steps let a new worklet over the same memory publish a mix of
  * old and new and step the clock back). Time never goes back: a reset has a
@@ -119,6 +122,10 @@ public:
     // count being left, where a freewheel clock from an origin goes on from.
     void   resetAudioThreadTime(double samplePosition, double sampleRate, double wallNtp,
                                 double renderedFrames = 0.0, double floorNtp = 0.0);
+    // The audio is back after a gap: the clock goes on from its samples and
+    // is judged against the wall again, as an anchor is. Counted as one
+    // (anchors()), and unsettled until it is over. Audio thread.
+    void   settleAfresh();
     // Whether a reset has anchored this clock yet.
     bool   anchored() const { return mBaseNTPBits.load(std::memory_order_relaxed) != 0; }
     // Cold boot: reset the clock to unanchored and clear the last published
@@ -135,7 +142,7 @@ public:
     }
     // For the metrics (publishClockMetrics): the clock against the host's
     // wall clock at the last block, microseconds, signed; and how many times
-    // it has been anchored afresh since boot.
+    // it has been anchored, or settled afresh after a gap, since boot.
     int32_t  lastDriftUs() const { return mLastDriftUs.load(std::memory_order_relaxed); }
     uint32_t anchors() const { return mAnchors.load(std::memory_order_relaxed); }
     // The settle (kAnchorSettleBlocks, kAnchorTakeUpShare): the anchor the
@@ -191,6 +198,7 @@ private:
     double                mSettleResidual[clockwork::kAnchorSettleBlocks]{};
     uint32_t              mSettleCount{clockwork::kAnchorSettleBlocks};
     double                mTakeUpSec{0.0};
+    double                mSettleLowSec{0.0};       // the residual the window under way started on
     // The settle under way: the move the window's last block chose, and the
     // blocks since the anchor. Audio thread only.
     double                mSettleMoveSec{0.0};

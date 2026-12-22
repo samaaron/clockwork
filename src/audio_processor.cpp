@@ -1448,9 +1448,9 @@ extern "C" {
     // the device thread back from a stall).
     // Measured against the audio rendered, a huge device buffer rendering a
     // block every 170 ms is not a gap. Over kClockStepSeconds the clock
-    // steps at this block: the host is told so and anchors it afresh (a
-    // clock converged from seconds behind runs fast until it has caught up,
-    // and everything scheduled against it plays compressed). Nothing that
+    // settles afresh (TimeSource::settleAfresh): it goes on from its samples
+    // until the audio keeps time again, then moves by what was lost, once,
+    // or not at all if the audio was caught up with. Nothing that
     // waited is dropped for it: what queued is delivered and what was
     // scheduled fires, late by the gap, as scsynth does after a
     // sleep — Clockwork drops a message only for want of room, and counts
@@ -3451,8 +3451,9 @@ extern "C" {
 
         // The engine's clock, kept here on every target (clock/TimeSource.h).
         // The host passed its frame count and clocks in `time`. This block:
-        //   - re-anchors the clock if the audio was away (clockwork_audio_back)
-        //     or the host's audio just started (clockwork_audio_starts);
+        //   - anchors the clock if the host's audio just started
+        //     (clockwork_audio_starts);
+        //   - has it settle afresh if the audio was away (clockwork_audio_back);
         //   - otherwise slews it toward the host's wall clock;
         //   - publishes the block's first frame and its NTP time to the sample
         //     clock, as DAC time when the host reported an output latency, for
@@ -3478,26 +3479,28 @@ extern "C" {
             LinkAudioHost* link = cc.link_audio.load(std::memory_order_acquire);
 #endif
             const bool asked = cc.anchor_requested.load(std::memory_order_acquire);
-            const bool anchoring = !clk->audioThreadAnchored() || gap || asked;
+            const bool anchoring = !clk->audioThreadAnchored() || asked;
             const uint32_t settles = clk->clockSettles();
             if (anchoring) {
                 if (asked) cc.anchor_requested.store(false, std::memory_order_release);
                 clk->resetAudioThreadTime(sample_pos, rate, time.wall_ntp,
                                           clk->floorRenderNtp(time.output_latency_frames));
-#ifndef __EMSCRIPTEN__
-                if (link) link->resetBlockClock();
-#endif
+            } else if (gap) {
+                clk->settleAudioThreadTime();
             }
+#ifndef __EMSCRIPTEN__
+            if (link && (anchoring || gap)) link->resetBlockClock();
+#endif
             current_ntp = clk->updateAudioThreadNTP(sample_pos, rate, time.wall_ntp);
             if (const double drift = clk->takeDriftReport(); drift != 0.0)
                 clockwork_log(core, "[clock] wall clock and audio clock have diverged by %+.1f ms", drift * 1000.0);
             clk->publishSampleClock(sample_pos, rate, current_ntp, time.output_latency_frames);
-            // Publish the clock metrics immediately on an anchor, and on the
+            // Publish the clock metrics immediately on an anchor or a gap, and on the
             // block its settle is over, not at the next flush, so readers and
             // the history see each on its block. The waits for the settle are
             // answered on that block too.
             const bool settled_now = clk->clockSettles() != settles;
-            if (anchoring || settled_now) clk->publishClockMetrics(metrics, current_ntp, 4.0);
+            if (anchoring || gap || settled_now) clk->publishClockMetrics(metrics, current_ntp, 4.0);
             if (cc.settled_waiting != 0 && clk->clockSettled()) answer_settled_waits(st, *clk);
 #ifndef __EMSCRIPTEN__
             // The block's Link stamp: the host's link_host_micros when it gave one, else derived from the clock.

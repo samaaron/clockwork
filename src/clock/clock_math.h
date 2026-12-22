@@ -60,7 +60,14 @@ inline constexpr uint32_t kAnchorSettleBlocks = 64;
 // block's length a block — so a reader never sees time go back and the clock
 // is on the wall again within a few dozen blocks; what is scheduled meanwhile
 // lands late by at most what is still to take up.
-inline constexpr double kAnchorTakeUpShare = 0.125;
+inline constexpr double kAnchorTakeUpShare = 0.5;
+// A thread that froze renders the blocks it missed faster than they play: each
+// is nearer the wall than the last, and none says where the clock will be. So
+// a reading lower than the one the window started on by more than this starts
+// the window again, and the median is of audio that keeps time. Over a device
+// buffer (~20 ms, which a browser renders in one burst). A host whose bursts
+// are longer starts again on its first and on none after, as they go no lower.
+inline constexpr double kCatchUpSeconds = 0.025;
 // What is scheduled while an anchor settles lands off by the move the settle
 // makes, so a client that wants its first events in time waits for the clock
 // to settle (/clockwork/clock/settled/wait), and is answered on the block it
@@ -70,10 +77,10 @@ inline constexpr uint32_t kSettledWaits = 16;
 
 // The audio was away (clockwork_audio_back): the gap is the time that passed
 // since the last block less the audio rendered in it, measured by the host as
-// it hands each block over. Over this the host anchors the clock afresh at the
-// block back, rather than letting it converge (TimeSource): a clock that
-// converges from behind runs fast until it has caught up, and everything
-// scheduled against it plays compressed. Under this the IIR takes it up, a
+// it hands each block over. Over this the clock settles afresh
+// (TimeSource::settleAfresh), and moves once by what was lost, rather than
+// converging: a clock that converges from behind runs fast until it has caught
+// up, and everything scheduled against it plays compressed. Under this the IIR takes it up, a
 // bounded share a block (kClockSlewPerBlock), as it takes up a browser
 // rendering its quanta in bursts (a reading swings by a device buffer, ~20 ms).
 inline constexpr double kClockStepSeconds = 0.1;

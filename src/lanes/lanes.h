@@ -355,8 +355,9 @@ bool     clockwork_host_midi_stats(ClockworkCore* core, ClockworkHostMidiStats* 
  * asks once a block as it hands its
  * time over, BEFORE its clock moves, with its own count of the audio rendered
  * (audio_secs, seconds from any origin): true when the gap is over
- * kClockStepSeconds, and the tick re-anchors the clock at this block
- * (resetAudioThreadTime). Nothing queued is dropped for a gap: it is
+ * kClockStepSeconds, and the tick has the clock settle afresh
+ * (TimeSource::settleAfresh): it moves by what was lost once the audio keeps
+ * time again, and not at all when the audio catches up. Nothing queued is dropped for a gap: it is
  * delivered, late by the gap; a host that wants it gone says so
  * (clockwork_ingress_mark_stale). A host asks clockwork_audio_starts as its
  * audio starts —

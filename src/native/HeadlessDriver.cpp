@@ -207,7 +207,7 @@ void HeadlessDriver::processBlock(double& samplePos, HeadlessPacer& pacer) {
 int64_t HeadlessDriver::cappedNextWake(int64_t nextWakeNs, int64_t nowNs) {
     constexpr auto kMaxLagNs = static_cast<int64_t>(clockwork::kClockStepSeconds * 1e9);
     if (nowNs - nextWakeNs > kMaxLagNs)
-        return nowNs;   // a gap: the backlog is dropped and the clock steps
+        return nowNs;   // a gap: the backlog is dropped, and the clock settles afresh and moves on by it
     return nextWakeNs;
 }
 

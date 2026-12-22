@@ -17,7 +17,7 @@
  *     is scheduled on it stays where its sender put it — and the clock never
  *     runs backwards; a wall clock that went forward is followed the same
  *     way, at the bound: a gap is the host's to see (clockwork_audio_back),
- *     and it anchors the clock afresh (resetAudioThreadTime);
+ *     and the clock settles afresh (settleAfresh);
  *   - a wall clock that went back never takes the clock back: the clock
  *     eases toward it at the bound, still advancing with its samples;
  *   - sample accounting mismatched with the wall rate beyond the bound is a
@@ -238,7 +238,7 @@ TEST_CASE("TimeSource: an anchor that read late is not moved back by the settle;
     }
     REQUIRE(prev - rig.wall == Approx(0.0055).margin(kUlp));
     // Taken up: never back, no slower than the share says, and done in the
-    // blocks the share says (5.5 ms at an eighth of 2.67 ms a block: 17).
+    // blocks the share says (5.5 ms at half of 2.67 ms a block: 5).
     const uint32_t blocks = static_cast<uint32_t>(std::ceil(0.0055 / (clockwork::kAnchorTakeUpShare * kDt)));
     for (uint32_t i = 0; i < blocks; ++i) {
         const double ntp = rig.step();
@@ -297,12 +297,12 @@ TEST_CASE("TimeSource: a settle that moves the clock on ends on the window's las
 
 TEST_CASE("TimeSource: a settle that slows the clock ends on the block its slowing does, and says it moved back "
           "and in how many blocks", "[TimeSource][settled]") {
-    // The anchor read late, the clock 5.5 ms ahead of the wall: the window, then 17 blocks of slowing (an eighth of
+    // The anchor read late, the clock 5.5 ms ahead of the wall: the window, then 5 blocks of slowing (half of
     // 2.67 ms a block), and only then is the clock on the wall.
     ClockRig rig;
     rig.anchorOn(rig.trueWall() + 0.0055);
     const uint32_t slowing = static_cast<uint32_t>(std::ceil(0.0055 / (clockwork::kAnchorTakeUpShare * kDt)));
-    REQUIRE(slowing == 17);
+    REQUIRE(slowing == 5);
     for (uint32_t k = 0; k + 1 < clockwork::kAnchorSettleBlocks + slowing; ++k) {
         CHECK_FALSE(rig.ts.settled());
         rig.step();
@@ -360,13 +360,13 @@ TEST_CASE("TimeSource: a clock never anchored is not settled; a freewheeling clo
 }
 
 TEST_CASE("TimeSource: a wall clock that went forward is followed no faster than the bound; "
-          "a gap is the host's to say (resetAudioThreadTime)", "[TimeSource]") {
+          "a gap is the host's to say (settleAfresh)", "[TimeSource]") {
     // The wall stepped forward under a clock whose samples kept coming (a
     // system clock set by hand): not a gap. The clock is the ruler, and
     // follows at the bound a block, as it does a wall set back. The audio
     // away is measured by the host against the audio it rendered
-    // (clockwork_audio_back), which anchors the clock afresh at the block
-    // back; the clock itself never steps on a wall reading.
+    // (clockwork_audio_back), which has the clock settle afresh; the clock
+    // itself never steps on a wall reading.
     ClockRig rig;
     for (int i = 0; i < 500; ++i) rig.step();
     const uint32_t anchors = rig.ts.anchors();
@@ -382,9 +382,10 @@ TEST_CASE("TimeSource: a wall clock that went forward is followed no faster than
     REQUIRE(rig.ts.anchors() == anchors);
     REQUIRE(rig.wall - prev > 0.99);   // still nearly the whole second behind the wall
 
-    // The host says the audio was away: anchored afresh, on the wall at once.
-    rig.anchorOn(rig.trueWall());
-    REQUIRE(rig.ts.now() == Approx(rig.wall).margin(1e-6));
+    // The host says the audio was away: settled afresh, on the wall when the window is over.
+    rig.ts.settleAfresh();
+    rig.settle();
+    REQUIRE(rig.ts.now() == Approx(rig.wall).margin(2 * kUlp));
     REQUIRE(rig.ts.anchors() == anchors + 1);
 }
 
@@ -499,6 +500,111 @@ TEST_CASE("TimeSource: the drift line stays quiet while an anchor settles, and i
     rig.stall(0.006);
     rig.step();
     REQUIRE(rig.ts.driftReports() == 1);
+}
+
+// ── The audio back after a gap ──────────────────────────────────────────────
+//
+// A thread that froze renders the blocks it missed one after another, and the
+// clock it had is right; a suspended context or a sleep loses them, and the
+// clock is behind by the gap. The first block back is the same in both. So the
+// clock goes on from its samples and settles afresh (settleAfresh), and is
+// judged once the audio keeps time again. Measured in Chromium and WebKit,
+// December 2026: an audio thread held for 300 ms is caught up in ~120 blocks,
+// ~2.5 ms a block; a suspend shows whole on the first block and stays.
+
+namespace {
+// Blocks a millisecond or less apart until the audio has caught the wall up.
+template <class Each> void catchUp(ClockRig& rig, double cost, Each each) {
+    while (rig.ahead > 0.0) each(rig.step(kBlock, cost));
+}
+uint32_t blocksToSettle(ClockRig& rig) {
+    uint32_t blocks = 0;
+    while (!rig.ts.settled() && blocks < 5000) { rig.step(); ++blocks; }
+    return blocks;
+}
+} // namespace
+
+TEST_CASE("TimeSource: a freeze that is caught up with never moves the clock from its samples",
+          "[TimeSource][gap][settled]") {
+    for (const double cost : { 0.0002, 0.0008 }) {   // the wall time each block of the catch-up takes
+        for (const double away : { 0.15, 0.3, 0.8 }) {
+            CAPTURE(cost, away);
+            ClockRig rig;
+            rig.stall(away);
+            rig.ts.settleAfresh();
+            double prev = rig.ts.now();
+            const auto onItsSamples = [&](double ntp) {
+                REQUIRE(ntp - prev == Approx(kDt).margin(clockwork::kClockSlewPerBlock + kUlp));
+                prev = ntp;
+            };
+            catchUp(rig, cost, [&](double ntp) { onItsSamples(ntp); REQUIRE_FALSE(rig.ts.settled()); });
+            CHECK(blocksToSettle(rig) <= clockwork::kAnchorSettleBlocks);
+            CHECK(std::abs(rig.ts.settleMoveUs()) < 3000);   // at most what the last block of the catch-up was over by
+            CHECK(std::abs(rig.ts.now() - rig.trueWall()) < 1e-4);
+        }
+    }
+}
+
+TEST_CASE("TimeSource: audio that was lost moves the clock on once, when the window is over",
+          "[TimeSource][gap][settled]") {
+    for (const double away : { 0.15, 1.0, 3600.0 }) {
+        CAPTURE(away);
+        ClockRig rig;
+        rig.stall(away);
+        rig.ts.settleAfresh();
+        double prev = rig.ts.now();
+        for (uint32_t k = 0; k + 1 < clockwork::kAnchorSettleBlocks; ++k) {
+            const double ntp = rig.step();
+            REQUIRE(ntp - prev == Approx(kDt).margin(kUlp));
+            REQUIRE_FALSE(rig.ts.settled());
+            prev = ntp;
+        }
+        CHECK(rig.step() == Approx(rig.trueWall()).margin(2 * kUlp));
+        CHECK(rig.ts.settled());
+        CHECK(rig.ts.settleMoveUs() == Approx(std::min(away * 1e6, 2147483647.0)).margin(2));
+        CHECK(rig.ts.settleBlocks() == clockwork::kAnchorSettleBlocks);
+    }
+}
+
+TEST_CASE("TimeSource: a freeze caught up with in part moves the clock on by the part that was lost",
+          "[TimeSource][gap][settled]") {
+    ClockRig rig;   // 300 ms, of which 90 never come: WebKit's first
+    rig.stall(0.3);
+    rig.ts.settleAfresh();
+    while (rig.ahead > 0.09) rig.step(kBlock, 0.0002);
+    blocksToSettle(rig);
+    CHECK(rig.ts.settleMoveUs() == Approx(90000).margin(3000));
+    CHECK(std::abs(rig.ts.now() - rig.trueWall()) < 1e-4);
+}
+
+TEST_CASE("TimeSource: a clock anchored on the first block of a catch-up is settled only once it is on the wall",
+          "[TimeSource][gap][settled]") {
+    // The audio froze as it started: there is no clock from before it, and the anchor is ahead by the whole freeze.
+    for (const double away : { 0.1, 0.3, 0.5 }) {
+        CAPTURE(away);
+        ClockRig rig;
+        rig.stall(away);
+        rig.anchorOn(rig.trueWall());
+        catchUp(rig, 0.0005, [&](double) { REQUIRE_FALSE(rig.ts.settled()); });
+        const double slowing = away / (clockwork::kAnchorTakeUpShare * kDt);
+        CHECK(blocksToSettle(rig) <= clockwork::kAnchorSettleBlocks + std::ceil(slowing));
+        CHECK(std::abs(rig.ts.now() - rig.trueWall()) < 1e-4);
+    }
+}
+
+TEST_CASE("TimeSource: a host that always renders in long bursts settles: only a new low starts the window again",
+          "[TimeSource][gap][settled]") {
+    // 36 blocks (96 ms) every 96 ms, 0.1 ms apart: each burst runs far ahead of its first reading, and none
+    // further than the one before.
+    ClockRig rig;
+    rig.stall(1.0);
+    rig.anchorOn(rig.trueWall());
+    uint32_t blocks = 0;
+    while (!rig.ts.settled() && blocks < 5000) {
+        rig.step(kBlock, blocks % 36 == 0 ? 0.096 - 35 * 0.0001 : 0.0001);
+        ++blocks;
+    }
+    CHECK(blocks <= 36 + clockwork::kAnchorSettleBlocks + std::ceil(0.096 / (clockwork::kAnchorTakeUpShare * kDt)));
 }
 
 // ── Several blocks rendered for one request, all given the same wall reading ──

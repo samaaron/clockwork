@@ -399,6 +399,10 @@ void ClockworkClock::resetAudioThreadTime(double samplePosition, double sampleRa
                                            static_cast<double>(engineFrames()), floorNtp);
 }
 
+void ClockworkClock::settleAudioThreadTime() {
+    mImpl->timeSource.settleAfresh();
+}
+
 bool ClockworkClock::audioThreadAnchored() const {
     return mImpl->timeSource.anchored();
 }

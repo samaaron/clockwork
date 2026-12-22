@@ -138,7 +138,7 @@ unsafe extern "C" {
     pub fn clockwork_client_gone(core: *mut ClockworkCore);
     // clockwork_audio_back: called by the tick every block with the host's
     // clocks and its rendered audio in seconds; returns true when the audio
-    // was away, in which case the clock re-anchors at that block. Nothing
+    // was away, in which case the clock settles afresh from it. Nothing
     // that waited is dropped. clockwork_audio_starts: the host's audio is
     // starting (a device opened, an embedded host attached); the next block
     // re-anchors the clock.

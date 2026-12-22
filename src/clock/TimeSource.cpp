@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 
 using clockwork::bitsToDouble;
 using clockwork::doubleToBits;
@@ -124,6 +125,13 @@ double TimeSource::updateAudioThreadNTP(double samplePosition, double sampleRate
     mLastSamplePos = samplePosition;
     double pull = 0.0;
     if (!windowOver) {
+        // A new low: the audio is catching up with a freeze, each block
+        // nearer the wall than the last, and the readings before this one
+        // are the freeze's. The window starts again (kCatchUpSeconds).
+        if (drift < mSettleLowSec - clockwork::kCatchUpSeconds) {
+            mSettleLowSec = drift;
+            mSettleCount = 0;
+        }
         mSettleResidual[mSettleCount++] = drift;
         if (mSettleCount == clockwork::kAnchorSettleBlocks) {
             const double residual = settledResidual();
@@ -197,12 +205,17 @@ void TimeSource::resetAudioThreadTime(double samplePosition, double sampleRate, 
     mBaseNTPBits.store(doubleToBits(newBaseNTP), std::memory_order_relaxed);
     mCurrentAudioThreadNTPBits.store(doubleToBits(newBaseNTP + sampleOffsetSec + globalOffsetSeconds()),
                                      std::memory_order_release);
+    mLastSamplePos = samplePosition;
+    settleAfresh();
+}
+
+void TimeSource::settleAfresh() {
     mDriftSmoothedSec = 0.0;
-    mSettleCount = 0;   // the anchor settles over the blocks to come (updateAudioThreadNTP)
+    mSettleCount = 0;   // over the blocks to come (updateAudioThreadNTP)
+    mSettleLowSec = std::numeric_limits<double>::infinity();
     mTakeUpSec = 0.0;
     mSettleMoveSec = 0.0;
     mBlocksSinceAnchor = 0;
-    mLastSamplePos = samplePosition;
     mLastDriftUs.store(0, std::memory_order_relaxed);
     mAnchors.fetch_add(1, std::memory_order_relaxed);
 }

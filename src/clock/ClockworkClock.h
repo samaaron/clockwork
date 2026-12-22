@@ -262,10 +262,11 @@ public:
     double takeDriftReport();
     void   resetAudioThreadTime(double samplePosition, double sampleRate, double wallNtp,
                                 double floorNtp = 0.0);
+    void   settleAudioThreadTime();   // the audio is back after a gap (TimeSource::settleAfresh)
     bool   audioThreadAnchored() const;
     void   unanchorAudioThread();   // a cold boot: the clock starts over (TimeSource::unanchor)
     int32_t  clockDriftUs() const;    // the clock against the host's wall at the last block (TimeSource::lastDriftUs)
-    uint32_t clockAnchors() const;    // anchored afresh since boot (TimeSource::anchors)
+    uint32_t clockAnchors() const;    // anchored, or settled afresh, since boot (TimeSource::anchors)
     // The anchor's settle (TimeSource::settled): whether it is over, the
     // anchor it was over for last, how far it moved the clock (µs, signed)
     // and in how many blocks.

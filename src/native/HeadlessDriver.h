@@ -86,8 +86,8 @@ public:
     // keeps its deadline and renders what it owes back to back: a starved
     // machine wakes it late, but time is not lost. Behind by more than
     // that, it re-anchors to now and drops the backlog: that is a sleep or
-    // a thread held for a long time, and the clock steps for it as the gap
-    // rule says, rather than replaying seconds of audio in a burst. Pure.
+    // a thread held for a long time, and the clock settles afresh and moves
+    // on by it, as the gap rule says, rather than replaying seconds of audio in a burst. Pure.
     // The sample position is unaffected either way; audio stays
     // sample-continuous.
     static int64_t cappedNextWake(int64_t nextWakeNs, int64_t nowNs);

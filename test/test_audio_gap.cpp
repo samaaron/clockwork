@@ -8,7 +8,8 @@
  * rendered in it, measured once a block where the host hands its time over,
  * by its monotonic clock where it has one (a system clock set by hand is not
  * a gap) and by its wall clock otherwise. Over kClockStepSeconds the clock
- * steps at that block. Nothing that waited is dropped for a gap: it plays,
+ * settles afresh: it goes on from its samples until the audio keeps time, and
+ * moves then by what was lost, if anything was. Nothing that waited is dropped for a gap: it plays,
  * late by the gap. One line says the gap, and nothing else does. A huge
  * device buffer renders a block every 170 ms by
  * design and is not a gap: measuring against the audio rendered is what
@@ -20,10 +21,12 @@
 #include "EngineFixture.h"
 #include "FakeAudioDevice.h"
 #include "clock/ClockworkClock.h"
+#include "clock/clock_math.h"
 #include "lanes/lanes.h"
 #include "clockwork_client.h"
 #include "metrics_schema.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <thread>
@@ -187,7 +190,7 @@ double publishedClock(EngineFixture& fix) {
 
 }  // namespace
 
-TEST_CASE("the tick keeps the engine's clock, on every host: a block after a gap anchors it afresh there",
+TEST_CASE("the tick keeps the engine's clock, on every host: after a gap it settles afresh, and moves on by what was lost",
           "[gap][clock][tick][engine]") {
     // The host passes its frame count and clocks to the tick; the engine
     // anchors, slews and publishes its one clock. No host keeps a clock of
@@ -207,12 +210,44 @@ TEST_CASE("the tick keeps the engine's clock, on every host: a block after a gap
     CHECK(anchors(fix) == anchored);
     CHECK(publishedClock(fix) == Catch::Approx(wall0 + 0.05).margin(0.01));
 
-    // 0.75 s passed, 0.15 s of audio rendered: the clock re-anchors at this block, on the wall clock.
+    // 0.75 s passed, 0.15 s of audio rendered. The block back does not say whether the rest is lost or late: the
+    // clock goes on from its samples.
     const ClockworkBlockTime t = tick(fix, 9600, wall0 + 0.8, mono0 + 0.8);
     CHECK(anchors(fix) == anchored + 1);
-    CHECK(t.block_ntp == Catch::Approx(wall0 + 0.8).margin(1e-5));
+    CHECK(t.block_ntp == Catch::Approx(wall0 + 0.2).margin(0.01));
     CHECK(publishedClock(fix) == Catch::Approx(t.block_ntp).margin(1e-9));
+    // The blocks after it come on time, so the 0.6 s is lost: the clock is on the wall when the window is over.
+    ClockworkBlockTime on{};
+    const auto after = [](uint32_t k) { return k * 128 / 48000.0; };
+    for (uint32_t k = 1; k < clockwork::kAnchorSettleBlocks; ++k)
+        on = tick(fix, 9600 + k * 128, wall0 + 0.8 + after(k), mono0 + 0.8 + after(k));
+    CHECK(on.block_ntp == Catch::Approx(wall0 + 0.8 + after(clockwork::kAnchorSettleBlocks - 1)).margin(1e-5));
+    CHECK(anchors(fix) == anchored + 1);
     CHECK(resumed.count() == 1);
+}
+
+TEST_CASE("the tick after a freeze that is caught up with leaves the engine's clock where it was",
+          "[gap][clock][tick][engine]") {
+    auto cfg = pumped();
+    cfg.freewheelClock = false;
+    EngineFixture fix(cfg);
+    const double wall0 = wallClockNTP();
+    const double mono0 = clockwork::monotonicSeconds();
+    clockwork_audio_starts(fix.engine().core(), wall0, mono0);
+    const auto at = [](uint64_t frames) { return frames / 48000.0; };
+    // Settled first, so the clock before the freeze is one to keep.
+    uint64_t frames = 0;
+    for (uint32_t k = 0; k <= clockwork::kAnchorSettleBlocks; ++k, frames += 128)
+        tick(fix, frames, wall0 + at(frames), mono0 + at(frames));
+    // 300 ms with no block, then the blocks that were due in it, 0.2 ms apart, then blocks on time.
+    double now = at(frames) + 0.3;
+    double worst = 0.0;
+    for (int k = 0; k < 300; ++k, frames += 128) {
+        const ClockworkBlockTime t = tick(fix, frames, wall0 + now, mono0 + now);
+        worst = std::max(worst, std::abs(t.block_ntp - (wall0 + at(frames))));
+        now = std::max(now + 0.0002, at(frames + 128));
+    }
+    CHECK(worst < 0.003);
 }
 
 TEST_CASE("the tick on a freewheeling clock sees no gap, having no wall clock", "[gap][clock][tick][engine]") {

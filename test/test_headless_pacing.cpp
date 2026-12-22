@@ -13,8 +13,8 @@
  * These cases hand the driver a FakePacer and say exactly when it wakes,
  * so the rule is pinned without a timer in sight: a late wake under the
  * clock's own gap threshold (kClockStepSeconds) renders everything owed and
- * time stays on the wall; a wake past it drops the backlog and the clock
- * steps, as it does for a sleep.
+ * time stays on the wall; a wake past it drops the backlog, and the clock
+ * settles afresh and moves on by it, as it does for a sleep.
  */
 #include <catch2/catch_test_macros.hpp>
 #include "EngineFixture.h"
@@ -102,17 +102,22 @@ TEST_CASE("HeadlessDriver: wakes 85 ms late still render every block, and the cl
     CHECK(std::fabs(p.clockBehindWall()) < 2.0 * kBlockNs / 1e9);
 }
 
-TEST_CASE("HeadlessDriver: a wake two seconds late drops the backlog and the clock steps to the wall",
+TEST_CASE("HeadlessDriver: a wake two seconds late drops the backlog, and the clock moves on to the wall once it has settled",
           "[HeadlessDriver][pacing]") {
     // A sleep, or a thread held for longer than the clock's gap threshold:
     // replaying two seconds of blocks would be two seconds of audio in a
-    // burst, so they are dropped, and the clock steps as the gap rule says.
+    // burst, so they are dropped. The clock settles afresh, as the gap rule
+    // says, and is on the wall when its window is over.
     Paced p;
     const uint32_t before = p.blocks();
     p.pacer->advanceMs(2000);
     REQUIRE(p.pacer->settle());
     CHECK(p.blocks() - before <= 2);
-    CHECK(std::fabs(p.clockBehindWall()) < 0.05);
+    for (uint32_t i = 0; i < clockwork::kAnchorSettleBlocks; ++i) {
+        p.pacer->advance(kBlockNs);
+        REQUIRE(p.pacer->settle());
+    }
+    CHECK(std::fabs(p.clockBehindWall()) < 2.0 * kBlockNs / 1e9);
 }
 
 TEST_CASE("HeadlessDriver: the catch-up rule is the clock's gap threshold", "[HeadlessDriver][pacing]") {
