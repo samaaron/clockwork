@@ -1431,12 +1431,15 @@ extern "C" {
         mark_ingress(core, CLOCKWORK_REFUSED_STALLED, true);
     }
 
-    // A bundle whose time is not yet come at `blockTime`, this block's start
-    // in OSC time: it plays on time whatever it waited through.
-    static bool bundle_for_later(const uint8_t* payload, uint32_t payload_size, clockwork::Timetag blockTime) {
+    // True for a bundle due at or after `now`: it can still play on time.
+    // `now` is the host's wall clock at this block. After a gap the engine's
+    // clock is behind the wall clock until it has settled
+    // (TimeSource::settleAfresh), so by the engine's clock a bundle that came
+    // due during the gap would look early.
+    static bool bundle_for_later(const uint8_t* payload, uint32_t payload_size, clockwork::Timetag now) {
         if (!clockwork_is_bundle(payload, payload_size)) return false;
         const clockwork::Timetag tt = clockwork_bundle_timetag(payload);
-        return !tt.isImmediate() && tt >= blockTime;
+        return !tt.isImmediate() && tt >= now;
     }
 
     // THE AUDIO WAS AWAY: the one rule, on every target. The gap is the time
@@ -3650,6 +3653,7 @@ extern "C" {
             // clockwork's.
             const auto currentOscTime = clockwork::Timetag::fromNtpSeconds(current_ntp);
             const auto nextOscTime    = currentOscTime + build.block_step;
+            const auto dueBy          = clk && rate > 0.0 ? clockwork::Timetag::fromNtpSeconds(clk->blockWallNtp()) : currentOscTime;
 
             // A host with MIDI ports of its own (lanes.h): what the last
             // block sent to its port has been read, and what it has handed
@@ -3687,7 +3691,7 @@ extern "C" {
                                 &metrics->messages_dropped,
                                 &metrics->messages_sequence_gaps },
                 MAX_MESSAGES_PER_FRAME,
-                [&st, currentOscTime, &in](uint32_t token, const uint8_t* payload,
+                [&st, currentOscTime, dueBy, &in](uint32_t token, const uint8_t* payload,
                                  uint32_t payload_size, uint32_t seq) -> ClockworkDrainVerdict {
                     // Below the mark: written for a generation that has
                     // closed, or while the audio was away — refused to its
@@ -3700,7 +3704,7 @@ extern "C" {
                     // a client sends as the audio comes back is not stale.
                     if (const RingMark* mark = in.marks.of(seq);
                         mark && !clockwork_sys_answers_without_guest(payload, payload_size)
-                        && !(mark->onlyDue && bundle_for_later(payload, payload_size, currentOscTime)))
+                        && !(mark->onlyDue && bundle_for_later(payload, payload_size, dueBy)))
                         return refuse_when_room(st, token, payload, payload_size,
                                                 mark->reason, mark->generation)
                             ? ClockworkDrainVerdict::Consume : ClockworkDrainVerdict::Retain;

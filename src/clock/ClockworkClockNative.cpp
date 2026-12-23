@@ -387,6 +387,10 @@ double ClockworkClock::updateAudioThreadNTP(double samplePosition, double sample
     return mImpl->timeSource.updateAudioThreadNTP(samplePosition, sampleRate, wallNtp);
 }
 
+double ClockworkClock::blockWallNtp() const {
+    return mImpl->timeSource.blockWallNtp();
+}
+
 double ClockworkClock::takeDriftReport() {
     return mImpl->timeSource.takeDriftReport();
 }

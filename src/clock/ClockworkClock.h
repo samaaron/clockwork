@@ -257,6 +257,7 @@ public:
     // the block over. A reset anchors afresh at `wallNtp`, never below
     // `floorNtp` (floorRenderNtp: the clock the arena already carries).
     double updateAudioThreadNTP(double samplePosition, double sampleRate, double wallNtp);
+    double blockWallNtp() const;   // the host's wall clock at the last block (TimeSource::blockWallNtp)
     // A drift step the last update found worth saying, in seconds, taken
     // once (TimeSource::takeDriftReport); 0 when none.
     double takeDriftReport();

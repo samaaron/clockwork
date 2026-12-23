@@ -73,6 +73,7 @@ double TimeSource::updateAudioThreadNTP(double samplePosition, double sampleRate
     if (mFreewheelClock.load(std::memory_order_relaxed)) {
         const double ntp = bitsToDouble(mBaseNTPBits.load(std::memory_order_relaxed)) + sampleOffsetSec + global;
         mCurrentAudioThreadNTPBits.store(doubleToBits(ntp), std::memory_order_release);
+        mBlockWallNtp = ntp;
         // No wall read, so nothing to settle: settled on the block of its anchor.
         if (anchored() && mSettles.load(std::memory_order_relaxed) != mAnchors.load(std::memory_order_relaxed))
             settle(0.0, 0);
@@ -149,6 +150,7 @@ double TimeSource::updateAudioThreadNTP(double samplePosition, double sampleRate
     }
     const double newBaseNTP = baseNTP + pull;
     const double ntp = newBaseNTP + sampleOffsetSec + global;
+    mBlockWallNtp = std::max(ntp, wallNow + global);
     // The clock against the wall, as the metrics show it: smoothed as the
     // clock itself is (one block's reading swings by a buffer where a browser
     // renders its quanta in bursts; the mean is what the clock follows), and

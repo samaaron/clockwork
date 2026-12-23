@@ -27,7 +27,7 @@ struct RingMark {
     uint32_t    below;        // the first sequence written after it
     uint32_t    generation;   // the generation its refusals name
     const char* reason;       // a CLOCKWORK_REFUSED_* phrase: static storage
-    bool        onlyDue;      // only what is due by the block draining it: a bundle for later is delivered
+    bool        onlyDue;      // only what is due, by the wall clock, at the block draining it: a bundle for later is delivered
 };
 
 class RingMarks {

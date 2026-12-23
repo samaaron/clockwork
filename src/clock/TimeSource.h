@@ -112,6 +112,12 @@ public:
     // this block, never below the last block's (or the pure sample-derived
     // NTP in freewheel mode).
     double updateAudioThreadNTP(double samplePosition, double sampleRate, double wallNtp);
+    // The host's wall clock at the last block, on this clock's scale (the
+    // global offset added), and never before the block's own time. After a
+    // gap it is ahead of the clock until the settle is over, so use this
+    // to decide whether a bundle is overdue. The block's own time on a freewheeling clock, which
+    // has no wall. Audio thread, after updateAudioThreadNTP.
+    double blockWallNtp() const { return mBlockWallNtp; }
     // A drift step the last update found worth saying (DriftLogGate), in
     // seconds, taken once: the engine logs it on its core. 0 when none.
     // Audio thread, after updateAudioThreadNTP.
@@ -199,6 +205,7 @@ private:
     uint32_t              mSettleCount{clockwork::kAnchorSettleBlocks};
     double                mTakeUpSec{0.0};
     double                mSettleLowSec{0.0};       // the residual the window under way started on
+    double                mBlockWallNtp{0.0};       // blockWallNtp(). Audio thread only.
     // The settle under way: the move the window's last block chose, and the
     // blocks since the anchor. Audio thread only.
     double                mSettleMoveSec{0.0};

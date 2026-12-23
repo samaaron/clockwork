@@ -226,6 +226,46 @@ TEST_CASE("the tick keeps the engine's clock, on every host: after a gap it sett
     CHECK(resumed.count() == 1);
 }
 
+TEST_CASE("after a gap, marking the ring stale refuses the bundles that came due during it, before the clock has settled",
+          "[gap][clock][tick][engine]") {
+    auto cfg = pumped();
+    cfg.freewheelClock = false;
+    EngineFixture fix(cfg);
+    const double wall0 = wallClockNTP();
+    const double mono0 = clockwork::monotonicSeconds();
+    clockwork_audio_starts(fix.engine().core(), wall0, mono0);
+    const auto at = [](uint64_t frames) { return frames / 48000.0; };
+    uint64_t frames = 0;
+    for (uint32_t k = 0; k <= clockwork::kAnchorSettleBlocks; ++k, frames += 128)
+        tick(fix, frames, wall0 + at(frames), mono0 + at(frames));
+
+    // The audio is away for 1.5 s. Three bundles come due during the gap and one is due 0.3 s after it. The host then
+    // marks the ring stale, as the page's purge() does on a suspended context.
+    const double away = 1.5;
+    const double back = at(frames) + away;
+    const auto pingAt = [&](double secs) {
+        fix.send(osc_test::bundle(clockwork::Timetag::fromNtpSeconds(wall0 + secs).ntp(), { osc_test::message("/dummy/ping") }));
+    };
+    for (const double early : { 0.9, 0.5, 0.1 }) pingAt(back - early);
+    pingAt(back + 0.3);
+    clockwork_ingress_mark_stale(fix.engine().core());
+
+    // The audio is back and keeps time, for long enough for the clock to settle and the last bundle to come due.
+    for (int k = 0; k < 200; ++k, frames += 128)
+        tick(fix, frames, wall0 + at(frames) + away, mono0 + at(frames) + away);
+
+    // Every reply is written by now. The pong was written last, so the refusals are here once it is.
+    OscReply pong;
+    REQUIRE(fix.waitForReply("/dummy/pong", pong));
+    int refused = 0, pongs = 1;
+    for (const auto& r : fix.allReplies()) {
+        if (r.address == "/dummy/pong") ++pongs;
+        if (r.address == CLOCKWORK_SYS("error") && r.parsed().argString(1) == CLOCKWORK_REFUSED_STALLED) ++refused;
+    }
+    CHECK(refused == 3);
+    CHECK(pongs == 1);
+}
+
 TEST_CASE("the tick after a freeze that is caught up with leaves the engine's clock where it was",
           "[gap][clock][tick][engine]") {
     auto cfg = pumped();
