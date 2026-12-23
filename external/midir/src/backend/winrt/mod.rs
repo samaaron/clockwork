@@ -1,9 +1,10 @@
 use std::sync::{Arc, Mutex};
 
 use crate::errors::*;
-use crate::Ignore;
+use crate::{ConnectWait, Ignore};
 
-use windows::core::HSTRING;
+use windows::core::{RuntimeType, HSTRING};
+use windows_future::{AsyncOperationCompletedHandler, IAsyncOperation};
 use std::time::Duration;
 
 use windows::{
@@ -12,6 +13,24 @@ use windows::{
     Foundation::TypedEventHandler,
     Storage::Streams::{DataReader, DataWriter},
 };
+
+/// What `op` comes to. With a `wait`, None too once that is cancelled or
+/// reaches its limit, and `op` is cancelled; without one, it is waited for
+/// however long it takes.
+fn finish<T: RuntimeType + 'static>(op: &IAsyncOperation<T>, wait: Option<&ConnectWait>) -> Option<T> {
+    let Some(wait) = wait else { return op.join().ok() };
+    let answered = wait.clone();
+    op.SetCompleted(&AsyncOperationCompletedHandler::new(move |_, _| {
+        answered.complete();
+        Ok(())
+    }))
+    .ok()?;
+    if !wait.wait() {
+        let _ = op.Cancel();
+        return None;
+    }
+    op.GetResults().ok()
+}
 
 #[derive(Clone, PartialEq)]
 pub struct MidiInputPort {
@@ -27,6 +46,7 @@ impl MidiInputPort {
 pub struct MidiInput {
     selector: HSTRING,
     ignore_flags: Ignore,
+    connect_wait: Option<ConnectWait>,
 }
 
 impl MidiInput {
@@ -35,11 +55,16 @@ impl MidiInput {
         Ok(MidiInput {
             selector: device_selector,
             ignore_flags: Ignore::None,
+            connect_wait: None,
         })
     }
 
     pub fn ignore(&mut self, flags: Ignore) {
         self.ignore_flags = flags;
+    }
+
+    pub fn set_connect_wait(&mut self, wait: &ConnectWait) {
+        self.connect_wait = Some(wait.clone());
     }
 
     pub(crate) fn ports_internal(&self) -> Vec<crate::common::MidiInputPort> {
@@ -114,9 +139,9 @@ impl MidiInput {
         F: FnMut(u64, &[u8], &mut T) + Send + 'static,
     {
         let in_port = match MidiInPort::FromIdAsync(&port.id) {
-            Ok(port_async) => match port_async.join() {
-                Ok(port) => port,
-                _ => return Err(ConnectError::new(ConnectErrorKind::InvalidPort, self)),
+            Ok(port_async) => match finish(&port_async, self.connect_wait.as_ref()) {
+                Some(port) => port,
+                None => return Err(ConnectError::new(ConnectErrorKind::InvalidPort, self)),
             },
             Err(_) => return Err(ConnectError::new(ConnectErrorKind::InvalidPort, self)),
         };
@@ -174,6 +199,7 @@ impl<T> MidiInputConnection<T> {
             MidiInput {
                 selector: device_selector,
                 ignore_flags: handler_data_locked.ignore_flags,
+                connect_wait: None,
             },
             handler_data_locked.user_data.take().unwrap(),
         )
@@ -204,6 +230,7 @@ impl MidiOutputPort {
 
 pub struct MidiOutput {
     selector: HSTRING,
+    connect_wait: Option<ConnectWait>,
 }
 
 impl MidiOutput {
@@ -211,7 +238,12 @@ impl MidiOutput {
         let device_selector = MidiOutPort::GetDeviceSelector().map_err(|_| InitError)?;
         Ok(MidiOutput {
             selector: device_selector,
+            connect_wait: None,
         })
+    }
+
+    pub fn set_connect_wait(&mut self, wait: &ConnectWait) {
+        self.connect_wait = Some(wait.clone());
     }
 
     pub(crate) fn ports_internal(&self) -> Vec<crate::common::MidiOutputPort> {
@@ -256,9 +288,9 @@ impl MidiOutput {
         _port_name: &str,
     ) -> Result<MidiOutputConnection, ConnectError<MidiOutput>> {
         let out_port = match MidiOutPort::FromIdAsync(&port.id) {
-            Ok(port_async) => match port_async.join() {
-                Ok(port) => port,
-                _ => return Err(ConnectError::new(ConnectErrorKind::InvalidPort, self)),
+            Ok(port_async) => match finish(&port_async, self.connect_wait.as_ref()) {
+                Some(port) => port,
+                None => return Err(ConnectError::new(ConnectErrorKind::InvalidPort, self)),
             },
             Err(_) => return Err(ConnectError::new(ConnectErrorKind::InvalidPort, self)),
         };
@@ -278,6 +310,7 @@ impl MidiOutputConnection {
         let device_selector = MidiOutPort::GetDeviceSelector().expect("GetDeviceSelector failed"); // probably won't ever fail here, because it worked previously
         MidiOutput {
             selector: device_selector,
+            connect_wait: None,
         }
     }
 

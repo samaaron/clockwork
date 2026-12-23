@@ -37,6 +37,9 @@ pub use sync::{transport_event, TransportEvent};
 pub mod device;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod ffi;
+// Linux opens its ports on one shared client, which waits for no device.
+#[cfg(not(any(target_arch = "wasm32", target_os = "linux")))]
+mod opening;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod stamp;
 #[cfg(not(target_arch = "wasm32"))]

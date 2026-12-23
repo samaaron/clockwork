@@ -20,6 +20,7 @@ avoid_timestamping = []
 coremidi_send_timestamped = []
 jack = ["jack-sys", "libc", "bitflags"]
 winrt = [
+    "dep:windows-future",
     "windows/Foundation",
     "windows/Foundation_Collections",
     "windows/Devices_Midi",
@@ -58,6 +59,9 @@ windows = { version = "0.62", features = [
     "Win32_Media_Multimedia",
     "Win32_Media_Audio",
 ] }
+# The types of WinRT's asynchronous operations, which `windows` 0.62 uses and
+# does not re-export.
+windows-future = { version = "0.3", optional = true }
 parking_lot = { version = "0.12.1" }
 log = "0.4"
 

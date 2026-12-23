@@ -134,6 +134,18 @@ struct ProcessMidi {
     listeners: Arc<Listeners>,
 }
 
+impl Drop for ProcessMidi {
+    // The threads opening ports end here, before the fields drop: a host may
+    // unload the module next. Joined with the lock let go, as they take it to
+    // say what has opened.
+    fn drop(&mut self) {
+        let opening = self.io.lock().map(|mut io| io.finish()).unwrap_or_default();
+        for thread in opening {
+            let _ = thread.join();
+        }
+    }
+}
+
 static PROCESS: Mutex<Option<Weak<ProcessMidi>>> = Mutex::new(None);
 
 /// The process's MIDI, started by the first core to ask, which is told what
@@ -165,6 +177,15 @@ fn process_midi(core: *mut ClockworkCore, client_name: String) -> Arc<ProcessMid
     let (watch_listeners, watch_io) = (listeners.clone(), io.clone());
     let on_change: crate::watcher::OnChange =
         Arc::new(move || no_unwind((), || refresh_and_broadcast(&watch_listeners, &watch_io)));
+    // A port that opened after its verb returned: the ports are told again.
+    let (late_listeners, late_io) = (listeners.clone(), Arc::downgrade(&io));
+    io.lock().unwrap().on_late(Arc::new(move || {
+        no_unwind((), || {
+            if let Some(io) = late_io.upgrade() {
+                broadcast_ports(&late_listeners, &io);
+            }
+        })
+    }));
     let midi = Arc::new(ProcessMidi { _watcher: crate::watcher::Watcher::new(on_change), io, listeners });
     *held = Some(Arc::downgrade(&midi));
     midi
@@ -278,10 +299,14 @@ impl ClockworkMidi {
 
     // The ports are the process's, so every core is told.
     fn push_ports(&self) {
-        let (ins, outs) = self.midi.io.lock().unwrap().port_lists();
-        if let Ok(ports) = encode_ports(&ins, &outs) {
-            emit_all(&self.midi.listeners, EMIT_BROADCAST, &ports);
-        }
+        broadcast_ports(&self.midi.listeners, &self.midi.io);
+    }
+}
+
+fn broadcast_ports(listeners: &Listeners, io: &Mutex<MidiIo>) {
+    let (ins, outs) = io.lock().unwrap().port_lists();
+    if let Ok(ports) = encode_ports(&ins, &outs) {
+        emit_all(listeners, EMIT_BROADCAST, &ports);
     }
 }
 

@@ -7,7 +7,7 @@ use backend::{
 };
 use errors::*;
 
-use crate::{backend, errors, Ignore, InitError};
+use crate::{backend, errors, ConnectWait, Ignore, InitError};
 use std::time::Duration;
 
 /// Trait that abstracts over input and output ports.
@@ -70,6 +70,15 @@ impl MidiInput {
     /// by this `MidiInput`. By default, no messages are ignored.
     pub fn ignore(&mut self, flags: Ignore) {
         self.imp.ignore(flags);
+    }
+
+    /// Limit how long `connect` waits for the port to open. Only WinRT waits;
+    /// without this it waits for as long as the port takes.
+    pub fn set_connect_wait(&mut self, wait: &ConnectWait) {
+        #[cfg(all(target_os = "windows", feature = "winrt"))]
+        self.imp.set_connect_wait(wait);
+        #[cfg(not(all(target_os = "windows", feature = "winrt")))]
+        let _ = wait;
     }
 
     /// Get a collection of all MIDI input ports that *midir* can connect to.
@@ -234,6 +243,15 @@ impl MidiOutput {
     /// Creates a new `MidiOutput` object that is required for any MIDI output functionality.
     pub fn new(client_name: &str) -> Result<Self, InitError> {
         MidiOutputImpl::new(client_name).map(|imp| MidiOutput { imp })
+    }
+
+    /// Limit how long `connect` waits for the port to open. Only WinRT waits;
+    /// without this it waits for as long as the port takes.
+    pub fn set_connect_wait(&mut self, wait: &ConnectWait) {
+        #[cfg(all(target_os = "windows", feature = "winrt"))]
+        self.imp.set_connect_wait(wait);
+        #[cfg(not(all(target_os = "windows", feature = "winrt")))]
+        let _ = wait;
     }
 
     /// Get a collection of all MIDI output ports that *midir* can connect to.

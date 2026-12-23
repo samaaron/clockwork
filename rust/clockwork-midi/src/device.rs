@@ -10,7 +10,9 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::thread::JoinHandle;
 
+use clockwork_log::CoreRef;
 use midir::{MidiInput, MidiOutput};
 
 use crate::normalize::{normalize_ports, PortInfo};
@@ -88,8 +90,8 @@ impl MidiIo {
         #[cfg(test)]
         let heard = on_input.clone();
         let mut io = Self {
-            inputs: Inputs::new(&client_name, on_input),
-            outputs: Outputs::new(&client_name),
+            inputs: Inputs::new(CoreRef::new(core), &client_name, on_input),
+            outputs: Outputs::new(CoreRef::new(core), &client_name),
             client_name,
             in_ports: Vec::new(),
             out_ports: Vec::new(),
@@ -101,6 +103,21 @@ impl MidiIo {
         };
         io.refresh();
         io
+    }
+
+    /// `tell` is called when a port opens after the call that enabled it has
+    /// returned, on a thread of its own and with nothing of this locked.
+    pub fn on_late(&mut self, tell: Arc<dyn Fn() + Send + Sync>) {
+        self.inputs.on_late(tell.clone());
+        self.outputs.on_late(tell);
+    }
+
+    /// Give up the ports still opening, and open no more. The threads are for
+    /// the caller to join once it has let go of the lock this is behind.
+    pub fn finish(&mut self) -> Vec<JoinHandle<()>> {
+        let mut threads = self.inputs.finish();
+        threads.extend(self.outputs.finish());
+        threads
     }
 
     /// A message as if a port had sent it, through the callback the OS calls.
@@ -183,13 +200,15 @@ impl MidiIo {
     }
 
     /// Open (or close) an input port by normalized name. Returns true on success
-    /// (or if already in the requested state).
+    /// (or if already in the requested state). False too for a port that is
+    /// taking its time: see `on_late`.
     pub fn enable_input(&mut self, norm: &str, enable: bool) -> bool {
         if !enable {
             self.inputs.disable(norm);
             return true;
         }
-        self.inputs.enable(&self.client_name, norm)
+        self.inputs.enable(&self.client_name, &[norm.to_string()]);
+        self.inputs.is_open(norm)
     }
 
     /// Open (or close) an output port by normalized name.
@@ -198,7 +217,8 @@ impl MidiIo {
             self.outputs.disable(norm);
             return true;
         }
-        self.outputs.enable(&self.client_name, norm)
+        self.outputs.enable(&self.client_name, &[norm.to_string()]);
+        self.outputs.is_open(norm)
     }
 
     /// Enable (or disable) every available input/output port, and remember the
@@ -214,12 +234,11 @@ impl MidiIo {
         } else {
             self.out_ports.iter().map(|p| p.normalized.clone()).collect()
         };
-        for n in names {
-            if input {
-                self.enable_input(&n, enable);
-            } else {
-                self.enable_output(&n, enable);
-            }
+        match (input, enable) {
+            (true, true) => self.inputs.enable(&self.client_name, &names),
+            (false, true) => self.outputs.enable(&self.client_name, &names),
+            (true, false) => names.iter().for_each(|n| self.inputs.disable(n)),
+            (false, false) => names.iter().for_each(|n| self.outputs.disable(n)),
         }
     }
 
@@ -353,6 +372,10 @@ fn is_software_synth(raw: &str) -> bool {
 #[cfg(target_os = "linux")]
 mod linux_ports {
     use std::collections::HashSet;
+    use std::sync::Arc;
+    use std::thread::JoinHandle;
+
+    use clockwork_log::CoreRef;
 
     use midir::shared::{SharedInput, SharedInputCallback, SharedOutput};
     use midir::Ignore;
@@ -368,7 +391,7 @@ mod linux_ports {
     }
 
     impl Inputs {
-        pub fn new(client_name: &str, on_input: InputCallback) -> Self {
+        pub fn new(_core: CoreRef, client_name: &str, on_input: InputCallback) -> Self {
             // One queue stamps every port, so one clock maps them all.
             let clock = std::sync::Mutex::new(crate::stamp::StampClock::new());
             let stamped: SharedInputCallback = std::sync::Arc::new(move |norm: &str, raw: &str, ts: u64, bytes: &[u8]| {
@@ -405,7 +428,20 @@ mod linux_ports {
             }
         }
 
-        pub fn enable(&mut self, client_name: &str, norm: &str) -> bool {
+        /// Nothing here opens late: the sequencer waits for no device.
+        pub fn on_late(&mut self, _tell: Arc<dyn Fn() + Send + Sync>) {}
+
+        pub fn finish(&mut self) -> Vec<JoinHandle<()>> {
+            Vec::new()
+        }
+
+        pub fn enable(&mut self, client_name: &str, norms: &[String]) {
+            for norm in norms {
+                self.open(client_name, norm);
+            }
+        }
+
+        fn open(&mut self, client_name: &str, norm: &str) -> bool {
             if self.open.contains(norm) {
                 return true;
             }
@@ -441,7 +477,7 @@ mod linux_ports {
     }
 
     impl Outputs {
-        pub fn new(client_name: &str) -> Self {
+        pub fn new(_core: CoreRef, client_name: &str) -> Self {
             Outputs {
                 shared: if super::sequencer_present() { SharedOutput::new(client_name).ok() } else { None },
             }
@@ -469,7 +505,20 @@ mod linux_ports {
             }
         }
 
-        pub fn enable(&mut self, client_name: &str, norm: &str) -> bool {
+        /// Nothing here opens late: the sequencer waits for no device.
+        pub fn on_late(&mut self, _tell: Arc<dyn Fn() + Send + Sync>) {}
+
+        pub fn finish(&mut self) -> Vec<JoinHandle<()>> {
+            Vec::new()
+        }
+
+        pub fn enable(&mut self, client_name: &str, norms: &[String]) {
+            for norm in norms {
+                self.open(client_name, norm);
+            }
+        }
+
+        fn open(&mut self, client_name: &str, norm: &str) -> bool {
             // No sequencer, no port — and no ALSA line on stderr for asking.
             if !super::sequencer_present() {
                 return false;
@@ -536,163 +585,162 @@ mod linux_ports {
 /// to share.
 #[cfg(not(target_os = "linux"))]
 mod per_port {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashSet;
+    use std::thread::JoinHandle;
 
-    use midir::{Ignore, MidiInput, MidiInputConnection, MidiOutput, MidiOutputConnection};
+    use clockwork_log::CoreRef;
+    use midir::{ConnectWait, Ignore, MidiInput, MidiInputConnection, MidiOutput, MidiOutputConnection};
 
     use super::{normalize_ports, port_names_in, port_names_out, InputCallback, OWN_IN_PORT, OWN_OUT_PORT};
+    use crate::opening::{OnLate, Ports, DEVICE_PATIENCE};
+
+    /// A port list's place and OS name for `norm`, if it is there.
+    fn find(names: &[String], norm: &str) -> Option<(usize, String)> {
+        normalize_ports(names).into_iter().enumerate().find(|(_, p)| p.normalized == norm).map(|(i, p)| (i, p.raw))
+    }
+
+    fn say_if_given_up(core: CoreRef, raw: &str, wait: &ConnectWait) {
+        if wait.timed_out() {
+            clockwork_log::log!(core.ptr(), "[midi] '{raw}' did not open in time (is it switched on?) - carrying on without it; it is tried again when the MIDI devices change");
+        }
+    }
+
+    fn open_input(core: CoreRef, client_name: &str, norm: &str, on_input: &InputCallback, wait: &ConnectWait) -> Option<MidiInputConnection<()>> {
+        let mut midi_in = MidiInput::new(client_name).ok()?;
+        midi_in.ignore(Ignore::None); // we want sysex, timing and active-sensing
+        midi_in.set_connect_wait(wait);
+        let ports = midi_in.ports();
+        let (idx, raw) = find(&port_names_in(&midi_in), norm)?;
+        let cb = on_input.clone();
+        let (name, heard_as) = (norm.to_string(), raw.clone());
+        // A clock per connection: an OS may start its stamps afresh when a
+        // port is opened again.
+        let mut clock = crate::stamp::StampClock::new();
+        let conn = midi_in.connect(
+            ports.get(idx)?,
+            OWN_IN_PORT,
+            move |ts, bytes, _| {
+                let when = clock.timetag(ts, crate::stamp::now_unix_us());
+                cb(&name, &heard_as, ts, when, bytes)
+            },
+            (),
+        );
+        say_if_given_up(core, &raw, wait);
+        conn.ok()
+    }
+
+    fn open_output(core: CoreRef, client_name: &str, norm: &str, wait: &ConnectWait) -> Option<MidiOutputConnection> {
+        let mut midi_out = MidiOutput::new(client_name).ok()?;
+        midi_out.set_connect_wait(wait);
+        let ports = midi_out.ports();
+        let (idx, raw) = find(&port_names_out(&midi_out), norm)?;
+        let conn = midi_out.connect(ports.get(idx)?, OWN_OUT_PORT);
+        say_if_given_up(core, &raw, wait);
+        conn.ok()
+    }
 
     pub struct Inputs {
-        conns: HashMap<String, MidiInputConnection<()>>,
+        core: CoreRef,
+        ports: Ports<MidiInputConnection<()>>,
         on_input: InputCallback,
     }
 
     impl Inputs {
-        pub fn new(_client_name: &str, on_input: InputCallback) -> Self {
-            Inputs {
-                conns: HashMap::new(),
-                on_input,
-            }
+        pub fn new(core: CoreRef, _client_name: &str, on_input: InputCallback) -> Self {
+            Inputs { core, ports: Ports::new(DEVICE_PATIENCE), on_input }
+        }
+
+        pub fn on_late(&mut self, tell: OnLate) {
+            self.ports.on_late(tell);
+        }
+
+        pub fn finish(&mut self) -> Vec<JoinHandle<()>> {
+            self.ports.finish()
         }
 
         pub fn is_open(&self, norm: &str) -> bool {
-            self.conns.contains_key(norm)
+            self.ports.is_open(norm)
         }
 
         pub fn disable(&mut self, norm: &str) {
-            self.conns.remove(norm); // dropping the connection closes the port
+            self.ports.close(norm);
         }
 
         pub fn retain_live(&mut self, live: &HashSet<&str>) {
-            self.conns.retain(|k, _| live.contains(k.as_str()));
+            self.ports.retain_live(live);
         }
 
-        pub fn enable(&mut self, client_name: &str, norm: &str) -> bool {
-            if self.conns.contains_key(norm) {
-                return true;
-            }
-            // No sequencer, no port — and no ALSA line on stderr for asking.
-            if !super::sequencer_present() {
-                return false;
-            }
-            let mut midi_in = match MidiInput::new(client_name) {
-                Ok(m) => m,
-                Err(_) => return false,
-            };
-            midi_in.ignore(Ignore::None); // we want sysex, timing and active-sensing
-            let ports = midi_in.ports();
-            let infos = normalize_ports(&port_names_in(&midi_in));
-            let idx = match infos.iter().position(|pi| pi.normalized == norm) {
-                Some(i) => i,
-                None => return false,
-            };
-            let cb = self.on_input.clone();
-            let name = norm.to_string();
-            let raw = infos[idx].raw.clone();
-            // A clock per connection: an OS may start its stamps afresh when a
-            // port is opened again.
-            let mut clock = crate::stamp::StampClock::new();
-            match midi_in.connect(
-                &ports[idx],
-                OWN_IN_PORT,
-                move |ts, bytes, _| {
-                    let when = clock.timetag(ts, crate::stamp::now_unix_us());
-                    cb(&name, &raw, ts, when, bytes)
-                },
-                (),
-            ) {
-                Ok(conn) => {
-                    self.conns.insert(norm.to_string(), conn);
-                    true
-                }
-                Err(_) => false,
-            }
+        pub fn enable(&mut self, client_name: &str, norms: &[String]) {
+            let (core, client, on_input) = (self.core, client_name.to_string(), self.on_input.clone());
+            self.ports.open_all(norms, move |norm, wait| open_input(core, &client, norm, &on_input, wait));
         }
     }
 
     pub struct Outputs {
-        conns: HashMap<String, MidiOutputConnection>,
+        core: CoreRef,
+        ports: Ports<MidiOutputConnection>,
     }
 
     impl Outputs {
-        pub fn new(_client_name: &str) -> Self {
-            Outputs {
-                conns: HashMap::new(),
-            }
+        pub fn new(core: CoreRef, _client_name: &str) -> Self {
+            Outputs { core, ports: Ports::new(DEVICE_PATIENCE) }
+        }
+
+        pub fn on_late(&mut self, tell: OnLate) {
+            self.ports.on_late(tell);
+        }
+
+        pub fn finish(&mut self) -> Vec<JoinHandle<()>> {
+            self.ports.finish()
         }
 
         pub fn is_open(&self, norm: &str) -> bool {
-            self.conns.contains_key(norm)
+            self.ports.is_open(norm)
         }
 
         pub fn disable(&mut self, norm: &str) {
-            self.conns.remove(norm); // dropping the connection closes the port
+            self.ports.close(norm);
         }
 
         pub fn retain_live(&mut self, live: &HashSet<&str>) {
-            self.conns.retain(|k, _| live.contains(k.as_str()));
+            self.ports.retain_live(live);
         }
 
-        pub fn enable(&mut self, client_name: &str, norm: &str) -> bool {
-            if self.conns.contains_key(norm) {
-                return true;
-            }
-            // No sequencer, no port — and no ALSA line on stderr for asking.
-            if !super::sequencer_present() {
-                return false;
-            }
-            let midi_out = match MidiOutput::new(client_name) {
-                Ok(m) => m,
-                Err(_) => return false,
-            };
-            let ports = midi_out.ports();
-            let infos = normalize_ports(&port_names_out(&midi_out));
-            let idx = match infos.iter().position(|pi| pi.normalized == norm) {
-                Some(i) => i,
-                None => return false,
-            };
-            match midi_out.connect(&ports[idx], OWN_OUT_PORT) {
-                Ok(conn) => {
-                    self.conns.insert(norm.to_string(), conn);
-                    true
-                }
-                Err(_) => false,
-            }
+        pub fn enable(&mut self, client_name: &str, norms: &[String]) {
+            let (core, client) = (self.core, client_name.to_string());
+            self.ports.open_all(norms, move |norm, wait| open_output(core, &client, norm, wait));
         }
 
         pub fn send(&mut self, port: &str, bytes: &[u8]) {
-            if port == "*" {
-                for conn in self.conns.values_mut() {
+            self.ports.with_open(|open| {
+                for (_, conn) in open.filter(|(k, _)| port == "*" || *k == port) {
                     let _ = conn.send(bytes);
                 }
-            } else if let Some(conn) = self.conns.get_mut(port) {
-                let _ = conn.send(bytes);
-            }
+            });
         }
 
         pub fn send_at(&mut self, port: &str, bytes: &[u8], delay: std::time::Duration) -> bool {
-            if port == "*" {
+            self.ports.with_open(|open| {
                 let mut any = false;
-                for conn in self.conns.values_mut() {
+                for (_, conn) in open.filter(|(k, _)| port == "*" || *k == port) {
                     any |= conn.send_at(bytes, delay).is_ok();
                 }
                 any
-            } else if let Some(conn) = self.conns.get_mut(port) {
-                conn.send_at(bytes, delay).is_ok()
-            } else {
-                false
-            }
+            })
         }
 
         /// Asked of the open connections rather than of the platform, because
         /// the capability is the connection's. With none open there is nothing
         /// to schedule to, so false — not an optimistic guess.
         pub fn schedules(&self) -> bool {
-            !self.conns.is_empty() && self.conns.values().all(|c| c.schedules())
+            self.ports.with_open(|open| {
+                let mut each = open.map(|(_, c)| c.schedules()).peekable();
+                each.peek().is_some() && each.all(|s| s)
+            })
         }
 
         pub fn open_keys(&self) -> Vec<String> {
-            self.conns.keys().cloned().collect()
+            self.ports.with_open(|open| open.map(|(k, _)| k.clone()).collect())
         }
     }
 }

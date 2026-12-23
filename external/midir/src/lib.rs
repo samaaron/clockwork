@@ -75,6 +75,9 @@ pub mod shared {
 mod errors;
 pub use errors::*;
 
+mod wait;
+pub use wait::ConnectWait;
+
 mod common;
 pub use common::*;
 

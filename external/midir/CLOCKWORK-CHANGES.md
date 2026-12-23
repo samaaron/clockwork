@@ -20,6 +20,10 @@ other crates rather than taking `librust-midir-dev`.
   driver schedules it rather than the caller busy-waiting.
 - **`avoid_timestamping`** (feature): input without the ALSA queue, for a
   host that stamps arrivals itself.
+- **A limit on opening a port** (`src/wait.rs`): `ConnectWait` bounds, and
+  lets another thread cancel, a WinRT `connect`. Stock midir waits for as
+  long as Windows takes, which for a paired Bluetooth device out of reach can
+  be for ever.
 - Web MIDI changes for the browser build of the subsystem, and the smaller
   fixes visible in `git diff` against the 0.11.0 crate.
 - **alsa up to 0.12** (`Cargo.toml`: `alsa = ">=0.9.0, <0.13"`), as upstream
