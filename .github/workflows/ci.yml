@@ -216,6 +216,12 @@ jobs:
             libasound2-dev libudev-dev libjack-jackd2-dev \
             libpipewire-0.3-dev
 
+      # Not on Windows: ccache doesn't work with the Visual Studio generator.
+      - uses: ./.github/actions/compiler-cache
+        if: runner.os != 'Windows'
+        with:
+          name: ${{ matrix.platform }}
+
       - name: Configure
         shell: bash
         run: |
@@ -224,6 +230,12 @@ jobs:
       - name: Build
         id: build
         run: cmake --build build --config Release --parallel 2
+
+      - uses: ./.github/actions/compiler-cache
+        if: runner.os != 'Windows'
+        with:
+          name: ${{ matrix.platform }}
+          save: true
 
       # The suite runs twice, because each way sees what the other cannot.
       #
@@ -345,13 +357,24 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
+      - uses: ./.github/actions/compiler-cache
+        with:
+          name: linux-x86
+
       - name: Build and test in an i386 container
         run: |
           docker run --rm --platform linux/386 \
             -e GITHUB_RUN_NUMBER \
-            -v "$PWD:/work" -w /work \
+            -e CCACHE_MAXSIZE -e CCACHE_COMPILERCHECK -e CCACHE_DIR=/ccache \
+            -e CMAKE_C_COMPILER_LAUNCHER -e CMAKE_CXX_COMPILER_LAUNCHER \
+            -v "$RUNNER_TEMP/ccache:/ccache" -v "$PWD:/work" -w /work \
             i386/debian:bookworm \
             bash scripts/ci-linux-x86.sh all
+
+      - uses: ./.github/actions/compiler-cache
+        with:
+          name: linux-x86
+          save: true
 
   # ---------------------------------------------------------------- drivers --
   # Compile Smoothie's iOS, Android and Bela drivers (scripts/check-drivers.sh).
@@ -428,10 +451,17 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential cmake pkg-config \
             libasound2-dev libudev-dev libjack-jackd2-dev ${{ matrix.apt }}
+      - uses: ./.github/actions/compiler-cache
+        with:
+          name: config-${{ matrix.name }}
       - name: Configure
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=ON ${{ matrix.flags }}
       - name: Build
         run: cmake --build build --parallel 2
+      - uses: ./.github/actions/compiler-cache
+        with:
+          name: config-${{ matrix.name }}
+          save: true
       # Twice, as the native job and for its reasons: each case on its own,
       # then every case in one process in a shuffled order.
       - name: Test (each case on its own)
@@ -542,12 +572,19 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential cmake pkg-config \
             libasound2-dev libudev-dev libjack-jackd2-dev ffmpeg
+      - uses: ./.github/actions/compiler-cache
+        with:
+          name: ${{ matrix.name }}-${{ matrix.platform }}
       - name: Configure
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_TESTS=ON \
             -DCLOCKWORK_PLUGINS=OFF -DCLOCKWORK_SANITIZE=${{ matrix.sanitize }}
       - name: Build
         run: cmake --build build --parallel 2
+      - uses: ./.github/actions/compiler-cache
+        with:
+          name: ${{ matrix.name }}-${{ matrix.platform }}
+          save: true
       - name: Test
         env:
           # allocator_may_return_null: an impossible allocation answers NULL,

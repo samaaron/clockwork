@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-Clockwork-Commercial
+# Copyright (c) 2026 Sam Aaron
+name: Compiler cache
+description: >
+  Install ccache and restore the job's cache, so the build compiles only the
+  files whose source, headers, flags or compiler changed. Linux and macOS.
+  Use it before the configure step, and again with `save: true` after the
+  build. If ccache can't be installed, the job builds without it.
+inputs:
+  name:
+    description: Names the job's own cache. No two jobs may share one.
+    required: true
+  save:
+    description: Save the cache instead of setting it up.
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - name: Install ccache
+      if: inputs.save != 'true'
+      shell: bash
+      env:
+        VERSION: 4.14.4
+        DARWIN_SHA256: de1429cbcd37d761c5b01153aa99f6f7df7b9a6796d0bd6661bea72782954c72
+      run: bash "$GITHUB_ACTION_PATH/install.sh"
+
+    # The key has the commit in it because a saved cache can't be changed.
+    # restore-keys finds the newest one from an earlier commit. The slash
+    # stops config-link from restoring config-link-audio's cache.
+    - name: Restore the cache
+      if: inputs.save != 'true'
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ runner.temp }}/ccache
+        key: ccache-${{ inputs.name }}/${{ github.sha }}
+        restore-keys: ccache-${{ inputs.name }}/
+
+    # In the linux-x86 job, the container's root owns the files.
+    - name: Show the hit rate
+      if: inputs.save == 'true'
+      shell: bash
+      run: |
+        [ "$RUNNER_OS" != Linux ] || sudo chown -R "$(id -u)" "$RUNNER_TEMP/ccache"
+        ! command -v ccache >/dev/null || ccache --show-stats
+
+    # Only on the default branch: a pull request restores its caches from
+    # there, and would fill the repository's cache space with its own.
+    - name: Save the cache
+      if: inputs.save == 'true' && github.ref_name == github.event.repository.default_branch
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ runner.temp }}/ccache
+        key: ccache-${{ inputs.name }}/${{ github.sha }}

@@ -59,7 +59,7 @@ phase_deps() {
     # virtual libjack-dev: Debian has several providers, so apt can't resolve
     # the virtual name on its own.
     apt-get install -y \
-        build-essential cmake pkg-config \
+        build-essential ccache cmake pkg-config \
         ca-certificates curl git \
         libasound2-dev libudev-dev libjack-jackd2-dev
 
