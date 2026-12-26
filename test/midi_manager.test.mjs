@@ -19,7 +19,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { MidiManager } from "../js/lib/midi_manager.js";
-import { midiInDecode } from "../js/lib/midi_event.js";
+import { eventTime, midiInDecode } from "../js/lib/midi_event.js";
 import * as oscFast from "../js/lib/osc_fast.js";
 import { clockworkSys } from "../js/lib/clockwork_sys.js";
 import { unixMsToTimetag, timetagToPerfMs } from "../js/lib/timetag.js";
@@ -86,6 +86,24 @@ maybe("an event decodes to its fields, and the arrival time is not one of them",
   assert.equal(wire.length, 1);
   assert.deepEqual(midiInDecode(wire[0], decode), ["control_change", "my_keyboard", 1, 7, 127]);
   assert.equal(midiInDecode(new Uint8Array([1, 2, 3]), decode), null, "not an event");
+});
+
+maybe("eventTime is when the event happened, as the browser stamped it", async () => {
+  const { m, kbd } = await booted();
+  const wire = [];
+  m.onEvent((osc) => wire.push(osc));
+  m.enable("*", true, true);
+  kbd.receive([0x90, 60, 100], 1234.5);
+  const perfMs = (eventTime(wire[0]) - 2208988800) * 1000 - performance.timeOrigin;
+  assert.ok(Math.abs(perfMs - 1234.5) < 0.01, `${perfMs}`);
+});
+
+test("eventTime reads any event's time, and is null for a message without one", () => {
+  const when = { type: "timetag", value: 3_900_000_000.25 };
+  assert.equal(eventTime(encode(clockworkSys("gamepad/in/axis"), ["pad", "left_x", 0.5, when])), 3_900_000_000.25);
+  assert.equal(eventTime(encode(clockworkSys("midi/in/start"), ["kbd", when])), 3_900_000_000.25);
+  assert.equal(eventTime(encode(clockworkSys("midi/in/clock_bpm"), ["kbd", 120.5])), null);
+  assert.equal(eventTime(new Uint8Array([1, 2, 3])), null, "not a message");
 });
 
 maybe("a send reaches only an open output, and '*' reaches every open one", async () => {

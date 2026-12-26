@@ -30,8 +30,8 @@ function typeTags(bytes) {
  * A `/clockwork/midi/in/*` packet → `[kind, port, ...values]`, e.g. `["note_on", "kbd", 1, 60, 100]`.
  *
  * The values are the event's own, in order, and `kind` says what shape they take: a channel message carries
- * its channel first, a transport message carries nothing. The arrival timetag a host appends is dropped — it
- * is when the event reached the host, not something the message said.
+ * its channel first, a transport message carries nothing. The timetag a host ends the event with is not among
+ * them: it is when the event happened, not something the message said. eventTime reads it.
  *
  * @param {Uint8Array} osc the packet
  * @param {(data: Uint8Array) => any[]} decodePacket an OSC decoder, e.g. osc_fast's
@@ -49,4 +49,18 @@ export function midiInDecode(osc, decodePacket) {
   const out = [kind];
   for (let i = 1; i < msg.length; i++) if (tags[i - 1] !== "t") out.push(msg[i]);
   return out;
+}
+
+/**
+ * When an input event happened, in NTP seconds, from the timetag a host ends every MIDI and gamepad event with.
+ * On the web it is on the computer's clock (`performance.timeOrigin` plus the event's own timeStamp), which is not
+ * the engine's: `OscChannel#now` moves only as audio is rendered. How long ago the event was holds on either.
+ *
+ * @param {Uint8Array} osc the packet
+ * @returns {number|null} null when this is not a message, or ends with no timetag (`clock_bpm`)
+ */
+export function eventTime(osc) {
+  if (!osc || osc[0] !== 0x2f || !typeTags(osc).endsWith("t")) return null;
+  const view = new DataView(osc.buffer, osc.byteOffset, osc.byteLength), at = osc.length - 8;
+  return view.getUint32(at) + view.getUint32(at + 4) / 4294967296;
 }
