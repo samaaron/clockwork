@@ -126,6 +126,10 @@ not listed there, because their lockfiles already say exactly what they are.
   [vex.cdx.json](vex.cdx.json), one per advisory and component, saying why:
   OSV matches a whole repository at a commit, so an advisory against a file
   the tree does not carry is a statement, not a skip.
+  A statement whose advisory the scan did not find fails it as stale, unless
+  OSV's own record says the advisory is open with no fix: OSV can take weeks
+  to index a new commit. The report then names the component, because until
+  its commit is indexed the scan can miss new advisories for it.
 
 `.github/workflows/security.yml` runs all three on every push (the documents
 are the run's artifacts) and checks the scan itself against

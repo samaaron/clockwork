@@ -159,6 +159,15 @@
  *         document that lists the component and has no record of that
  *         check, which is every document written without --build.
  *
+ *       A statement whose advisory the scan did not find is stale and fails
+ *       it, with one exception. OSV matches a commit only once it has
+ *       indexed it, which can be weeks after the commit was made. So for a
+ *       component looked up by commit, the scan reads the advisory's own
+ *       record: if OSV lists it as open, with no fix, the statement stays in
+ *       use and the report says that the commit may not be indexed yet. An
+ *       advisory OSV has not matched to the commit can't be reported, so
+ *       until it is indexed the scan can miss a new one for that component.
+ *
  *       scan --unbuilt is for documents written without --build, before
  *       there is a build: a release can look its components up first and
  *       stop on a new advisory before it builds anything. It asks for no
@@ -1381,6 +1390,22 @@ async function osvQuery(queries) {
   });
 }
 
+// OSV's record of one advisory, or null if it has none by that id.
+async function osvRecord(id) {
+  const res = await fetchRetrying(`https://api.osv.dev/v1/vulns/${encodeURIComponent(id)}`);
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`OSV: HTTP ${res.status} for ${id}`);
+  return res.json();
+}
+
+// True if an OSV record says the advisory is open: not withdrawn, with at least one git range, and no git range that
+// states where it ends.
+export function openInOsv(record) {
+  if (!record || record.withdrawn) return false;
+  const ranges = (record.affected ?? []).flatMap((a) => a.ranges ?? []).filter((r) => r.type === "GIT");
+  return ranges.length > 0 && !ranges.some((r) => (r.events ?? []).some((e) => e.fixed || e.last_affected || e.limit));
+}
+
 // The NVD's keyword search: the CVE ids that mention the words.
 async function nvdSearch(keyword) {
   const res = await fetchRetrying(`https://services.nvd.nist.gov/rest/json/cves/2.0?keywordSearch=${encodeURIComponent(keyword)}`);
@@ -1423,7 +1448,7 @@ function isDate(text) {
 // Scans the documents. Returns the report lines and the problems; the
 // command exits non-zero on any problem. The lookups are parameters so the
 // tests can stand in for the network. `today` is the date review dates are compared with, as YYYY-MM-DD (UTC).
-export async function scan(files, { osv = osvQuery, nvd = nvdSearch, tag = tagCommit, vex = readVex(), root = ROOT,
+export async function scan(files, { osv = osvQuery, record = osvRecord, nvd = nvdSearch, tag = tagCommit, vex = readVex(), root = ROOT,
                                     today = new Date().toISOString().slice(0, 10), unbuilt = false } = {}) {
   const problems = [];
   const lines = [];
@@ -1469,6 +1494,16 @@ export async function scan(files, { osv = osvQuery, nvd = nvdSearch, tag = tagCo
   // The VEX statements: each accepts one advisory for one component.
   const statements = vex.vulnerabilities ?? [];
   const used = new Set();
+  // Statements the lookups did not match, about a component looked up by commit, whose advisory OSV lists as open: OSV
+  // may not have indexed the commit yet. They stay in use, so their review dates and rules are still checked below.
+  const matched = (s) => entries.some((e) => e.ids?.includes(s.id) && s.affects?.some((a) => a.ref === e.c["bom-ref"]));
+  for (const s of statements) {
+    if (!ACCEPTED.has(s.analysis?.state) || matched(s)) continue;
+    const about = entries.filter((e) => e.how?.kind === "commit" && s.affects?.some((a) => a.ref === e.c["bom-ref"]));
+    if (!about.length || !openInOsv(await record(s.id))) continue;
+    used.add(s);
+    for (const e of about) (e.unmatched ??= new Set()).add(s.id);
+  }
   let open = 0, accepted = 0;
   const width = Math.max(...entries.map((e) => `${e.c.name} ${e.c.version}`.length)) + 2;
   for (const e of entries) {
@@ -1493,9 +1528,12 @@ export async function scan(files, { osv = osvQuery, nvd = nvdSearch, tag = tagCo
     const how = e.how.kind === "purl" ? "purl"
       : e.how.kind === "commit" ? `${e.how.fork ? "fork of" : "commit"} ${e.how.key.slice(0, 7)}`
       : `NVD "${e.how.key}"`;
-    lines.push(`${e.c.name} ${e.c.version}`.padEnd(width) + how.padEnd(22) + `${e.ids.length}${verdicts.length ? ": " + verdicts.join(", ") : ""}`);
+    lines.push(`${e.c.name} ${e.c.version}`.padEnd(width) + how.padEnd(22) + `${e.ids.length}${verdicts.length ? ": " + verdicts.join(", ") : ""}${e.unmatched ? " (this commit may not be indexed yet)" : ""}`);
   }
-  // A statement that accepted an advisory needs a review date that has not passed, a rule that the build of every
+  for (const e of entries.filter((e) => e.unmatched)) {
+    lines.push(`sbom: ${e.c.name}: OSV lists ${[...e.unmatched].join(", ")} as open, and did not match ${e.unmatched.size > 1 ? "them" : "it"} to commit ${e.how.key.slice(0, 7)}. It may not have indexed that commit yet; until it has, this scan can miss new advisories for ${e.c.name}`);
+  }
+  // A statement in use needs a review date that has not passed, a rule that the build of every
   // document listing the component was checked against, or both.
   for (const s of used) {
     const refs = s.affects.map((a) => a.ref);
@@ -1515,7 +1553,7 @@ export async function scan(files, { osv = osvQuery, nvd = nvdSearch, tag = tagCo
       }
     }
   }
-  // A statement about a scanned component that accepted nothing is stale.
+  // A statement about a scanned component that is not in use is stale.
   const scanned = new Set(entries.map((e) => e.c["bom-ref"]));
   for (const s of statements) {
     if (!used.has(s) && s.affects?.some((a) => scanned.has(a.ref))) {

@@ -121,10 +121,10 @@ test("the web client's runtime npm packages, and no dev dependency", () => {
 // is looked up one way or another, nothing vendored is skipped, an advisory
 // fails the scan unless a VEX statement accepts it, a stale statement fails
 // it, and a fetched library's recorded commit must still be its tag.
-const { fetchRetrying, lookup, scan } = await import(script);
+const { fetchRetrying, lookup, openInOsv, scan } = await import(script);
 const files = TARGETS.map((t) => join(out, `clockwork-${t}.cdx.json`));
 const canary = join(root, "test", "fixtures", "sbom-canary.cdx.json");
-const quiet = { osv: async (qs) => qs.map(() => []), nvd: async () => [], tag: () => undefined, vex: { vulnerabilities: [] } };
+const quiet = { osv: async (qs) => qs.map(() => []), record: async () => null, nvd: async () => [], tag: () => undefined, vex: { vulnerabilities: [] } };
 // Answers as the list records them, so the tag check passes.
 const list = JSON.parse(readFileSync(join(root, "docs", "components.cdx.json"), "utf8"));
 const recorded = (url, tag) => list.components.find((c) => c.version === tag && c.externalReferences?.some((r) => r.url === url))
@@ -207,6 +207,51 @@ test("a VEX statement that matches nothing is stale and fails the scan", async (
   const { problems } = await scan(files, { ...quiet, tag: recorded, vex: { vulnerabilities: [stale] } });
   assert.equal(problems.length, 1);
   assert.match(problems[0], /CVE-2000-0001 for oscpack matches no advisory the scan found; stale/);
+});
+
+// An OSV record with one git range, which has these events.
+const osvRecord = (...events) => ({ id: "OSV-2020-1372", affected: [{ ranges: [{ type: "GIT", events }] }] });
+
+test("openInOsv() is true only for an advisory with a git range and no end to it", () => {
+  assert.ok(openInOsv(osvRecord({ introduced: "a" })));
+  assert.ok(openInOsv(osvRecord({ introduced: "a" }, { introduced: "b" })), "introduced on two branches");
+  for (const end of ["fixed", "last_affected", "limit"]) assert.ok(!openInOsv(osvRecord({ introduced: "a" }, { [end]: "b" })), end);
+  assert.ok(!openInOsv({ ...osvRecord({ introduced: "a" }), withdrawn: "2026-12-01T00:00:00Z" }));
+  assert.ok(!openInOsv({ affected: [{ ranges: [{ type: "SEMVER", events: [{ introduced: "0" }] }] }] }), "no git range");
+  assert.ok(!openInOsv({}));
+  assert.ok(!openInOsv(null), "OSV has no such advisory");
+});
+
+test("a statement is not stale while OSV lists its advisory as open and has not matched it to the commit", async () => {
+  const statement = (id, ref, date) => ({ id, affects: [{ ref }], analysis: { state: "not_affected" }, properties: [vexProp("review_by", date)] });
+  const asked = [];
+  const run = (answer, ...statements) => scan(files, { ...quiet, tag: recorded, today: "2026-12-28", vex: { vulnerabilities: statements },
+                                                       record: async (id) => { asked.push(id); return answer; } });
+  const open = osvRecord({ introduced: "a" });
+  const oscpack = statement("OSV-2020-1372", "oscpack", "2027-06-01");
+
+  const waiting = await run(open, oscpack);
+  assert.deepEqual(waiting.problems, []);
+  assert.deepEqual(asked, ["OSV-2020-1372"], "the advisory is looked up by its id");
+  assert.ok(waiting.lines.some((l) => l.startsWith("oscpack 1.1.0") && l.endsWith("0 (this commit may not be indexed yet)")));
+  assert.ok(waiting.lines.some((l) => l.startsWith("sbom: oscpack: OSV lists OSV-2020-1372 as open, and did not match it to commit 77ef129.")));
+
+  // its review date still applies
+  assert.deepEqual((await run(open, statement("OSV-2020-1372", "oscpack", "2026-12-27"))).problems,
+                   ["docs/vex.cdx.json: OSV-2020-1372 for oscpack: the review was due by 2026-12-27"]);
+
+  // an advisory with a fix is one the component has moved past
+  const fixed = await run(osvRecord({ introduced: "a" }, { fixed: "b" }), oscpack);
+  assert.equal(fixed.problems.length, 1);
+  assert.match(fixed.problems[0], /OSV-2020-1372 for oscpack matches no advisory the scan found; stale/);
+
+  // a component looked up by purl has no commit to index, so OSV is not asked for the record
+  asked.length = 0;
+  const crate = all(docs["linux-x64"].components).find((c) => c.purl?.startsWith("pkg:cargo/") && lookup(c).kind === "purl");
+  const purl = await run(open, statement("RUSTSEC-2020-0001", crate["bom-ref"], "2027-06-01"));
+  assert.equal(purl.problems.length, 1);
+  assert.match(purl.problems[0], /RUSTSEC-2020-0001 for .* matches no advisory the scan found; stale/);
+  assert.deepEqual(asked, []);
 });
 
 // A property of a statement in docs/vex.cdx.json.
