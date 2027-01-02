@@ -23,6 +23,7 @@
 #include "clockwork_clock_state.h"
 #include "clock/ClockworkClock.h"
 #include "clock/clock_math.h"
+#include "clock/timetag.h"
 #include "core_state.h"
 #include "embed/ClockGroup.h"
 #include "TestBarrier.h"
@@ -1209,6 +1210,96 @@ TEST_CASE("embed: with time_origin_ntp set, each block's time is origin + frames
         const ClockworkClientSampleClock c = sampleClock(h);
         CHECK(c.dac_ntp == kOrigin + static_cast<double>(c.engine_frames) / rate);
     }
+    clockwork_embed_close(h);
+}
+
+// A host that counts frames gives a message the time of the frame it is for, and many are for the first frame of a
+// block: the start of a buffer, a beat, a bar. A reply carries the time of the block that wrote it (ring.h), so the
+// pong says which block took the ping.
+TEST_CASE("embed: a message timed on the first frame of a block is taken by that block, from any origin",
+          "[embed][freewheel][schedule]") {
+    // 1000: a render to a file. The others: a live host's, where a double holds a time to a fiftieth of a frame.
+    for (const double origin : { kOrigin, 4007890123.0, 4007890123.37 }) {
+        ClockworkEmbedConfig cfg = config();
+        cfg.time_origin_ntp = origin;
+        ClockworkStatus st = CLOCKWORK_OK;
+        ClockworkEmbed* h = clockwork_embed_attach(&cfg, &st);
+        REQUIRE(h);
+        ClockworkClient* client = clockwork_embed_client(h);
+        const double rate = clockwork_embed_sample_rate(h);
+        const uint32_t block = clockwork_embed_block_size(h);
+        // The time of the first frame of block `n`, as the engine's clock has it (TimeSource::updateAudioThreadNTP).
+        const auto starts = [&](uint32_t n) {
+            return clockwork::Timetag::fromNtpSeconds(origin + static_cast<double>(n) * block / rate).ntp();
+        };
+        const auto ping = osc_test::message("/dummy/ping");
+        ClockworkClientMessage messages[64];
+        const uint32_t ahead = 4, blocks = 400;
+        uint32_t pongs = 0, inOwn = 0, before = 0;
+        for (uint32_t n = 0; n < blocks + ahead; ++n) {
+            // Sent `ahead` blocks before its block, with the block's number as its token.
+            if (n >= 8 && n < blocks) {
+                const auto timed = osc_test::bundle(starts(n + ahead), { ping });
+                REQUIRE(clockwork_client_send(client, timed.ptr(), timed.size(), n + ahead) == CLOCKWORK_OK);
+            }
+            render(h, block);
+            for (uint32_t got; (got = clockwork_client_poll(client, messages, 64)) > 0;)
+                for (uint32_t i = 0; i < got; ++i) {
+                    if (messages[i].length < 12 || std::memcmp(messages[i].bytes, "/dummy/pong", 12) != 0) continue;
+                    ++pongs;
+                    if (messages[i].ntp == starts(messages[i].token)) ++inOwn;
+                    else if (messages[i].ntp == starts(messages[i].token - 1)) ++before;
+                }
+        }
+        INFO("origin " << origin << ": " << pongs << " pongs, " << inOwn << " from the ping's own block, " << before
+             << " from the block before");
+        CHECK(pongs == blocks - 8);
+        CHECK(inOwn == pongs);
+        clockwork_embed_close(h);
+    }
+}
+
+// A message for the last frame of a block stays in that block, and one for the second frame of the next is not taken
+// early.
+TEST_CASE("embed: a message timed a frame before a block's first is taken by the block before, and one a frame after by the block",
+          "[embed][freewheel][schedule]") {
+    ClockworkEmbedConfig cfg = config();
+    cfg.time_origin_ntp = kOrigin;
+    ClockworkStatus st = CLOCKWORK_OK;
+    ClockworkEmbed* h = clockwork_embed_attach(&cfg, &st);
+    REQUIRE(h);
+    ClockworkClient* client = clockwork_embed_client(h);
+    const double rate = clockwork_embed_sample_rate(h);
+    const uint32_t block = clockwork_embed_block_size(h);
+    const auto frameTime = [&](int64_t frame) {
+        return clockwork::Timetag::fromNtpSeconds(kOrigin + static_cast<double>(frame) / rate).ntp();
+    };
+    const auto ping = osc_test::message("/dummy/ping");
+    ClockworkClientMessage messages[64];
+    const uint32_t ahead = 4, blocks = 200;
+    uint32_t earlier = 0, later = 0, wrong = 0;
+    for (uint32_t n = 0; n < blocks + ahead; ++n) {
+        if (n >= 8 && n < blocks) {
+            const int64_t first = static_cast<int64_t>(n + ahead) * block;
+            // token: the block that must take it, doubled, plus 1 for the later message
+            const auto a = osc_test::bundle(frameTime(first - 1), { ping });
+            const auto b = osc_test::bundle(frameTime(first + 1), { ping });
+            REQUIRE(clockwork_client_send(client, a.ptr(), a.size(), (n + ahead - 1) * 2) == CLOCKWORK_OK);
+            REQUIRE(clockwork_client_send(client, b.ptr(), b.size(), (n + ahead) * 2 + 1) == CLOCKWORK_OK);
+        }
+        render(h, block);
+        for (uint32_t got; (got = clockwork_client_poll(client, messages, 64)) > 0;)
+            for (uint32_t i = 0; i < got; ++i) {
+                if (messages[i].length < 12 || std::memcmp(messages[i].bytes, "/dummy/pong", 12) != 0) continue;
+                const bool right = messages[i].ntp == frameTime(static_cast<int64_t>(messages[i].token / 2) * block);
+                if (!right) ++wrong;
+                else if (messages[i].token % 2) ++later;
+                else ++earlier;
+            }
+    }
+    CHECK(wrong == 0u);
+    CHECK(earlier == blocks - 8);
+    CHECK(later == blocks - 8);
     clockwork_embed_close(h);
 }
 

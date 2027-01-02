@@ -3653,6 +3653,12 @@ extern "C" {
             // clockwork's.
             const auto currentOscTime = clockwork::Timetag::fromNtpSeconds(current_ntp);
             const auto nextOscTime    = currentOscTime + build.block_step;
+            // The last time this block takes: half a frame before the next block's first frame. A block takes the
+            // messages whose nearest frame is one of its own, as the DSP places each at its nearest frame. The next
+            // block's time is worked out afresh from the clock, so it can be this block's time plus block_step or a
+            // unit later. Ending on it gave a message timed on the next block's first frame to this block or the
+            // next by which of the two it was. A control change then took effect a block early for most blocks.
+            const auto lastOscTime    = nextOscTime - (build.block ? build.block_step / (2 * static_cast<int64_t>(build.block)) : 0);
             const auto dueBy          = clk && rate > 0.0 ? clockwork::Timetag::fromNtpSeconds(clk->blockWallNtp()) : currentOscTime;
 
             // A host with MIDI ports of its own (lanes.h): what the last
@@ -3762,7 +3768,7 @@ extern "C" {
             // the DSP needs, and flattening it to "now" would throw away the
             // sample accuracy.
             if (EngineScheduler* q = clockwork_engine_schedule(core)) {
-                clockwork_fire_due(*q, nextOscTime, currentOscTime,
+                clockwork_fire_due(*q, lastOscTime, currentOscTime,
                     [&st](const uint8_t* d, uint32_t n, uint32_t token,
                           clockwork::Timetag when, clockwork::Timetag blockTime) {
                         if (note_lateness(st, when, blockTime)) return;   // later than the host allows
@@ -3776,7 +3782,7 @@ extern "C" {
             // construction. The block-time window above is still computed —
             // dispatch() carries each message's own timetag across the boundary
             // either way, and the DSP subtracts the block start itself.
-            (void)nextOscTime;
+            (void)lastOscTime;
 #endif
 
 #if CLOCKWORK_SYNTH
