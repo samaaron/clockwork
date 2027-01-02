@@ -1213,6 +1213,9 @@ TEST_CASE("embed: with time_origin_ntp set, each block's time is origin + frames
     clockwork_embed_close(h);
 }
 
+// These two need the timed store: without it (CLOCKWORK_SCHEDULER=OFF) a timed message is handed to the guest in the
+// block it arrives in, whatever its time.
+#if CLOCKWORK_SCHEDULER
 // A host that counts frames gives a message the time of the frame it is for, and many are for the first frame of a
 // block: the start of a buffer, a beat, a bar. A reply carries the time of the block that wrote it (ring.h), so the
 // pong says which block took the ping.
@@ -1302,6 +1305,7 @@ TEST_CASE("embed: a message timed a frame before a block's first is taken by the
     CHECK(later == blocks - 8);
     clockwork_embed_close(h);
 }
+#endif // CLOCKWORK_SCHEDULER
 
 TEST_CASE("embed: a wait for the clock to settle is answered to an embedded host's client, as on every host",
           "[embed][freewheel][settled]") {
